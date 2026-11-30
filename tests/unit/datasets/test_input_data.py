@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 from typing import ClassVar
+from zipfile import ZipFile
 
 import click
 import numpy as np
@@ -44,6 +45,14 @@ class TestLoadInputData:
         path = self._write_npz(tmp_path, wrong=np.zeros((1, 3, 8, 8), dtype=np.float32))
         with pytest.raises(click.UsageError, match="do not match"):
             load_input_data(path, self._IO)
+
+    def test_reads_named_npy_member_without_suffix(self, tmp_path) -> None:
+        path = tmp_path / "inputs.npz"
+        expected = np.arange(4, dtype=np.float32)
+        with ZipFile(path, "w") as archive, archive.open("pixel_values", "w") as member:
+            np.lib.format.write_array(member, expected, allow_pickle=False)
+        inputs = load_input_data(path, self._IO)
+        np.testing.assert_array_equal(inputs["pixel_values"], expected, strict=True)
 
     def test_dtype_cast_with_warning(self, tmp_path, caplog) -> None:
         io = {"input_names": ["input_ids"], "input_shapes": [[None, 8]], "input_types": ["int32"]}

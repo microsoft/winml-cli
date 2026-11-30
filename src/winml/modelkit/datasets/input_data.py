@@ -31,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 import click
 import numpy as np
 
+from .._tensor_inputs import load_named_inputs
+
 
 if TYPE_CHECKING:
     import torch
@@ -73,40 +75,9 @@ def load_input_data(
     Raises:
         click.UsageError: On a non-``.npz`` file or a key mismatch.
     """
-    path = Path(path)
-    if path.suffix.lower() == ".npy":
-        raise click.UsageError(
-            f"--input-data does not support .npy files ({path.name}). A single "
-            f"array carries no input names; save your inputs as a named .npz "
-            f"archive instead (e.g. np.savez('inputs.npz', input_ids=..., "
-            f"attention_mask=...))."
-        )
-    if path.suffix.lower() != ".npz":
-        raise click.UsageError(
-            f"--input-data must be a .npz file, got '{path.suffix or path.name}'."
-        )
-
-    try:
-        with np.load(path, allow_pickle=False) as archive:
-            provided = {name: archive[name] for name in archive.files}
-    except Exception as exc:
-        raise click.UsageError(f"Could not read --input-data file {path}: {exc}") from exc
-
     expected_names = list(io_config["input_names"])
     expected_types = list(io_config["input_types"])
-
-    missing = [name for name in expected_names if name not in provided]
-    unexpected = [name for name in provided if name not in expected_names]
-    if missing or unexpected:
-        parts = []
-        if missing:
-            parts.append(f"missing {missing}")
-        if unexpected:
-            parts.append(f"unexpected {unexpected}")
-        raise click.UsageError(
-            f"--input-data keys do not match the model inputs ({', '.join(parts)}). "
-            f"Expected exactly: {expected_names}."
-        )
+    provided = load_named_inputs(Path(path), expected_names)
 
     # Cast dtype mismatches instead of failing, mirroring the session's
     # _prepare_inputs, so inputs that would run fine on a normal invocation
