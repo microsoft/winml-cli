@@ -4623,6 +4623,11 @@ def perf(
                 from ..session.gpu_capture import GpuCapture
 
                 try:
+                    if runtime == "winml-runtime" and sys.platform == "win32":
+                        from ..session import import_runtime
+
+                        # Loading RuntimeCore registers the ETW provider that GpuCapture enables.
+                        import_runtime()
                     with GpuCapture(etw_tracing.resolve()) as capture:
                         capture.execution_path = "winmlcgep" if cgep_trace else "runtime-api"
                         capture.allow_cpu_fallback = allow_cpu_fallback
