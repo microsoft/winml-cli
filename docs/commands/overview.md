@@ -1,6 +1,6 @@
 # Commands
 
-winml-cli exposes a CLI named `winml` with subcommands covering the full
+winml-cli exposes a CLI named `winml` with 12 subcommands covering the full
 journey from model discovery to a deployment-ready artifact. Every subcommand
 shares a consistent invocation style — `winml <command> [flags]` — and the
 same global flags are available on the root `winml` group.
@@ -10,8 +10,7 @@ The commands group by user intent. **Discover** (`sys`, `inspect`, `catalog`,
 artifacts. **Configure** (`config`, `optimize`) produces a reusable build
 configuration and tunes the ONNX graph. **Build** (`export`, `quantize`,
 `compile`, `build`) runs the pipeline stages that produce deployment artifacts.
-**Measure** (`perf`, `eval`, `capture`) benchmarks the result, evaluates accuracy,
-and captures reference outputs.
+**Measure** (`perf`, `eval`) benchmarks and validates the result.
 
 The typical workflow follows that order: run `winml sys` to confirm hardware
 and EPs, then `winml inspect` or `winml catalog` to verify model support. Use
@@ -36,8 +35,7 @@ measure speed and accuracy.
 | [`compile`](compile.md) | Build | Compile an ONNX model to an EP-specific format for fast runtime loading. |
 | [`build`](build.md) | Build | Run the entire winml-cli pipeline (export → optimize → quantize → compile) in one command. |
 | [`perf`](perf.md) | Measure | Benchmark an ONNX model's latency and throughput on a target device. |
-| [`eval`](eval.md) | Measure | Evaluate ONNX model accuracy on a standard dataset. |
-| [`capture`](capture.md) | Measure | Save every named output of one ONNX CPU inference to an NPZ archive. |
+| [`eval`](eval.md) | Measure | Evaluate accuracy, compare models, or capture all graph outputs for a whole input feed. |
 
 ## Choosing a command
 
@@ -51,7 +49,7 @@ measure speed and accuracy.
 - **I want to run the whole pipeline in one go** → `winml build`
 - **I want to benchmark latency and throughput** → `winml perf`
 - **I want to measure model accuracy** → `winml eval`
-- **I want CPU reference tensors for a given input** → `winml capture`
+- **I want named tensors from an exact CPU or GPU inference** → [`winml eval --mode capture`](eval.md#whole-feed-tensor-capture)
 
 ## Global flags
 

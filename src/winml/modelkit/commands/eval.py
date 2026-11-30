@@ -23,7 +23,7 @@ from ..utils.constants import (
     SUPPORTED_DEVICES,
     resolve_runtime_api_backend,
 )
-from ..utils.eval_utils import EVAL_MODES, TASK_SCHEMAS, EvalMode, TaskSchema
+from ..utils.eval_utils import EVAL_MODES, TASK_SCHEMAS, TaskSchema
 from ..utils.logging import configure_logging
 
 
@@ -40,8 +40,8 @@ logger = logging.getLogger(__name__)
     required=False,
     multiple=True,
     help_text=(
-        "Model to evaluate. Accepts a HuggingFace model ID, an ONNX or MLIR file path "
-        "(requires --model-id), or split-encoder role=path pairs (see --schema)."
+        "Model to evaluate. Accepts a HuggingFace model ID, an ONNX or MLIR file path, "
+        "or split-encoder role=path pairs (see --schema). Capture takes one local file."
     ),
 )
 @cli_utils.model_id_option(
@@ -201,14 +201,15 @@ logger = logging.getLogger(__name__)
 )
 @click.option(
     "--mode",
-    type=click.Choice(EVAL_MODES, case_sensitive=False),
+    type=click.Choice([*EVAL_MODES, "capture"], case_sensitive=False),
     default="onnx",
     show_default=True,
     help=(
         "Evaluation mode. "
         "'onnx' (default): evaluate the candidate model on the dataset. "
         "'compare': compare candidate vs reference output tensors on identical "
-        "random inputs and report tensor-similarity metrics per output tensor."
+        "random inputs and report tensor-similarity metrics per output tensor. "
+        "'capture': run an exact named NPZ feed once and save all model outputs."
     ),
 )
 @click.option(
@@ -217,11 +218,24 @@ logger = logging.getLogger(__name__)
     type=click.Path(exists=True, dir_okay=False),
     default=None,
     help=(
-        "Path to a .npz file of real input tensors to compare with instead of "
-        "randomly generated ones (use with --mode compare). Keys must match the "
-        "candidate model's input names; the leading axis of each array is the "
-        "sample axis (N samples), and all inputs must share the same N."
+        "Named NPZ inputs. In compare mode, the leading axis is the common sample axis. "
+        "In capture mode, the entire archive is one feed with its original shapes and dtypes."
     ),
+)
+@click.option(
+    "--output-data",
+    type=click.Path(dir_okay=False),
+    help="[capture] Destination NPZ for all named model outputs.",
+)
+@click.option(
+    "--cgc-lowering-target",
+    type=click.Choice(["auto", "dml", "disable-d3d12"], case_sensitive=False),
+    help="[capture] GPU CGC compiler target for source ONNX. disable-d3d12 is an alias for dml.",
+)
+@click.option(
+    "--allow-cpu-fallback/--no-allow-cpu-fallback",
+    default=None,
+    help="[capture] Explicit CPU fallback policy for the WinMLCG execution provider.",
 )
 @click.option(
     "--reference",
@@ -229,9 +243,8 @@ logger = logging.getLogger(__name__)
     type=str,
     default=None,
     help=(
-        "Reference ONNX file to compare the candidate against (use with "
-        "--mode compare). Compares two models on identical random inputs; "
-        "--model-id / --task are not required in this mode."
+        "Reference ONNX model for compare or capture. In capture mode, run this local model "
+        "with the same complete feed on CPU and report cosine similarity."
     ),
 )
 @click.option(
@@ -242,7 +255,7 @@ logger = logging.getLogger(__name__)
     ),
     default="cpu",
     show_default=True,
-    help="Device used to run the reference ONNX model.",
+    help="Device used to run the reference ONNX model; capture uses CPU.",
 )
 @cli_utils.device_luid_option(
     "--reference-device-luid",
@@ -298,8 +311,11 @@ def eval(
     trust_remote_code: bool,
     allow_unsupported_nodes: bool,
     show_schema: bool,
-    mode: EvalMode,
+    mode: str,
     input_data: str | None,
+    output_data: str | None,
+    cgc_lowering_target: str | None,
+    allow_cpu_fallback: bool | None,
     reference: str | None,
     reference_device: str,
     reference_device_luid: str | None,
@@ -320,12 +336,24 @@ def eval(
 
         winml eval --mode compare -m cand.onnx --reference baseline.onnx
 
+        winml eval --mode capture -m model.onnx --input-data inputs.npz --output-data outputs.npz
+
     Run `winml eval --schema --task <task>` to see the dataset columns
     and options expected by each task.
     """
     # ── 0. --schema fast path: served from a local lightweight schema table
     #       so this branch does not import the heavy winml.modelkit.eval package.
     if show_schema:
+        if config_file is not None and not cli_utils.is_cli_provided(ctx, "mode"):
+            section = cli_utils.load_json_object(config_file, "--config").get("eval")
+            if isinstance(section, dict):
+                mode = section.get("mode", mode)
+        if mode == "capture" or any(
+            value is not None for value in (output_data, cgc_lowering_target, allow_cpu_fallback)
+        ):
+            raise click.UsageError(
+                "--schema describes evaluation datasets; capture takes an NPZ feed."
+            )
         task_arg = task
         if task_arg is None:
             task_list = "\n  ".join(sorted(TASK_SCHEMAS))
@@ -347,10 +375,21 @@ def eval(
     verbose, quiet = cli_utils.resolve_verbosity(ctx, verbose, quiet)
     configure_logging(verbosity=verbose, quiet=quiet)
 
-    from ..eval import evaluate
-
     # ── 1. Build config: defaults ← config file ← CLI ──
     cfg, config_fields = _build_eval_config(ctx, config_file, column, label_mapping_path)
+
+    if cfg.mode == "capture":
+        _capture(ctx, cfg, config_fields, model, overwrite)
+        return
+    if any(
+        value is not None
+        for value in (cfg.output_data, cfg.cgc_lowering_target, cfg.allow_cpu_fallback)
+    ):
+        raise click.UsageError(
+            "--output-data, --cgc-lowering-target and --allow-cpu-fallback require --mode capture."
+        )
+
+    from ..eval import evaluate
 
     if cfg.runtime not in ("winml-ort", "winml-runtime", "pytorch"):
         raise click.UsageError(
@@ -382,10 +421,7 @@ def eval(
 
     # ── 2. Resolve in place ──
     _resolve_model(cfg, model, model_id, allow_missing_model_id=cfg.reference_path is not None)
-    is_mlir = (
-        isinstance(cfg.model_path, str)
-        and Path(cfg.model_path).suffix.lower() == ".mlir"
-    )
+    is_mlir = isinstance(cfg.model_path, str) and Path(cfg.model_path).suffix.lower() == ".mlir"
     if is_mlir and cfg.runtime != "winml-runtime":
         raise click.UsageError("MLIR inputs require --runtime winml-runtime.")
     try:
@@ -445,6 +481,107 @@ def eval(
         if verbose:
             logger.exception("Evaluation failed")
         raise click.ClickException(f"Evaluation failed: {e}") from e
+
+
+def _capture(
+    ctx: click.Context,
+    cfg: WinMLEvaluationConfig,
+    config_fields: set[str],
+    model: tuple[str, ...],
+    overwrite: bool,
+) -> None:
+    """Run exact tensors before dataset or model-build resolution."""
+    fields = {
+        "mode",
+        "runtime",
+        "backend",
+        "device",
+        "device_luid",
+        "ep",
+        "input_data",
+        "output_data",
+        "cgc_lowering_target",
+        "allow_cpu_fallback",
+        "reference_device",
+        "reference_ep",
+    }
+    cli_fields = fields | {
+        "model",
+        "output",
+        "reference",
+        "config_file",
+        "overwrite",
+        "output_format",
+        "verbose",
+        "quiet",
+    }
+    invalid = [
+        param.opts[0]
+        for param in ctx.command.params
+        if param.name
+        and cli_utils.is_cli_provided(ctx, param.name)
+        and param.name not in cli_fields
+    ]
+    invalid.extend(
+        "eval." + key
+        for key in sorted(config_fields - fields - {"model_path", "output_path", "reference_path"})
+    )
+    if invalid:
+        raise click.UsageError("Unsupported options for --mode capture: " + ", ".join(invalid))
+    if cli_utils.is_cli_provided(ctx, "output_format") and ctx.params["output_format"] != "json":
+        raise click.UsageError("Capture emits a JSON receipt; use --format json.")
+
+    candidate = model[0] if len(model) == 1 else cfg.model_path
+    if len(model) > 1 or not isinstance(candidate, str) or not Path(candidate).is_file():
+        raise click.UsageError("--mode capture requires a single local model file (-m/--model).")
+    if not cfg.input_data or not cfg.output_data:
+        raise click.UsageError("--mode capture requires both --input-data and --output-data.")
+
+    if not cfg.reference_path and any(
+        key in config_fields or cli_utils.is_cli_provided(ctx, key)
+        for key in ("reference_device", "reference_ep")
+    ):
+        raise click.UsageError("--reference-device and --reference-ep require --reference.")
+    cpu_eps = {"cpu", "cpuexecutionprovider"}
+    if str(cfg.reference_device).lower() != "cpu" or (
+        cfg.reference_ep and str(cfg.reference_ep).lower() not in cpu_eps
+    ):
+        raise click.UsageError(
+            "A capture reference must use --reference-device cpu --reference-ep cpu."
+        )
+    device = cfg.device
+    if not cli_utils.is_cli_provided(ctx, "device") and "device" not in config_fields:
+        device = (
+            "cpu" if cfg.runtime == "winml-ort" and (cfg.ep or "cpu").lower() in cpu_eps else "gpu"
+        )
+    if cfg.allow_cpu_fallback is not None and type(cfg.allow_cpu_fallback) is not bool:
+        raise click.UsageError("eval.allow_cpu_fallback must be a boolean.")
+    target = cfg.cgc_lowering_target
+    if target not in (None, "auto", "dml", "disable-d3d12"):
+        raise click.UsageError("eval.cgc_lowering_target must be auto, dml or disable-d3d12.")
+    from .._tensor_capture import capture_outputs
+
+    try:
+        receipt = capture_outputs(
+            Path(candidate),
+            Path(cfg.input_data),
+            Path(cfg.output_data),
+            runtime=cfg.runtime,
+            device=device,
+            ep=cfg.ep,
+            device_luid=cfg.device_luid,
+            backend=cfg.backend,
+            lowering_target="dml" if target == "disable-d3d12" else target,
+            allow_cpu_fallback=cfg.allow_cpu_fallback,
+            overwrite=overwrite,
+            reference=Path(cfg.reference_path) if cfg.reference_path else None,
+            report_path=Path(cfg.output_path) if cfg.output_path else None,
+        )
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(receipt))
 
 
 def _build_eval_config(
@@ -1078,12 +1215,10 @@ def display_eval_report(result: EvalResult, console: Console) -> None:
             console.print(f"[dim]Candidate EP:[/dim] {cfg.ep or 'auto'}")
         console.print(f"[dim]Reference:[/dim]  {cfg.reference_path or cfg.model_id}")
         console.print(
-            f"[dim]Reference runtime:[/dim] "
-            f"{'winml-ort' if cfg.reference_path else 'pytorch'}"
+            f"[dim]Reference runtime:[/dim] {'winml-ort' if cfg.reference_path else 'pytorch'}"
         )
         console.print(
-            f"[dim]Reference device:[/dim] "
-            f"{cfg.reference_device if cfg.reference_path else 'cpu'}"
+            f"[dim]Reference device:[/dim] {cfg.reference_device if cfg.reference_path else 'cpu'}"
         )
         console.print(
             f"[dim]Reference EP:[/dim] "

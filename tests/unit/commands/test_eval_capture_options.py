@@ -1,0 +1,195 @@
+# -------------------------------------------------------------------------
+# Copyright (c) Microsoft Corporation. All rights reserved.
+# Licensed under the MIT License.
+# --------------------------------------------------------------------------
+"""Capture-mode routing and option compatibility for the public eval command."""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+from click.testing import CliRunner
+
+from winml.modelkit.cli import main
+from winml.modelkit.eval import WinMLEvaluationConfig
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    feed = tmp_path / "feed.npz"
+    model.touch()
+    feed.touch()
+    config = tmp_path / "config.json"
+    tensors = tmp_path / "candidate.npz"
+    report = tmp_path / "receipt.json"
+    config.write_text(
+        json.dumps(
+            {
+                "eval": {
+                    "mode": "capture",
+                    "model_path": str(model),
+                    "input_data": str(feed),
+                    "output_data": str(tensors),
+                    "output_path": str(report),
+                    "device": "gpu",
+                    "device_luid": "0x00000000_0x00000007",
+                    "ep": "dml",
+                }
+            }
+        )
+    )
+    with patch(
+        "winml.modelkit._tensor_capture.capture_outputs", return_value={"output": str(tensors)}
+    ) as capture:
+        result = CliRunner().invoke(
+            main,
+            [
+                "eval",
+                "--config",
+                str(config),
+                "--ep",
+                "winmlcg",
+                "--reference",
+                str(model),
+                "--reference-device",
+                "cpu",
+                "--reference-ep",
+                "cpu",
+                "--cgc-lowering-target",
+                "disable-d3d12",
+                "--no-allow-cpu-fallback",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"output": str(tensors)}
+    capture.assert_called_once_with(
+        model,
+        feed,
+        tensors,
+        runtime="winml-ort",
+        device="gpu",
+        ep="winmlcg",
+        device_luid="0x00000000_0x00000007",
+        backend=None,
+        lowering_target="dml",
+        allow_cpu_fallback=False,
+        overwrite=False,
+        reference=model,
+        report_path=report,
+    )
+
+
+def test_capture_config_round_trip_omits_dataset_defaults() -> None:
+    cfg = WinMLEvaluationConfig.from_dict(
+        {
+            "mode": "capture",
+            "model_path": "model.onnx",
+            "input_data": "feed.npz",
+            "output_data": "result.npz",
+            "cgc_lowering_target": "auto",
+            "allow_cpu_fallback": True,
+        }
+    )
+    data = cfg.to_dict()
+    assert "dataset" not in data and "device" not in data
+    assert WinMLEvaluationConfig.from_dict(data) == cfg
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--dataset", "unrelated"], "--dataset"),
+        (["--reference-ep", "cpu"], "require --reference"),
+        (["--reference", "reference.onnx", "--reference-device", "gpu"], "--reference-device cpu"),
+        (["--reference-device-luid", "1"], "--reference-device-luid"),
+        (["--schema"], "--schema"),
+    ],
+)
+def test_capture_rejects_incompatible_options(
+    tmp_path: Path, options: list[str], message: str
+) -> None:
+    model = tmp_path / "model.onnx"
+    inputs = tmp_path / "input.npz"
+    model.touch()
+    inputs.touch()
+    result = CliRunner().invoke(
+        main,
+        [
+            "eval",
+            "--mode",
+            "capture",
+            "-m",
+            str(model),
+            "--input-data",
+            str(inputs),
+            "--output-data",
+            str(tmp_path / "output.npz"),
+            *options,
+        ],
+    )
+    assert result.exit_code != 0
+    assert message in result.output
+
+
+def test_capture_rejects_dataset_in_config(tmp_path: Path) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"eval": {"mode": "capture", "dataset": {"shuffle": True}}}))
+    result = CliRunner().invoke(main, ["eval", "--config", str(config)])
+    assert result.exit_code != 0
+    assert "eval.dataset" in result.output
+
+
+def test_default_eval_rejects_capture_output() -> None:
+    result = CliRunner().invoke(main, ["eval", "--output-data", "out.npz"])
+    assert result.exit_code != 0
+    assert "require --mode capture" in result.output
+
+
+def test_schema_rejects_capture_selected_by_config(tmp_path: Path) -> None:
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"eval": {"mode": "capture"}}))
+    result = CliRunner().invoke(
+        main, ["eval", "--schema", "--task", "fill-mask", "--config", str(config)]
+    )
+    assert result.exit_code != 0
+    assert "--schema" in result.output and "capture" in result.output
+
+
+def test_missing_capture_reference_fails_before_backend(tmp_path: Path) -> None:
+    model = tmp_path / "candidate.onnx"
+    feed = tmp_path / "feed.npz"
+    model.touch()
+    np.savez(feed, x=np.array([1.0], dtype=np.float32))
+    reference = tmp_path / "missing.onnx"
+    with patch("winml.modelkit._ort_capture.capture_ort") as execute:
+        result = CliRunner().invoke(
+            main,
+            [
+                "eval",
+                "--mode",
+                "capture",
+                "-m",
+                str(model),
+                "--device",
+                "gpu",
+                "--ep",
+                "dml",
+                "--input-data",
+                str(feed),
+                "--output-data",
+                str(tmp_path / "output.npz"),
+                "--reference",
+                str(reference),
+            ],
+        )
+    assert result.exit_code != 0
+    assert "reference" in result.output.lower()
+    execute.assert_not_called()

@@ -128,7 +128,6 @@ nav:
       - Measure:
           - perf: commands/perf.md
           - eval: commands/eval.md
-          - capture: commands/capture.md
   - Samples:
       - ResNet-50 - PyTorch to CGIR: samples/resnet50-cgir.md
       - YOLO11 - ONNX to CGIR: samples/yolo11-cgir.md

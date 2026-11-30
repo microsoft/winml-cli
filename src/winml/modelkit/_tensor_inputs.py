@@ -14,11 +14,21 @@ import numpy as np
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
 
-def load_named_inputs(path: Path, expected_names: Sequence[str]) -> dict[str, np.ndarray]:
+def validate_input_names(inputs: Mapping[str, object], expected_names: Sequence[str]) -> None:
+    if set(expected_names) != inputs.keys():
+        raise click.UsageError(
+            "--input-data keys do not match the model inputs. "
+            f"Expected one array per input: {list(expected_names)}. Found: {list(inputs)}."
+        )
+
+
+def load_named_inputs(
+    path: Path, expected_names: Sequence[str] | None = None
+) -> dict[str, np.ndarray]:
     """Load named NPY members, preserving each tensor's shape and element type."""
     if path.suffix.lower() == ".npy":
         raise click.UsageError(
@@ -35,13 +45,12 @@ def load_named_inputs(path: Path, expected_names: Sequence[str]) -> dict[str, np
             members = archive.infolist()
             # NpzFile also accepts NPY members without the optional .npy suffix.
             by_name = {item.filename.removesuffix(".npy"): item for item in members}
-            if set(expected_names) != by_name.keys() or len(members) != len(by_name):
-                raise click.UsageError(
-                    "--input-data keys do not match the model inputs. "
-                    f"Expected one array per input: {list(expected_names)}. Found: {list(by_name)}."
-                )
+            if len(members) != len(by_name):
+                raise click.UsageError("--input-data contains duplicate input names.")
+            if expected_names is not None:
+                validate_input_names(by_name, expected_names)
             inputs = {}
-            for name in expected_names:
+            for name in by_name if expected_names is None else expected_names:
                 with archive.open(by_name[name]) as stream:
                     inputs[name] = np.lib.format.read_array(stream, allow_pickle=False)
             return inputs

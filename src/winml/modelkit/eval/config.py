@@ -111,11 +111,14 @@ class WinMLEvaluationConfig:
             composite models (e.g. ``{"image-encoder": "...", "text-encoder": "..."}``).
             None = build from model_id.
         input_data: Path to a ``.npz`` archive of real input tensors for
-            ``--mode compare``. When set, the candidate and reference are compared
+            compare or capture. In compare mode, the candidate and reference are compared
             on these tensors (validated against the candidate's inputs) instead of
             randomly generated ones. The leading axis of each array is the sample
             axis, so one archive can hold ``N`` samples; all inputs must share the
-            same leading length.
+            same leading length. Capture submits the entire feed once.
+        output_data: Capture destination for all named model outputs in one NPZ archive.
+        cgc_lowering_target: Optional GPU CGC compiler target for source ONNX capture.
+        allow_cpu_fallback: Optional WinMLCG execution provider fallback policy for capture.
         reference_path: Path to an ONNX file used as the reference in
             ``--mode compare``. When set, both ``model_path`` and ``reference_path``
             load as WinML model instances and their output tensors are compared
@@ -153,6 +156,8 @@ class WinMLEvaluationConfig:
               on identical random inputs and report tensor-similarity
               metrics per output tensor. When ``reference_path`` is set,
               the reference is a second ONNX file instead of the HF model.
+            - ``"capture"``: CLI operation that saves all named outputs for one exact feed
+              and can compare those outputs with a CPU reference.
 
     Usage:
         config = WinMLEvaluationConfig(
@@ -164,6 +169,9 @@ class WinMLEvaluationConfig:
     model_id: str | None = None
     model_path: str | dict[str, str] | None = None
     input_data: str | None = None
+    output_data: str | None = field(default=None, kw_only=True)
+    cgc_lowering_target: str | None = field(default=None, kw_only=True)
+    allow_cpu_fallback: bool | None = field(default=None, kw_only=True)
     reference_path: str | None = field(default=None, metadata={"cli_name": "reference"})
     reference_device: str = "cpu"
     reference_device_luid: str | None = None
@@ -189,7 +197,7 @@ class WinMLEvaluationConfig:
     export_overrides: dict[str, Any] | None = None
     dataset: DatasetConfig = field(default_factory=DatasetConfig)
     output_path: Path | None = field(default=None, metadata={"cli_name": "output"})
-    mode: EvalMode = "onnx"
+    mode: EvalMode | Literal["capture"] = "onnx"
     skip_build: bool = True
     use_cache: bool = True
     rebuild: bool = False
@@ -224,6 +232,12 @@ class WinMLEvaluationConfig:
             result["model_path"] = self.model_path
         if self.input_data is not None:
             result["input_data"] = self.input_data
+        if self.output_data is not None:
+            result["output_data"] = str(self.output_data)
+        if self.cgc_lowering_target is not None:
+            result["cgc_lowering_target"] = self.cgc_lowering_target
+        if self.allow_cpu_fallback is not None:
+            result["allow_cpu_fallback"] = self.allow_cpu_fallback
         if self.reference_path is not None:
             result["reference_path"] = self.reference_path
             result["reference_device"] = self.reference_device
@@ -233,7 +247,8 @@ class WinMLEvaluationConfig:
             result["reference_ep"] = self.reference_ep
         if self.task is not None:
             result["task"] = self.task
-        result["device"] = self.device
+        if self.device != "auto" or self.mode != "capture":
+            result["device"] = self.device
         if self.device_luid is not None:
             result["device_luid"] = self.device_luid
         if self.precision != "auto":
@@ -256,12 +271,13 @@ class WinMLEvaluationConfig:
             result["shape_config"] = self.shape_config
         if self.export_overrides:
             result["export_overrides"] = _serialize_export_overrides(self.export_overrides)
-        result["dataset"] = self.dataset.to_dict()
+        if self.mode != "capture":
+            result["dataset"] = self.dataset.to_dict()
         if self.output_path is not None:
             result["output_path"] = str(self.output_path)
         if self.mode != "onnx":
             result["mode"] = self.mode
-        if self.runtime in ("winml-ort", "winml-runtime"):
+        if self.mode != "capture" and self.runtime in ("winml-ort", "winml-runtime"):
             result["skip_build"] = self.skip_build
             result["use_cache"] = self.use_cache
             result["rebuild"] = self.rebuild
@@ -290,6 +306,9 @@ class WinMLEvaluationConfig:
             model_id=data.get("model_id"),
             model_path=data.get("model_path"),
             input_data=data.get("input_data"),
+            output_data=data.get("output_data"),
+            cgc_lowering_target=data.get("cgc_lowering_target"),
+            allow_cpu_fallback=data.get("allow_cpu_fallback"),
             reference_path=data.get("reference_path"),
             reference_device=data.get("reference_device", "cpu"),
             reference_device_luid=data.get("reference_device_luid"),

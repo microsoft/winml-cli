@@ -2,10 +2,11 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Exercise the public CPU tensor capture command against real ONNX graphs."""
+"""Exercise whole-feed eval capture and comparison against real ONNX graphs."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -23,7 +24,19 @@ from winml.modelkit.cli import main
 
 def _capture(model: Path, feed: Path, output: Path, *options: str) -> Result:
     return CliRunner().invoke(
-        main, ["capture", "-m", str(model), "--input-data", str(feed), "-o", str(output), *options]
+        main,
+        [
+            "eval",
+            "--mode",
+            "capture",
+            "-m",
+            str(model),
+            "--input-data",
+            str(feed),
+            "--output-data",
+            str(output),
+            *options,
+        ],
     )
 
 
@@ -106,6 +119,105 @@ def test_external_weight_scalar_and_unrestricted_output_name(tmp_path: Path) -> 
     assert collision.exit_code != 0
     assert "external weight" in collision.output
     assert weights.read_bytes() == original_weights
+
+
+def test_strict_reference_compares_whole_feed_and_writes_receipt(
+    batch_model: Path, feed: Path
+) -> None:
+    reference = batch_model.with_name("reference.onnx")
+    graph = onnx.load(batch_model)
+    graph.graph.node[0].output[0] = "before_negation"
+    graph.graph.node.append(helper.make_node("Neg", ["before_negation"], ["sum"]))
+    onnx.save(graph, reference)
+    output = feed.with_name("outputs.npz")
+    report = feed.with_name("receipt.json")
+    with patch.object(
+        ort.InferenceSession, "run", autospec=True, side_effect=ort.InferenceSession.run
+    ) as run:
+        result = _capture(
+            batch_model, feed, output, "--reference", str(reference), "-o", str(report)
+        )
+    assert result.exit_code == 0, result.output
+    assert run.call_count == 2  # one complete feed per side
+    receipt = json.loads(report.read_bytes())
+    assert receipt == json.loads(result.stdout)
+    assert receipt["output_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
+    comparison = receipt["comparison"]
+    assert comparison["reference"]["providers"] == ["CPUExecutionProvider"]
+    assert comparison["outputs"]["sum"]["cosine_similarity"] == pytest.approx(-1)
+    assert comparison["outputs"]["index"]["cosine_similarity"] == pytest.approx(1)
+    with np.load(feed, allow_pickle=False) as inputs:
+        sums = inputs["X"].sum(axis=0)
+        indices = inputs["X"].argmax(axis=1)
+    left = np.concatenate((-sums, indices))
+    right = np.concatenate((sums, indices))
+    expected = (left @ right) / (np.linalg.norm(left) * np.linalg.norm(right))
+    assert comparison["whole_model"]["cosine_similarity"] == pytest.approx(expected)
+    with np.load(output, allow_pickle=False) as outputs:
+        np.testing.assert_array_equal(outputs["sum"], sums, strict=True)
+
+
+def test_incomplete_reference_preserves_prior_artifacts(batch_model: Path, feed: Path) -> None:
+    graph = onnx.load(batch_model)
+    del graph.graph.output[1]
+    reference = batch_model.with_name("missing-output.onnx")
+    onnx.save(graph, reference)
+    output = feed.with_name("outputs.npz")
+    report = feed.with_name("receipt.json")
+    output.write_bytes(b"old archive")
+    report.write_bytes(b"old receipt")
+    result = _capture(
+        batch_model, feed, output, "--reference", str(reference), "-o", str(report), "--overwrite"
+    )
+    assert result.exit_code != 0
+    assert "Output names differ" in result.output
+    assert output.read_bytes() == b"old archive"
+    assert report.read_bytes() == b"old receipt"
+
+
+def test_whole_model_cosine_handles_zero_norms_and_mixed_scales() -> None:
+    from winml.modelkit._tensor_capture import _compare
+
+    reference = {"silence": np.zeros(2), "quiet": np.array([1e-250]), "loud": np.array([1e250])}
+    candidate = {"silence": np.zeros(2), "quiet": np.array([-1e-250]), "loud": np.array([1e250])}
+    values = _compare(reference, candidate)
+    assert values["outputs"]["silence"] == {"cosine_similarity": None, "zero_norm": "both"}
+    assert values["outputs"]["quiet"]["cosine_similarity"] == -1
+    assert values["whole_model"]["cosine_similarity"] == 1
+    zero = _compare({"x": np.zeros(2)}, {"x": np.ones(2)})
+    assert zero["whole_model"] == {"cosine_similarity": None, "zero_norm": "reference"}
+
+
+@pytest.mark.parametrize("other", [np.ones((2, 1)), np.ones(2, dtype=np.int64)])
+def test_comparison_requires_matching_shape_and_dtype(other: np.ndarray) -> None:
+    from winml.modelkit._tensor_capture import _compare
+
+    with pytest.raises(ValueError, match="Shape or dtype differs"):
+        _compare({"x": np.ones(2)}, {"x": other})
+
+
+def test_unpublishable_report_rolls_back_replaced_archive(
+    batch_model: Path, feed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from winml.modelkit import _tensor_capture
+
+    archive = feed.with_name("outputs.npz")
+    report = feed.with_name("result.json")
+    archive.write_bytes(b"old archive")
+    report.write_bytes(b"old report")
+    install = _tensor_capture._install
+
+    def fail_report(staged: Path, destination: Path, overwrite: bool) -> None:
+        if destination == report:
+            raise PermissionError("receipt is locked")
+        install(staged, destination, overwrite)
+
+    monkeypatch.setattr(_tensor_capture, "_install", fail_report)
+    result = _capture(batch_model, feed, archive, "-o", str(report), "--overwrite")
+    assert result.exit_code != 0
+    assert "receipt is locked" in result.output
+    assert archive.read_bytes() == b"old archive"
+    assert report.read_bytes() == b"old report"
 
 
 @pytest.mark.parametrize(
