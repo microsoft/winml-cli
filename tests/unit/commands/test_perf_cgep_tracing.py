@@ -2,9 +2,10 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""CGEP tracing argument validation after config defaults are applied."""
+"""GPU tracing setup and argument validation after config defaults are applied."""
 
 import json
+import sys
 from unittest.mock import MagicMock, patch
 
 import onnx
@@ -31,7 +32,13 @@ def model(tmp_path):
 
 
 @pytest.fixture
-def invoke(model, tmp_path):
+def capture_type():
+    with patch("winml.modelkit.session.gpu_capture.GpuCapture") as mock:
+        yield mock
+
+
+@pytest.fixture
+def invoke(model, tmp_path, capture_type):
     instances = []
 
     def create(config):
@@ -45,19 +52,18 @@ def invoke(model, tmp_path):
         patch("winml.modelkit.commands.perf.PerfBenchmark", side_effect=create),
         patch("winml.modelkit.commands.perf.display_console_report"),
         patch("winml.modelkit.commands.perf.write_json_report"),
-        patch("winml.modelkit.session.gpu_capture.GpuCapture") as capture_type,
     ):
         capture = capture_type.return_value.__enter__.return_value
         capture.finish.return_value = {}
 
-        def run(*args):
+        def run(*args, runtime="winml-ort"):
             result = CliRunner().invoke(
                 perf,
                 [
                     "-m",
                     str(model),
                     "--runtime",
-                    "winml-ort",
+                    runtime,
                     "-o",
                     str(tmp_path / "out.json"),
                     *args,
@@ -67,6 +73,27 @@ def invoke(model, tmp_path):
             return result, capture_type, capture, instances
 
         yield run
+
+
+@pytest.mark.parametrize(
+    ("runtime", "trace"), [("winml-runtime", True), ("winml-runtime", False), ("winml-ort", True)]
+)
+def test_runtime_etw_loads_provider_before_capture(
+    invoke, capture_type, tmp_path, monkeypatch, runtime, trace
+):
+    monkeypatch.setattr(sys, "platform", "win32")
+    args = ["--device", "gpu"]
+    args += ["--backend", "cgc"] if runtime == "winml-runtime" else ["--ep", "winmlcg"]
+    if trace:
+        args += ["--etw-tracing", str(tmp_path / "trace")]
+    enter = capture_type.return_value.__enter__
+    with patch(
+        "winml.modelkit.session.import_runtime", side_effect=enter.assert_not_called
+    ) as load:
+        result, _, _, _ = invoke(*args, runtime=runtime)
+    assert result.exit_code == 0, result.output
+    assert load.call_count == int(trace and runtime == "winml-runtime")
+    assert enter.call_count == int(trace)
 
 
 def test_cpu_fallback_is_explicitly_enabled_for_cgep_capture(invoke, tmp_path):
