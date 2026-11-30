@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Untimed whole-feed evaluation of one candidate and an optional CPU reference."""
+"""Untimed whole-feed evaluation of a candidate and an optional ONNX reference."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import numpy as np
 from filelock import FileLock
 
 from ._tensor_inputs import load_named_inputs
+from .eval.metrics.tensor_similarity import TensorSimilarityMetric, per_output_statistics
 from .utils.cli import guard_output
 
 
@@ -92,6 +93,31 @@ def _write_npz(path: Path, outputs: dict[str, np.ndarray]) -> None:
                 np.lib.format.write_array(member, value, allow_pickle=False)
 
 
+def _feed_statistics(
+    reference: dict[str, np.ndarray],
+    candidate: dict[str, np.ndarray],
+    scores: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, float | None]]:
+    """Measure each already validated tensor pair as one observation of sampled compare."""
+    metrics = {}
+    # Exact matches have infinite dB; large finite tensors may overflow intermediate
+    # float64 sums. Preserve all representable statistics in the strict JSON report.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
+        for name in reference:
+            metric = TensorSimilarityMetric()
+            # Reuse the scaled cosine. Sampled compare scores two zero vectors as 1
+            # and just one zero vector as 0; the strict result identifies which side.
+            cosine = scores[name]["cosine_similarity"]
+            if cosine is None:
+                cosine = float(scores[name]["zero_norm"] == "both")
+            metric.update(candidate[name], reference[name], cosine_similarity=cosine)
+            metrics[name] = metric
+        return {
+            stat: {name: value if math.isfinite(value) else None for name, value in values.items()}
+            for stat, values in per_output_statistics(metrics).items()
+        }
+
+
 def _install(staged: Path, destination: Path, overwrite: bool) -> None:
     if overwrite:
         staged.replace(destination)
@@ -104,52 +130,57 @@ def _install(staged: Path, destination: Path, overwrite: bool) -> None:
 def _publish(
     outputs: dict[str, np.ndarray],
     receipt: dict[str, Any],
-    archive: Path,
+    archive: Path | None,
     report: Path | None,
     overwrite: bool,
 ) -> None:
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=archive.parent) as temp, ExitStack() as locks:
-        staged = Path(temp) / "outputs.npz"
-        _write_npz(staged, outputs)
-        with staged.open("rb") as stream:
-            receipt["output_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-        # Serialize just publication, even when two captures share only the JSON destination.
-        destinations = [archive] if report is None else [archive, report]
-        for path in sorted(p.resolve() for p in destinations):
-            key = hashlib.sha256(os.fsencode(os.path.normcase(str(path)))).hexdigest()
-            locks.enter_context(FileLock(Path(gettempdir()) / f"winml-capture-{key}.lock"))
-            guard_output(path, overwrite)
-        if report is None:
-            _install(staged, archive, overwrite)
-            return
-        report.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=report.parent) as report_temp:
-            staged_report = Path(report_temp) / "receipt.json"
-            staged_report.write_text(
+    staged: dict[Path, Path] = {}
+    with ExitStack() as stack:
+        for path in (archive, report):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = stack.enter_context(TemporaryDirectory(dir=path.parent))
+                staged[path] = Path(temp) / "result"
+        if archive is not None:
+            _write_npz(staged[archive], outputs)
+            with staged[archive].open("rb") as stream:
+                receipt["output_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if report is not None:
+            staged[report].write_text(
                 json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8"
             )
-            previous = Path(temp) / "previous.npz"
-            if overwrite and archive.is_file():
-                try:
-                    previous.hardlink_to(archive)
-                except OSError:
-                    shutil.copyfile(archive, previous)
-            _install(staged, archive, overwrite)
+
+        # Serialize publication even when two comparisons share only the JSON destination.
+        for path in sorted(p.resolve() for p in staged):
+            key = hashlib.sha256(os.fsencode(os.path.normcase(str(path)))).hexdigest()
+            stack.enter_context(FileLock(Path(gettempdir()) / f"winml-capture-{key}.lock"))
+            guard_output(path, overwrite)
+        if archive is None or report is None:
+            for path, staged_path in staged.items():
+                _install(staged_path, path, overwrite)
+            return
+
+        previous = staged[archive].with_name("previous.npz")
+        if overwrite and archive.is_file():
             try:
-                _install(staged_report, report, overwrite)  # Commit the hash-bound receipt last.
-            except BaseException:
-                if previous.exists():
-                    previous.replace(archive)
-                else:
-                    archive.unlink()
-                raise
+                previous.hardlink_to(archive)
+            except OSError:
+                shutil.copyfile(archive, previous)
+        _install(staged[archive], archive, overwrite)
+        try:
+            _install(staged[report], report, overwrite)  # Commit the hash-bound receipt last.
+        except BaseException:
+            if previous.exists():
+                previous.replace(archive)
+            else:
+                archive.unlink()
+            raise
 
 
 def capture_outputs(
     model: Path,
     input_data: Path,
-    output_data: Path,
+    output_data: Path | None = None,
     *,
     runtime: str,
     device: str,
@@ -160,21 +191,32 @@ def capture_outputs(
     allow_cpu_fallback: bool | None = None,
     overwrite: bool = False,
     reference: Path | None = None,
+    reference_device: str = "cpu",
+    reference_device_luid: str | None = None,
+    reference_ep: str | None = None,
     report_path: Path | None = None,
 ) -> dict[str, Any]:
     """Capture one complete input feed on each requested backend, then publish the outputs."""
     from ._ort_capture import capture_ort
 
-    if output_data.suffix.lower() != ".npz":
+    if output_data is None and reference is None:
+        raise click.UsageError("--whole-feed requires --reference or --output-data.")
+    if reference is None and (
+        reference_device != "cpu" or reference_ep is not None or reference_device_luid is not None
+    ):
+        raise click.UsageError("Reference device options require --reference.")
+    if output_data is not None and output_data.suffix.lower() != ".npz":
         raise click.UsageError("--output-data must be a .npz file.")
     if reference is not None and (reference.suffix.lower() != ".onnx" or not reference.is_file()):
-        raise click.UsageError("The CPU --reference must be a local ONNX model.")
-    if device not in ("cpu", "gpu"):
-        raise click.UsageError("Capture requires a specific cpu or gpu device.")
-    paths = [output_data] if report_path is None else [output_data, report_path]
-    if report_path is not None and (
-        output_data.resolve().is_relative_to(report_path.resolve())
-        or report_path.resolve().is_relative_to(output_data.resolve())
+        raise click.UsageError("--reference must be a local ONNX model.")
+    paths = [path for path in (output_data, report_path) if path is not None]
+    if (
+        output_data is not None
+        and report_path is not None
+        and (
+            output_data.resolve().is_relative_to(report_path.resolve())
+            or report_path.resolve().is_relative_to(output_data.resolve())
+        )
     ):
         raise click.UsageError("The NPZ and JSON outputs must be separate file paths.")
     models = [model] if reference is None else [model, reference]
@@ -221,7 +263,7 @@ def capture_outputs(
             model,
             inputs,
             device=device,
-            ep=ep or "cpu",
+            ep=ep,
             device_luid=device_luid,
             lowering_target=lowering_target,
             allow_cpu_fallback=allow_cpu_fallback,
@@ -245,24 +287,31 @@ def capture_outputs(
         raise click.UsageError("Capture supports winml-ort and winml-runtime.")
     receipt = {
         **identity,
+        "mode": "compare",
+        "whole_feed": True,
+        "dataset": {"samples": 1},
+        "metrics": {},
         "model": str(model),
         "input_data": str(input_data),
         "output_names": list(outputs),
-        "output": str(output_data),
     }
+    if output_data is not None:
+        receipt["output"] = str(output_data)
     if reference is not None:
         ref_outputs, ref_identity = capture_ort(
             reference,
             inputs,
-            device="cpu",
-            ep="cpu",
-            device_luid=None,
+            device=reference_device,
+            ep=reference_ep,
+            device_luid=reference_device_luid,
             lowering_target=None,
             allow_cpu_fallback=None,
         )
+        comparison = _compare(ref_outputs, outputs)
         receipt["comparison"] = {
             "reference": {**ref_identity, "model": str(reference)},
-            **_compare(ref_outputs, outputs),
+            **comparison,
         }
+        receipt["metrics"] = _feed_statistics(ref_outputs, outputs, comparison["outputs"])
     _publish(outputs, receipt, output_data, report_path, overwrite)
     return receipt

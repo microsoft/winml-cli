@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
     multiple=True,
     help_text=(
         "Model to evaluate. Accepts a HuggingFace model ID, an ONNX or MLIR file path, "
-        "or split-encoder role=path pairs (see --schema). Capture takes one local file."
+        "or split-encoder role=path pairs (see --schema). --whole-feed takes one local file."
     ),
 )
 @cli_utils.model_id_option(
@@ -201,15 +201,13 @@ logger = logging.getLogger(__name__)
 )
 @click.option(
     "--mode",
-    type=click.Choice([*EVAL_MODES, "capture"], case_sensitive=False),
+    type=click.Choice(EVAL_MODES, case_sensitive=False),
     default="onnx",
     show_default=True,
     help=(
         "Evaluation mode. "
         "'onnx' (default): evaluate the candidate model on the dataset. "
-        "'compare': compare candidate vs reference output tensors on identical "
-        "random inputs and report tensor-similarity metrics per output tensor. "
-        "'capture': run an exact named NPZ feed once and save all model outputs."
+        "'compare': compare model output tensors on identical inputs."
     ),
 )
 @click.option(
@@ -218,34 +216,37 @@ logger = logging.getLogger(__name__)
     type=click.Path(exists=True, dir_okay=False),
     default=None,
     help=(
-        "Named NPZ inputs. In compare mode, the leading axis is the common sample axis. "
-        "In capture mode, the entire archive is one feed with its original shapes and dtypes."
+        "Named NPZ inputs for compare. The leading axis is the sample axis by default. "
+        "With --whole-feed, preserve the original shapes and dtypes."
     ),
+)
+@click.option(
+    "--whole-feed",
+    is_flag=True,
+    help="[compare] Run the entire --input-data NPZ once per model. "
+    "Compare with --reference, save candidate tensors with --output-data, or do both.",
 )
 @click.option(
     "--output-data",
     type=click.Path(dir_okay=False),
-    help="[capture] Destination NPZ for all named model outputs.",
+    help="[compare --whole-feed] Destination NPZ for all named candidate outputs.",
 )
 @click.option(
     "--cgc-lowering-target",
     type=click.Choice(["auto", "dml", "disable-d3d12"], case_sensitive=False),
-    help="[capture] GPU CGC compiler target for source ONNX. disable-d3d12 is an alias for dml.",
+    help="[compare --whole-feed] GPU CGC compiler target. disable-d3d12 is an alias for dml.",
 )
 @click.option(
     "--allow-cpu-fallback/--no-allow-cpu-fallback",
     default=None,
-    help="[capture] Explicit CPU fallback policy for the WinMLCG execution provider.",
+    help="[compare --whole-feed] CPU fallback policy for the WinMLCG execution provider.",
 )
 @click.option(
     "--reference",
     "reference",
     type=str,
     default=None,
-    help=(
-        "Reference ONNX model for compare or capture. In capture mode, run this local model "
-        "with the same complete feed on CPU and report cosine similarity."
-    ),
+    help=("Reference ONNX model for compare. With --whole-feed, supply a local ONNX file."),
 )
 @click.option(
     "--reference-device",
@@ -255,7 +256,7 @@ logger = logging.getLogger(__name__)
     ),
     default="cpu",
     show_default=True,
-    help="Device used to run the reference ONNX model; capture uses CPU.",
+    help="Device used to run the reference ONNX model.",
 )
 @cli_utils.device_luid_option(
     "--reference-device-luid",
@@ -313,6 +314,7 @@ def eval(
     show_schema: bool,
     mode: str,
     input_data: str | None,
+    whole_feed: bool,
     output_data: str | None,
     cgc_lowering_target: str | None,
     allow_cpu_fallback: bool | None,
@@ -336,7 +338,7 @@ def eval(
 
         winml eval --mode compare -m cand.onnx --reference baseline.onnx
 
-        winml eval --mode capture -m model.onnx --input-data inputs.npz --output-data outputs.npz
+        winml eval --mode compare --whole-feed -m a.onnx --input-data in.npz --reference ref.onnx
 
     Run `winml eval --schema --task <task>` to see the dataset columns
     and options expected by each task.
@@ -344,15 +346,19 @@ def eval(
     # ── 0. --schema fast path: served from a local lightweight schema table
     #       so this branch does not import the heavy winml.modelkit.eval package.
     if show_schema:
-        if config_file is not None and not cli_utils.is_cli_provided(ctx, "mode"):
+        if config_file is not None:
             section = cli_utils.load_json_object(config_file, "--config").get("eval")
             if isinstance(section, dict):
-                mode = section.get("mode", mode)
-        if mode == "capture" or any(
+                whole_feed = whole_feed or section.get("whole_feed", False)
+                output_data = output_data or section.get("output_data")
+                cgc_lowering_target = cgc_lowering_target or section.get("cgc_lowering_target")
+                if allow_cpu_fallback is None:
+                    allow_cpu_fallback = section.get("allow_cpu_fallback")
+        if whole_feed or any(
             value is not None for value in (output_data, cgc_lowering_target, allow_cpu_fallback)
         ):
             raise click.UsageError(
-                "--schema describes evaluation datasets; capture takes an NPZ feed."
+                "--schema describes evaluation datasets and cannot be used with --whole-feed."
             )
         task_arg = task
         if task_arg is None:
@@ -378,17 +384,8 @@ def eval(
     # ── 1. Build config: defaults ← config file ← CLI ──
     cfg, config_fields = _build_eval_config(ctx, config_file, column, label_mapping_path)
 
-    if cfg.mode == "capture":
-        _capture(ctx, cfg, config_fields, model, overwrite)
-        return
-    if any(
-        value is not None
-        for value in (cfg.output_data, cfg.cgc_lowering_target, cfg.allow_cpu_fallback)
-    ):
-        raise click.UsageError(
-            "--output-data, --cgc-lowering-target and --allow-cpu-fallback require --mode capture."
-        )
-
+    if cfg.mode is not None and cfg.mode not in EVAL_MODES:
+        raise click.UsageError(f"Invalid eval mode {cfg.mode!r}; choose from {EVAL_MODES}.")
     from ..eval import evaluate
 
     if cfg.runtime not in ("winml-ort", "winml-runtime", "pytorch"):
@@ -418,6 +415,14 @@ def eval(
             "--reference-device, --reference-device-luid, and --reference-ep "
             "require --reference <onnx>."
         )
+
+    if cfg.whole_feed:
+        _run_whole_feed(ctx, cfg, config_fields, model, overwrite)
+        return
+    try:
+        cfg.validate_whole_feed_options()
+    except (TypeError, ValueError) as exc:
+        raise click.UsageError(str(exc)) from exc
 
     # ── 2. Resolve in place ──
     _resolve_model(cfg, model, model_id, allow_missing_model_id=cfg.reference_path is not None)
@@ -483,7 +488,7 @@ def eval(
         raise click.ClickException(f"Evaluation failed: {e}") from e
 
 
-def _capture(
+def _run_whole_feed(
     ctx: click.Context,
     cfg: WinMLEvaluationConfig,
     config_fields: set[str],
@@ -491,21 +496,10 @@ def _capture(
     overwrite: bool,
 ) -> None:
     """Run exact tensors before dataset or model-build resolution."""
-    fields = {
-        "mode",
-        "runtime",
-        "backend",
-        "device",
-        "device_luid",
-        "ep",
-        "input_data",
-        "output_data",
-        "cgc_lowering_target",
-        "allow_cpu_fallback",
-        "reference_device",
-        "reference_ep",
-    }
-    cli_fields = fields | {
+    from ..eval import evaluate
+    from ..eval.config import WHOLE_FEED_OPTIONS
+
+    cli_fields = WHOLE_FEED_OPTIONS | {
         "model",
         "output",
         "reference",
@@ -522,66 +516,23 @@ def _capture(
         and cli_utils.is_cli_provided(ctx, param.name)
         and param.name not in cli_fields
     ]
-    invalid.extend(
-        "eval." + key
-        for key in sorted(config_fields - fields - {"model_path", "output_path", "reference_path"})
-    )
+    invalid.extend("eval." + key for key in sorted(config_fields - WHOLE_FEED_OPTIONS))
     if invalid:
-        raise click.UsageError("Unsupported options for --mode capture: " + ", ".join(invalid))
+        raise click.UsageError("Unsupported options for --whole-feed: " + ", ".join(invalid))
     if cli_utils.is_cli_provided(ctx, "output_format") and ctx.params["output_format"] != "json":
-        raise click.UsageError("Capture emits a JSON receipt; use --format json.")
+        raise click.UsageError("Whole-feed compare emits a JSON receipt; use --format json.")
 
-    candidate = model[0] if len(model) == 1 else cfg.model_path
-    if len(model) > 1 or not isinstance(candidate, str) or not Path(candidate).is_file():
-        raise click.UsageError("--mode capture requires a single local model file (-m/--model).")
-    if not cfg.input_data or not cfg.output_data:
-        raise click.UsageError("--mode capture requires both --input-data and --output-data.")
-
-    if not cfg.reference_path and any(
-        key in config_fields or cli_utils.is_cli_provided(ctx, key)
-        for key in ("reference_device", "reference_ep")
-    ):
-        raise click.UsageError("--reference-device and --reference-ep require --reference.")
-    cpu_eps = {"cpu", "cpuexecutionprovider"}
-    if str(cfg.reference_device).lower() != "cpu" or (
-        cfg.reference_ep and str(cfg.reference_ep).lower() not in cpu_eps
-    ):
-        raise click.UsageError(
-            "A capture reference must use --reference-device cpu --reference-ep cpu."
-        )
-    device = cfg.device
-    if not cli_utils.is_cli_provided(ctx, "device") and "device" not in config_fields:
-        device = (
-            "cpu" if cfg.runtime == "winml-ort" and (cfg.ep or "cpu").lower() in cpu_eps else "gpu"
-        )
-    if cfg.allow_cpu_fallback is not None and type(cfg.allow_cpu_fallback) is not bool:
-        raise click.UsageError("eval.allow_cpu_fallback must be a boolean.")
-    target = cfg.cgc_lowering_target
-    if target not in (None, "auto", "dml", "disable-d3d12"):
-        raise click.UsageError("eval.cgc_lowering_target must be auto, dml or disable-d3d12.")
-    from .._tensor_capture import capture_outputs
-
+    if len(model) > 1:
+        raise click.UsageError("--whole-feed requires a single local model file (-m/--model).")
+    if model:
+        cfg.model_path = model[0]
     try:
-        receipt = capture_outputs(
-            Path(candidate),
-            Path(cfg.input_data),
-            Path(cfg.output_data),
-            runtime=cfg.runtime,
-            device=device,
-            ep=cfg.ep,
-            device_luid=cfg.device_luid,
-            backend=cfg.backend,
-            lowering_target="dml" if target == "disable-d3d12" else target,
-            allow_cpu_fallback=cfg.allow_cpu_fallback,
-            overwrite=overwrite,
-            reference=Path(cfg.reference_path) if cfg.reference_path else None,
-            report_path=Path(cfg.output_path) if cfg.output_path else None,
-        )
+        result = evaluate(cfg, overwrite=overwrite)
     except click.ClickException:
         raise
     except Exception as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(json.dumps(receipt))
+    click.echo(json.dumps(result.to_dict(), allow_nan=False))
 
 
 def _build_eval_config(
@@ -616,10 +567,11 @@ def _build_eval_config(
     # ── Config file layer (only explicitly-present keys) ──
     if config_file is not None:
         _, raw = cli_utils.load_build_config(config_file)
+        eval_data = raw.get("eval") or {}
 
         # Loader task as lowest-priority fallback
         loader_section = raw.get("loader") or {}
-        if "task" in loader_section:
+        if "task" in loader_section and not (cfg.whole_feed or eval_data.get("whole_feed")):
             cfg.task = loader_section["task"]
 
         # Compile EP as fallback for --ep
@@ -628,7 +580,6 @@ def _build_eval_config(
             cfg.ep = compile_section["execution_provider"]
 
         # Eval section overrides loader/compile fallbacks
-        eval_data = raw.get("eval")
         if eval_data:
             config_fields.update(eval_data)
             cfg = merge_config(cfg, eval_data)

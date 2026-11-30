@@ -98,7 +98,7 @@ def capture_ort(
     inputs: dict[str, np.ndarray],
     *,
     device: str,
-    ep: str,
+    ep: str | None,
     device_luid: str | None = None,
     lowering_target: str | None = None,
     allow_cpu_fallback: bool | None = None,
@@ -108,6 +108,12 @@ def capture_ort(
 
     if model.suffix.lower() != ".onnx":
         raise ValueError("ORT capture requires a local .onnx model.")
+    ep = ep or ("cpu" if device == "cpu" else "auto")
+    if device == "auto" or ep == "auto":
+        from .session import EPDeviceTarget, resolve_device
+
+        target = resolve_device(EPDeviceTarget(ep=ep, device=device))
+        device, ep = target.device, target.ep
     provider = normalize_ep_name(ep)
     if device == "cpu":
         if provider != "CPUExecutionProvider" or any(

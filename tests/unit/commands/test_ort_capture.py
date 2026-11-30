@@ -14,7 +14,7 @@ import onnxruntime as ort
 import pytest
 
 from winml.modelkit._ort_capture import capture_ort
-from winml.modelkit.session import WinMLEPRegistry
+from winml.modelkit.session import EPDeviceTarget, WinMLEPRegistry
 
 
 @pytest.mark.parametrize(
@@ -118,6 +118,23 @@ def test_gpu_capture_rejects_mismatched_adapter_before_opening_model(tmp_path):
                 device_luid="0x00000000_0x00000042",
             )
     create.assert_not_called()
+
+
+def test_gpu_without_ep_uses_device_resolver(tmp_path):
+    model = tmp_path / "model.onnx"
+    selected = EPDeviceTarget(ep="DmlExecutionProvider", device="gpu")
+    session = Mock()
+    session.get_providers.return_value = [selected.ep]
+    session.get_inputs.return_value = session.get_outputs.return_value = []
+    session.run.return_value = []
+    with (
+        patch("winml.modelkit.session.resolve_device", return_value=selected) as resolve,
+        patch("winml.modelkit._ort_capture._gpu_session", return_value=(session, {})) as bind,
+    ):
+        _, receipt = capture_ort(model, {}, device="gpu", ep=None, device_luid="adapter")
+    resolve.assert_called_once_with(EPDeviceTarget(ep="auto", device="gpu"))
+    bind.assert_called_once_with(model, {}, selected.ep, "adapter", None, None)
+    assert receipt["providers"] == [selected.ep]
 
 
 @pytest.mark.parametrize(

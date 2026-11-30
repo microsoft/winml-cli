@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Capture-mode routing and option compatibility for the public eval command."""
+"""Whole-feed routing and option compatibility for the public compare command."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
+def test_whole_feed_config_overrides_and_independent_reference_device(tmp_path: Path) -> None:
     model = tmp_path / "model.onnx"
     feed = tmp_path / "feed.npz"
     model.touch()
@@ -34,7 +34,8 @@ def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
         json.dumps(
             {
                 "eval": {
-                    "mode": "capture",
+                    "mode": "compare",
+                    "whole_feed": True,
                     "model_path": str(model),
                     "input_data": str(feed),
                     "output_data": str(tensors),
@@ -46,9 +47,8 @@ def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
             }
         )
     )
-    with patch(
-        "winml.modelkit._tensor_capture.capture_outputs", return_value={"output": str(tensors)}
-    ) as capture:
+    receipt = {"output": str(tensors), "metrics": {}}
+    with patch("winml.modelkit._tensor_capture.capture_outputs", return_value=receipt) as capture:
         result = CliRunner().invoke(
             main,
             [
@@ -60,16 +60,18 @@ def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
                 "--reference",
                 str(model),
                 "--reference-device",
-                "cpu",
+                "gpu",
                 "--reference-ep",
-                "cpu",
+                "dml",
+                "--reference-device-luid",
+                "0x00000000_0x00000008",
                 "--cgc-lowering-target",
                 "disable-d3d12",
                 "--no-allow-cpu-fallback",
             ],
         )
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == {"output": str(tensors)}
+    assert json.loads(result.stdout) == receipt
     capture.assert_called_once_with(
         model,
         feed,
@@ -83,14 +85,18 @@ def test_capture_config_overrides_and_cpu_reference(tmp_path: Path) -> None:
         allow_cpu_fallback=False,
         overwrite=False,
         reference=model,
+        reference_device="gpu",
+        reference_ep="dml",
+        reference_device_luid="0x00000000_0x00000008",
         report_path=report,
     )
 
 
-def test_capture_config_round_trip_omits_dataset_defaults() -> None:
+def test_whole_feed_config_round_trip_omits_dataset_defaults() -> None:
     cfg = WinMLEvaluationConfig.from_dict(
         {
-            "mode": "capture",
+            "mode": "compare",
+            "whole_feed": True,
             "model_path": "model.onnx",
             "input_data": "feed.npz",
             "output_data": "result.npz",
@@ -107,13 +113,12 @@ def test_capture_config_round_trip_omits_dataset_defaults() -> None:
     ("options", "message"),
     [
         (["--dataset", "unrelated"], "--dataset"),
-        (["--reference-ep", "cpu"], "require --reference"),
-        (["--reference", "reference.onnx", "--reference-device", "gpu"], "--reference-device cpu"),
-        (["--reference-device-luid", "1"], "--reference-device-luid"),
+        (["--reference-ep", "cpu"], "--reference"),
+        (["--reference-device-luid", "0x00000000_0x00000008"], "--reference"),
         (["--schema"], "--schema"),
     ],
 )
-def test_capture_rejects_incompatible_options(
+def test_whole_feed_rejects_incompatible_options(
     tmp_path: Path, options: list[str], message: str
 ) -> None:
     model = tmp_path / "model.onnx"
@@ -125,7 +130,8 @@ def test_capture_rejects_incompatible_options(
         [
             "eval",
             "--mode",
-            "capture",
+            "compare",
+            "--whole-feed",
             "-m",
             str(model),
             "--input-data",
@@ -139,31 +145,77 @@ def test_capture_rejects_incompatible_options(
     assert message in result.output
 
 
-def test_capture_rejects_dataset_in_config(tmp_path: Path) -> None:
+def test_whole_feed_rejects_dataset_in_config(tmp_path: Path) -> None:
     config = tmp_path / "config.json"
-    config.write_text(json.dumps({"eval": {"mode": "capture", "dataset": {"shuffle": True}}}))
+    config.write_text(
+        json.dumps({"eval": {"mode": "compare", "whole_feed": True, "dataset": {"shuffle": True}}})
+    )
     result = CliRunner().invoke(main, ["eval", "--config", str(config)])
     assert result.exit_code != 0
     assert "eval.dataset" in result.output
 
 
-def test_default_eval_rejects_capture_output() -> None:
-    result = CliRunner().invoke(main, ["eval", "--output-data", "out.npz"])
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--output-data", "out.npz"],
+        ["--cgc-lowering-target", "auto"],
+        ["--no-allow-cpu-fallback"],
+    ],
+)
+def test_sampled_compare_rejects_whole_feed_options(options: list[str]) -> None:
+    result = CliRunner().invoke(main, ["eval", "--mode", "compare", *options])
     assert result.exit_code != 0
-    assert "require --mode capture" in result.output
+    assert "--whole-feed" in result.output
 
 
-def test_schema_rejects_capture_selected_by_config(tmp_path: Path) -> None:
+def test_whole_feed_requires_compare_mode() -> None:
+    result = CliRunner().invoke(main, ["eval", "--whole-feed"])
+    assert result.exit_code != 0
+    assert "--mode compare" in result.output
+
+
+def test_capture_is_not_a_separate_public_mode() -> None:
+    result = CliRunner().invoke(main, ["eval", "--mode", "capture"])
+    assert result.exit_code != 0
+    assert "Invalid value for '--mode'" in result.output
+
+
+def test_whole_feed_requires_a_reference_or_an_output(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    feed = tmp_path / "input.npz"
+    model.touch()
+    feed.touch()
+    result = CliRunner().invoke(
+        main,
+        ["eval", "--mode", "compare", "--whole-feed", "-m", str(model), "--input-data", str(feed)],
+    )
+    assert result.exit_code != 0
+    assert "--reference" in result.output and "--output-data" in result.output
+
+
+def test_whole_feed_requires_explicit_input(tmp_path: Path) -> None:
+    model = tmp_path / "model.onnx"
+    model.touch()
+    result = CliRunner().invoke(
+        main,
+        ["eval", "--mode", "compare", "--whole-feed", "-m", str(model), "--reference", str(model)],
+    )
+    assert result.exit_code != 0
+    assert "--input-data" in result.output
+
+
+def test_schema_rejects_whole_feed_selected_by_config(tmp_path: Path) -> None:
     config = tmp_path / "settings.json"
-    config.write_text(json.dumps({"eval": {"mode": "capture"}}))
+    config.write_text(json.dumps({"eval": {"mode": "compare", "whole_feed": True}}))
     result = CliRunner().invoke(
         main, ["eval", "--schema", "--task", "fill-mask", "--config", str(config)]
     )
     assert result.exit_code != 0
-    assert "--schema" in result.output and "capture" in result.output
+    assert "--schema" in result.output and "--whole-feed" in result.output
 
 
-def test_missing_capture_reference_fails_before_backend(tmp_path: Path) -> None:
+def test_missing_whole_feed_reference_fails_before_backend(tmp_path: Path) -> None:
     model = tmp_path / "candidate.onnx"
     feed = tmp_path / "feed.npz"
     model.touch()
@@ -175,7 +227,8 @@ def test_missing_capture_reference_fails_before_backend(tmp_path: Path) -> None:
             [
                 "eval",
                 "--mode",
-                "capture",
+                "compare",
+                "--whole-feed",
                 "-m",
                 str(model),
                 "--device",

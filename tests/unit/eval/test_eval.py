@@ -61,6 +61,45 @@ class TestPreparePipeline:
 class TestEvaluationConfig:
     """Tests for config and result dataclasses."""
 
+    def test_python_whole_feed_uses_the_same_report_as_the_cli(self, tmp_path):
+        from winml.modelkit.eval import evaluate
+
+        model = tmp_path / "model.onnx"
+        model.touch()
+        cfg = WinMLEvaluationConfig(
+            mode="compare",
+            whole_feed=True,
+            model_path=str(model),
+            input_data="feed.npz",
+            reference_path=str(model),
+        )
+        receipt = {
+            "mode": "compare",
+            "whole_feed": True,
+            "dataset": {"samples": 1},
+            "metrics": {"cosine_similarity_min": {"logits": 1.0}},
+            "comparison": {"whole_model": {"cosine_similarity": 1.0}},
+        }
+        with patch("winml.modelkit._tensor_capture.capture_outputs", return_value=receipt) as run:
+            result = evaluate(cfg)
+
+        run.assert_called_once()
+        assert result.num_samples == 1
+        assert result.to_dict() == receipt
+        assert result.metrics == receipt["metrics"]
+        assert cfg.device == "auto"
+
+    def test_python_whole_feed_rejects_dataset_before_running(self):
+        from winml.modelkit.eval import evaluate
+
+        cfg = WinMLEvaluationConfig(
+            mode="compare",
+            whole_feed=True,
+            dataset=DatasetConfig(samples=3),
+        )
+        with pytest.raises(ValueError, match="dataset"):
+            evaluate(cfg)
+
     def test_config_roundtrip(self):
         config = WinMLEvaluationConfig(
             model_id="test/model",
