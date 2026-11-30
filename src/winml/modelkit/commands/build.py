@@ -1163,6 +1163,7 @@ def build(
                         ep=request_ep_value,
                         device=request_device,
                     )
+                    assert target_ep is not None
                     if cfg.export is not None and not cfg.export.compatibility:
                         cfg.export.compatibility = resolve_export_compatibility(
                             (ExportPolicyTarget(ep=target_ep, device=target_device),)

@@ -195,10 +195,11 @@ def test_regular_compilation_binding_uses_the_existing_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = Mock()
-    monkeypatch.setattr(WinMLEPRegistry, "instance", Mock(return_value=registry))
     target = EPDeviceTarget(ep="cpu", device="cpu")
-    with bind_compilation_device(target, ep_config=EPConfig()) as bound:
-        assert bound is registry.auto_device.return_value
+    with monkeypatch.context() as scoped:
+        scoped.setattr(WinMLEPRegistry, "instance", Mock(return_value=registry))
+        with bind_compilation_device(target, ep_config=EPConfig()) as bound:
+            assert bound is registry.auto_device.return_value
     registry.auto_device.assert_called_once_with(target)
 
 

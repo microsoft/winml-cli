@@ -419,7 +419,7 @@ def compile(
 
         destination = output or (output_dir or model[0].parent) / f"{model[0].stem}_ctx.onnx"
         cli_utils.guard_output(destination, overwrite)
-        config = WinMLCompileConfig(
+        config: WinMLCompileConfig | None = WinMLCompileConfig(
             ep_config=EPConfig(
                 provider=cast("EPAlias", ep_name),
                 provider_options=provider_options,
