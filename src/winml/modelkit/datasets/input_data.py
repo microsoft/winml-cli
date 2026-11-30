@@ -11,15 +11,16 @@ same real inputs). :func:`load_input_data` validates and dtype-casts the
 archive against a model's I/O config; :class:`InputDataDataset` wraps the
 loaded archive as a torch dataset the compare loop can iterate.
 
-The two commands interpret the *same* ``.npz`` differently, so an archive is
-not always reusable across them:
+The requested sampling policy controls how the NPZ is used:
 
 * ``winml perf`` runs the whole archive as a **single batch** (its leading
   axis is the batch dimension of one benchmarked call).
-* ``winml eval --mode compare`` treats the leading axis as the **sample
+* By default, ``winml eval --mode compare`` treats the leading axis as the **sample
   axis** and runs each sample independently, chunked to the candidate's batch
   size (a dynamic batch collapses to one row per run), so the similarity table
   reflects a distribution across samples rather than a single call.
+* With ``--whole-feed``, compare submits the entire archive once per model
+  using the input names, dtypes and shapes as supplied.
 """
 
 from __future__ import annotations

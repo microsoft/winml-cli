@@ -19,10 +19,17 @@ if TYPE_CHECKING:
 
 
 def validate_input_names(inputs: Mapping[str, object], expected_names: Sequence[str]) -> None:
-    if set(expected_names) != inputs.keys():
+    missing = [name for name in expected_names if name not in inputs]
+    unexpected = [name for name in inputs if name not in expected_names]
+    if missing or unexpected:
+        parts = []
+        if missing:
+            parts.append(f"missing {missing}")
+        if unexpected:
+            parts.append(f"unexpected {unexpected}")
         raise click.UsageError(
-            "--input-data keys do not match the model inputs. "
-            f"Expected one array per input: {list(expected_names)}. Found: {list(inputs)}."
+            f"--input-data keys do not match the model inputs ({', '.join(parts)}). "
+            f"Expected exactly: {list(expected_names)}."
         )
 
 
