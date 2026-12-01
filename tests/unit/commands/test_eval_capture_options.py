@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Whole-feed routing and option compatibility for the public compare command."""
+"""Input interpretation and option compatibility for the public compare command."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def test_whole_feed_config_overrides_and_independent_reference_device(tmp_path: Path) -> None:
+def test_whole_input_config_overrides_and_independent_reference_device(tmp_path: Path) -> None:
     model = tmp_path / "model.onnx"
     feed = tmp_path / "feed.npz"
     model.touch()
@@ -35,7 +35,7 @@ def test_whole_feed_config_overrides_and_independent_reference_device(tmp_path: 
             {
                 "eval": {
                     "mode": "compare",
-                    "whole_feed": True,
+                    "input_mode": "whole",
                     "model_path": str(model),
                     "input_data": str(feed),
                     "output_data": str(tensors),
@@ -92,11 +92,11 @@ def test_whole_feed_config_overrides_and_independent_reference_device(tmp_path: 
     )
 
 
-def test_whole_feed_config_round_trip_omits_dataset_defaults() -> None:
+def test_whole_input_config_round_trip_omits_dataset_defaults() -> None:
     cfg = WinMLEvaluationConfig.from_dict(
         {
             "mode": "compare",
-            "whole_feed": True,
+            "input_mode": "whole",
             "model_path": "model.onnx",
             "input_data": "feed.npz",
             "output_data": "result.npz",
@@ -105,6 +105,7 @@ def test_whole_feed_config_round_trip_omits_dataset_defaults() -> None:
         }
     )
     data = cfg.to_dict()
+    assert data["input_mode"] == "whole"
     assert "dataset" not in data and "device" not in data
     assert WinMLEvaluationConfig.from_dict(data) == cfg
 
@@ -118,7 +119,7 @@ def test_whole_feed_config_round_trip_omits_dataset_defaults() -> None:
         (["--schema"], "--schema"),
     ],
 )
-def test_whole_feed_rejects_incompatible_options(
+def test_whole_input_rejects_incompatible_options(
     tmp_path: Path, options: list[str], message: str
 ) -> None:
     model = tmp_path / "model.onnx"
@@ -131,7 +132,8 @@ def test_whole_feed_rejects_incompatible_options(
             "eval",
             "--mode",
             "compare",
-            "--whole-feed",
+            "--input-mode",
+            "whole",
             "-m",
             str(model),
             "--input-data",
@@ -145,10 +147,12 @@ def test_whole_feed_rejects_incompatible_options(
     assert message in result.output
 
 
-def test_whole_feed_rejects_dataset_in_config(tmp_path: Path) -> None:
+def test_whole_input_rejects_dataset_in_config(tmp_path: Path) -> None:
     config = tmp_path / "config.json"
     config.write_text(
-        json.dumps({"eval": {"mode": "compare", "whole_feed": True, "dataset": {"shuffle": True}}})
+        json.dumps(
+            {"eval": {"mode": "compare", "input_mode": "whole", "dataset": {"shuffle": True}}}
+        )
     )
     result = CliRunner().invoke(main, ["eval", "--config", str(config)])
     assert result.exit_code != 0
@@ -163,16 +167,46 @@ def test_whole_feed_rejects_dataset_in_config(tmp_path: Path) -> None:
         ["--no-allow-cpu-fallback"],
     ],
 )
-def test_sampled_compare_rejects_whole_feed_options(options: list[str]) -> None:
+def test_sampled_compare_rejects_whole_input_options(options: list[str]) -> None:
     result = CliRunner().invoke(main, ["eval", "--mode", "compare", *options])
     assert result.exit_code != 0
-    assert "--whole-feed" in result.output
+    assert "--input-mode whole" in result.output
 
 
-def test_whole_feed_requires_compare_mode() -> None:
-    result = CliRunner().invoke(main, ["eval", "--whole-feed"])
+@pytest.mark.parametrize("input_mode", ["whole", "samples"])
+def test_explicit_input_mode_requires_compare_mode(input_mode: str) -> None:
+    result = CliRunner().invoke(main, ["eval", "--input-mode", input_mode])
     assert result.exit_code != 0
     assert "--mode compare" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "option"),
+    [(["--input-mode", "batch"], "--input-mode"), (["--whole-feed"], "--whole-feed")],
+)
+def test_unrecognized_input_option_is_rejected(args: list[str], option: str) -> None:
+    result = CliRunner().invoke(main, ["eval", "--mode", "compare", *args])
+    assert result.exit_code != 0
+    assert option in result.output
+
+
+@pytest.mark.parametrize(
+    ("config_entry", "options"),
+    [
+        ({"input_mode": "batch"}, []),
+        ({"input_mode": True}, []),
+        ({"whole_feed": True}, []),
+        ({"whole_feed": True}, ["--schema", "--task", "fill-mask"]),
+    ],
+)
+def test_invalid_input_config_is_reported(
+    tmp_path: Path, config_entry: dict[str, object], options: list[str]
+) -> None:
+    config = tmp_path / "settings.json"
+    config.write_text(json.dumps({"eval": {"mode": "compare", **config_entry}}))
+    result = CliRunner().invoke(main, ["eval", "--config", str(config), *options])
+    assert result.exit_code != 0
+    assert "input_mode" in result.output or "--input-mode" in result.output
 
 
 def test_capture_is_not_a_separate_public_mode() -> None:
@@ -181,41 +215,66 @@ def test_capture_is_not_a_separate_public_mode() -> None:
     assert "Invalid value for '--mode'" in result.output
 
 
-def test_whole_feed_requires_a_reference_or_an_output(tmp_path: Path) -> None:
+def test_whole_input_requires_a_reference_or_an_output(tmp_path: Path) -> None:
     model = tmp_path / "model.onnx"
     feed = tmp_path / "input.npz"
     model.touch()
     feed.touch()
     result = CliRunner().invoke(
         main,
-        ["eval", "--mode", "compare", "--whole-feed", "-m", str(model), "--input-data", str(feed)],
+        [
+            "eval",
+            "--mode",
+            "compare",
+            "--input-mode",
+            "whole",
+            "-m",
+            str(model),
+            "--input-data",
+            str(feed),
+        ],
     )
     assert result.exit_code != 0
     assert "--reference" in result.output and "--output-data" in result.output
 
 
-def test_whole_feed_requires_explicit_input(tmp_path: Path) -> None:
+def test_whole_input_requires_explicit_input(tmp_path: Path) -> None:
     model = tmp_path / "model.onnx"
     model.touch()
     result = CliRunner().invoke(
         main,
-        ["eval", "--mode", "compare", "--whole-feed", "-m", str(model), "--reference", str(model)],
+        [
+            "eval",
+            "--mode",
+            "compare",
+            "--input-mode",
+            "whole",
+            "-m",
+            str(model),
+            "--reference",
+            str(model),
+        ],
     )
     assert result.exit_code != 0
     assert "--input-data" in result.output
 
 
-def test_schema_rejects_whole_feed_selected_by_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize("override", [[], ["--input-mode", "samples"]])
+def test_schema_respects_input_mode_precedence(tmp_path: Path, override: list[str]) -> None:
     config = tmp_path / "settings.json"
-    config.write_text(json.dumps({"eval": {"mode": "compare", "whole_feed": True}}))
+    config.write_text(json.dumps({"eval": {"mode": "compare", "input_mode": "whole"}}))
     result = CliRunner().invoke(
-        main, ["eval", "--schema", "--task", "fill-mask", "--config", str(config)]
+        main, ["eval", "--schema", "--task", "fill-mask", "--config", str(config), *override]
     )
-    assert result.exit_code != 0
-    assert "--schema" in result.output and "--whole-feed" in result.output
+    if override:
+        assert result.exit_code == 0, result.output
+        assert "fill-mask" in result.output
+    else:
+        assert result.exit_code != 0
+        assert "--schema" in result.output and "--input-mode whole" in result.output
 
 
-def test_missing_whole_feed_reference_fails_before_backend(tmp_path: Path) -> None:
+def test_missing_whole_input_reference_fails_before_backend(tmp_path: Path) -> None:
     model = tmp_path / "candidate.onnx"
     feed = tmp_path / "feed.npz"
     model.touch()
@@ -228,7 +287,8 @@ def test_missing_whole_feed_reference_fails_before_backend(tmp_path: Path) -> No
                 "eval",
                 "--mode",
                 "compare",
-                "--whole-feed",
+                "--input-mode",
+                "whole",
                 "-m",
                 str(model),
                 "--device",

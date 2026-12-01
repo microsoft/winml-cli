@@ -12,16 +12,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ..utils.constants import EPNameOrAlias, RuntimeBackend
-from ..utils.eval_utils import EvalMode
+from ..utils.eval_utils import EvalMode, InputMode, parse_input_mode, read_input_mode
 
 
 EvalRuntime = Literal["winml-ort", "winml-runtime", "pytorch"]
 
-# Whole-feed comparison operates on already-built local models.
-WHOLE_FEED_OPTIONS = frozenset(
+# Comparing a whole input operates on already-built local models.
+WHOLE_INPUT_OPTIONS = frozenset(
     {
         "mode",
-        "whole_feed",
+        "input_mode",
         "model_path",
         "runtime",
         "backend",
@@ -134,10 +134,11 @@ class WinMLEvaluationConfig:
             composite models (e.g. ``{"image-encoder": "...", "text-encoder": "..."}``).
             None = build from model_id.
         input_data: Named NPZ inputs for compare. By default the first axis is the
-            sample axis. With ``whole_feed=True`` the archive is one inference input.
-        whole_feed: Submit the exact NPZ once per requested backend, preserving shapes
-            and dtypes. Requires a local model and either output_data or reference_path.
-        output_data: Optional destination for all named candidate outputs in whole-feed compare.
+            sample axis. With ``input_mode="whole"`` the archive is one inference input.
+        input_mode: How compare interprets the NPZ. ``"samples"`` uses the model's
+            sample batching rules. ``"whole"`` preserves every input shape and dtype
+            and requires a local model and either reference_path or output_data.
+        output_data: Optional destination for named candidate outputs with ``input_mode="whole"``.
         cgc_lowering_target: Optional GPU CGC compiler target for source ONNX capture.
         allow_cpu_fallback: Optional WinMLCG execution provider fallback policy for capture.
         reference_path: Path to an ONNX file used as the reference in
@@ -188,7 +189,7 @@ class WinMLEvaluationConfig:
     model_id: str | None = None
     model_path: str | dict[str, str] | None = None
     input_data: str | None = None
-    whole_feed: bool = field(default=False, kw_only=True)
+    input_mode: InputMode = field(default="samples", kw_only=True)
     output_data: str | None = field(default=None, kw_only=True)
     cgc_lowering_target: str | None = field(default=None, kw_only=True)
     allow_cpu_fallback: bool | None = field(default=None, kw_only=True)
@@ -241,23 +242,23 @@ class WinMLEvaluationConfig:
             return "cuda"
         return "cpu"
 
-    def validate_whole_feed_options(self) -> None:
-        """Reject whole-feed controls on a sample-based evaluation."""
-        if not isinstance(self.whole_feed, bool):
-            raise TypeError("eval.whole_feed must be a boolean.")
-        if self.whole_feed and self.mode != "compare":
-            raise ValueError("--whole-feed requires --mode compare.")
-        if self.whole_feed:
+    def validate_input_mode_options(self) -> None:
+        """Validate input interpretation and the options supported by that mode."""
+        if parse_input_mode(self.input_mode) == "whole":
+            if self.mode != "compare":
+                raise ValueError("--input-mode whole requires --mode compare.")
             defaults = WinMLEvaluationConfig()
             invalid = [
                 f.name
                 for f in fields(self)
-                if f.name not in WHOLE_FEED_OPTIONS
+                if f.name not in WHOLE_INPUT_OPTIONS
                 and not f.name.startswith("_")
                 and getattr(self, f.name) != getattr(defaults, f.name)
             ]
             if invalid:
-                raise ValueError("Unsupported options for --whole-feed: " + ", ".join(invalid))
+                raise ValueError(
+                    f"Unsupported options for --input-mode whole: {', '.join(invalid)}"
+                )
         elif any(
             v is not None
             for v in (
@@ -268,7 +269,7 @@ class WinMLEvaluationConfig:
         ):
             raise ValueError(
                 "--output-data, --cgc-lowering-target and --allow-cpu-fallback "
-                "require --mode compare --whole-feed."
+                "require --mode compare --input-mode whole."
             )
 
     def to_dict(self) -> dict:
@@ -282,8 +283,8 @@ class WinMLEvaluationConfig:
             result["model_path"] = self.model_path
         if self.input_data is not None:
             result["input_data"] = self.input_data
-        if self.whole_feed:
-            result["whole_feed"] = True
+        if self.mode == "compare" or self.input_mode != "samples":
+            result["input_mode"] = self.input_mode
         if self.output_data is not None:
             result["output_data"] = str(self.output_data)
         if self.cgc_lowering_target is not None:
@@ -299,7 +300,7 @@ class WinMLEvaluationConfig:
             result["reference_ep"] = self.reference_ep
         if self.task is not None:
             result["task"] = self.task
-        if self.device != "auto" or not self.whole_feed:
+        if self.device != "auto" or self.input_mode != "whole":
             result["device"] = self.device
         if self.device_luid is not None:
             result["device_luid"] = self.device_luid
@@ -323,13 +324,13 @@ class WinMLEvaluationConfig:
             result["shape_config"] = self.shape_config
         if self.export_overrides:
             result["export_overrides"] = _serialize_export_overrides(self.export_overrides)
-        if not self.whole_feed:
+        if self.input_mode != "whole":
             result["dataset"] = self.dataset.to_dict()
         if self.output_path is not None:
             result["output_path"] = str(self.output_path)
         if self.mode != "onnx":
             result["mode"] = self.mode
-        if not self.whole_feed and self.runtime in ("winml-ort", "winml-runtime"):
+        if self.input_mode != "whole" and self.runtime in ("winml-ort", "winml-runtime"):
             result["skip_build"] = self.skip_build
             result["use_cache"] = self.use_cache
             result["rebuild"] = self.rebuild
@@ -358,7 +359,7 @@ class WinMLEvaluationConfig:
             model_id=data.get("model_id"),
             model_path=data.get("model_path"),
             input_data=data.get("input_data"),
-            whole_feed=data.get("whole_feed", False),
+            input_mode=read_input_mode(data),
             output_data=data.get("output_data"),
             cgc_lowering_target=data.get("cgc_lowering_target"),
             allow_cpu_fallback=data.get("allow_cpu_fallback"),

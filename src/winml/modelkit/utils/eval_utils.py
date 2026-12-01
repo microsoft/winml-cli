@@ -13,12 +13,35 @@ that importing it does not load the heavy ``winml.modelkit.eval`` package
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, TypeAlias, get_args
+from typing import TYPE_CHECKING, Literal, TypeAlias, get_args
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 EvalMode: TypeAlias = Literal["onnx", "compare"]
+InputMode: TypeAlias = Literal["samples", "whole"]
 
 EVAL_MODES: tuple[EvalMode, ...] = get_args(EvalMode)
+INPUT_MODES: tuple[InputMode, ...] = get_args(InputMode)
+
+
+def parse_input_mode(value: object) -> InputMode:
+    """Validate how compare interprets an input archive."""
+    if value not in INPUT_MODES:
+        raise ValueError(f"Invalid eval.input_mode {value!r}; choose 'samples' or 'whole'.")
+    return value
+
+
+def read_input_mode(section: Mapping[str, object], *, override: str | None = None) -> InputMode:
+    """Read the effective input mode from an eval config and an optional CLI override."""
+    # Unknown config fields are normally ignored. Ignoring this former flag would
+    # silently split an archive that the caller intended to run as one input.
+    if "whole_feed" in section:
+        raise ValueError("Replace eval.whole_feed with eval.input_mode ('samples' or 'whole').")
+    value = section.get("input_mode", "samples") if override is None else override
+    return parse_input_mode(value)
 
 
 @dataclass(frozen=True)

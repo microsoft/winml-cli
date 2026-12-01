@@ -21,7 +21,7 @@ from winml.modelkit.eval.metrics.tensor_similarity import (
 _STATS = ("mean", "std", "min", "max")
 
 
-def test_whole_feed_metrics_with_unrepresentable_decibels():
+def test_whole_input_metrics_with_unrepresentable_decibels():
     from winml.modelkit._tensor_capture import _compare, _feed_statistics
 
     reference = {"far": np.array([1e-250]), "normal": np.array([1.0, 0.0])}

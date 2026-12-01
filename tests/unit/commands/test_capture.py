@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Exercise whole-feed comparison and output export against real ONNX graphs."""
+"""Exercise whole-input comparison and output export against real ONNX graphs."""
 
 from __future__ import annotations
 
@@ -13,23 +13,23 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile, ZipInfo
 
 import numpy as np
-import onnx
 import onnxruntime as ort
 import pytest
 from click.testing import CliRunner, Result
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper, load, numpy_helper, save, save_model
 
 from winml.modelkit.cli import main
 
 
-def _compare_whole_feed(model: Path, feed: Path, output: Path | None, *options: str) -> Result:
+def _compare_whole_input(model: Path, feed: Path, output: Path | None, *options: str) -> Result:
     return CliRunner().invoke(
         main,
         [
             "eval",
             "--mode",
             "compare",
-            "--whole-feed",
+            "--input-mode",
+            "whole",
             "-m",
             str(model),
             "--input-data",
@@ -50,13 +50,13 @@ def batch_model(tmp_path: Path) -> Path:
             helper.make_node("ReduceSum", ["X"], ["sum"], axes=[0], keepdims=0),
             helper.make_node("ArgMax", ["X"], ["index"], axis=1, keepdims=0),
         ],
-        "whole_feed",
+        "whole_input",
         [x],
         [total, index],
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)], ir_version=8)
     path = tmp_path / "model.onnx"
-    onnx.save(model, path)
+    save(model, path)
     return path
 
 
@@ -67,17 +67,18 @@ def feed(tmp_path: Path) -> Path:
     return path
 
 
-def test_whole_feed_runs_once_and_preserves_all_outputs(batch_model: Path, feed: Path) -> None:
+def test_whole_input_runs_once_and_preserves_all_outputs(batch_model: Path, feed: Path) -> None:
     output = feed.with_name("outputs.npz")
     originals = (batch_model.read_bytes(), feed.read_bytes())
     with patch.object(
         ort.InferenceSession, "run", autospec=True, side_effect=ort.InferenceSession.run
     ) as run:
-        result = _compare_whole_feed(batch_model, feed, output, "--ep", "cpu")
+        result = _compare_whole_input(batch_model, feed, output, "--ep", "cpu")
     assert result.exit_code == 0, result.output
     run.assert_called_once()
     receipt = json.loads(result.stdout)
     assert receipt["providers"] == ["CPUExecutionProvider"]
+    assert receipt["input_mode"] == "whole"
     assert receipt["metrics"] == {}
     with np.load(feed, allow_pickle=False) as inputs, np.load(output, allow_pickle=False) as actual:
         assert set(actual.files) == {"sum", "index"}
@@ -86,8 +87,9 @@ def test_whole_feed_runs_once_and_preserves_all_outputs(batch_model: Path, feed:
     assert (batch_model.read_bytes(), feed.read_bytes()) == originals
 
 
+@pytest.mark.parametrize("selection", ["default", "samples", "override-config"])
 def test_compare_still_evaluates_dynamic_batch_one_row_at_a_time(
-    batch_model: Path, feed: Path
+    batch_model: Path, feed: Path, selection: str
 ) -> None:
     from winml.modelkit.onnx import get_io_config
 
@@ -95,6 +97,11 @@ def test_compare_still_evaluates_dynamic_batch_one_row_at_a_time(
     model = Mock(io_config=get_io_config(batch_model), onnx_path=batch_model)
     model.side_effect = lambda **inputs: {"sum": inputs["X"].sum(dim=0)}
     report = feed.with_name("sampled.json")
+    options = [] if selection == "default" else ["--input-mode", "samples"]
+    if selection == "override-config":
+        config = feed.with_suffix(".json")
+        config.write_text(json.dumps({"eval": {"input_mode": "whole"}}))
+        options += ["--config", str(config)]
     with patch("winml.modelkit.eval.evaluate.load_model", return_value=model):
         result = CliRunner().invoke(
             main,
@@ -102,6 +109,7 @@ def test_compare_still_evaluates_dynamic_batch_one_row_at_a_time(
                 "eval",
                 "--mode",
                 "compare",
+                *options,
                 "-m",
                 str(batch_model),
                 "--reference",
@@ -119,6 +127,7 @@ def test_compare_still_evaluates_dynamic_batch_one_row_at_a_time(
     assert result.exit_code == 0, result.output
     assert [tuple(call.kwargs["X"].shape) for call in model.call_args_list] == [(1, 2)] * 4
     sampled = json.loads(report.read_bytes())
+    assert sampled["input_mode"] == "samples"
     assert sampled["dataset"]["samples"] == 2
     assert sampled["metrics"]["cosine_similarity_min"]["sum"] == pytest.approx(1)
 
@@ -135,7 +144,7 @@ def test_external_weight_scalar_and_unrestricted_output_name(tmp_path: Path) -> 
         [numpy_helper.from_array(weight, "w")],
     )
     model = tmp_path / "external.onnx"
-    onnx.save_model(
+    save_model(
         helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8),
         model,
         save_as_external_data=True,
@@ -148,13 +157,13 @@ def test_external_weight_scalar_and_unrestricted_output_name(tmp_path: Path) -> 
     feed = tmp_path / "inputs.npz"
     np.savez(feed, x=x)
     output = tmp_path / "outputs.npz"
-    result = _compare_whole_feed(model, feed, output, "--ep", "CPUExecutionProvider")
+    result = _compare_whole_input(model, feed, output, "--ep", "CPUExecutionProvider")
     assert result.exit_code == 0, result.output
     with np.load(output, allow_pickle=False) as actual:
         assert actual.files == ["file"]
         np.testing.assert_array_equal(actual["file"], x * weight, strict=True)
     assert weights.read_bytes() == original_weights
-    collision = _compare_whole_feed(model, feed, weights, "--overwrite")
+    collision = _compare_whole_input(model, feed, weights, "--overwrite")
     assert collision.exit_code != 0
     assert "external weight" in collision.output
     assert weights.read_bytes() == original_weights
@@ -163,20 +172,20 @@ def test_external_weight_scalar_and_unrestricted_output_name(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("save_outputs", "save_report"), [(True, True), (False, True), (False, False)]
 )
-def test_strict_reference_compares_whole_feed(
+def test_strict_reference_compares_whole_input(
     batch_model: Path, feed: Path, *, save_outputs: bool, save_report: bool
 ) -> None:
     reference = batch_model.with_name("reference.onnx")
-    graph = onnx.load(batch_model)
+    graph = load(batch_model)
     graph.graph.node[0].output[0] = "before_negation"
     graph.graph.node.append(helper.make_node("Neg", ["before_negation"], ["sum"]))
-    onnx.save(graph, reference)
+    save(graph, reference)
     output = feed.with_name("outputs.npz")
     report = feed.with_name("receipt.json")
     with patch.object(
         ort.InferenceSession, "run", autospec=True, side_effect=ort.InferenceSession.run
     ) as run:
-        result = _compare_whole_feed(
+        result = _compare_whole_input(
             batch_model,
             feed,
             output if save_outputs else None,
@@ -187,7 +196,7 @@ def test_strict_reference_compares_whole_feed(
     assert result.exit_code == 0, result.output
     assert run.call_count == 2  # one complete feed per side
     receipt = json.loads(result.stdout, parse_constant=pytest.fail)
-    assert receipt["mode"] == "compare" and receipt["whole_feed"] is True
+    assert receipt["mode"] == "compare" and receipt["input_mode"] == "whole"
     assert receipt["dataset"]["samples"] == 1
     assert report.exists() is save_report
     if save_report:
@@ -218,15 +227,15 @@ def test_strict_reference_compares_whole_feed(
 
 
 def test_incomplete_reference_preserves_prior_artifacts(batch_model: Path, feed: Path) -> None:
-    graph = onnx.load(batch_model)
+    graph = load(batch_model)
     del graph.graph.output[1]
     reference = batch_model.with_name("missing-output.onnx")
-    onnx.save(graph, reference)
+    save(graph, reference)
     output = feed.with_name("outputs.npz")
     report = feed.with_name("receipt.json")
     output.write_bytes(b"old archive")
     report.write_bytes(b"old receipt")
-    result = _compare_whole_feed(
+    result = _compare_whole_input(
         batch_model, feed, output, "--reference", str(reference), "-o", str(report), "--overwrite"
     )
     assert result.exit_code != 0
@@ -273,7 +282,7 @@ def test_unpublishable_report_rolls_back_replaced_archive(
         install(staged, destination, overwrite)
 
     monkeypatch.setattr(_tensor_capture, "_install", fail_report)
-    result = _compare_whole_feed(batch_model, feed, archive, "-o", str(report), "--overwrite")
+    result = _compare_whole_input(batch_model, feed, archive, "-o", str(report), "--overwrite")
     assert result.exit_code != 0
     assert "receipt is locked" in result.output
     assert archive.read_bytes() == b"old archive"
@@ -289,18 +298,18 @@ def test_rejects_invalid_feed(batch_model: Path, keys: tuple[str, ...], dtype: s
     feed = batch_model.with_suffix(".npz")
     np.savez(feed, **{key: np.ones((2, 2), dtype=dtype) for key in keys})
     output = batch_model.with_name("outputs.npz")
-    result = _compare_whole_feed(batch_model, feed, output)
+    result = _compare_whole_input(batch_model, feed, output)
     assert result.exit_code != 0
     assert not output.exists()
 
 
 def test_rejects_output_names_that_alias_another_npz_key(batch_model: Path, feed: Path) -> None:
-    model = onnx.load(batch_model)
+    model = load(batch_model)
     model.graph.node[1].output[0] = "sum.npy"
     model.graph.output[1].name = "sum.npy"
-    onnx.save(model, batch_model)
+    save(model, batch_model)
     output = feed.with_name("outputs.npz")
-    result = _compare_whole_feed(batch_model, feed, output)
+    result = _compare_whole_input(batch_model, feed, output)
     assert result.exit_code != 0
     assert "round-trip" in result.output
     assert not output.exists()
@@ -316,7 +325,7 @@ def test_refuses_unexpected_actual_provider(batch_model: Path, feed: Path) -> No
         ),
         patch.object(ort.InferenceSession, "run") as run,
     ):
-        result = _compare_whole_feed(batch_model, feed, output)
+        result = _compare_whole_input(batch_model, feed, output)
     assert result.exit_code != 0
     assert "OpenVINOExecutionProvider" in result.output
     run.assert_not_called()
@@ -326,10 +335,10 @@ def test_refuses_unexpected_actual_provider(batch_model: Path, feed: Path) -> No
 def test_replacing_existing_output_requires_overwrite(batch_model: Path, feed: Path) -> None:
     output = feed.with_name("outputs.npz")
     output.write_bytes(b"previous result")
-    rejected = _compare_whole_feed(batch_model, feed, output)
+    rejected = _compare_whole_input(batch_model, feed, output)
     assert rejected.exit_code != 0
     assert output.read_bytes() == b"previous result"
-    accepted = _compare_whole_feed(batch_model, feed, output, "--overwrite")
+    accepted = _compare_whole_input(batch_model, feed, output, "--overwrite")
     assert accepted.exit_code == 0, accepted.output
     with np.load(output, allow_pickle=False) as archive:
         assert set(archive.files) == {"sum", "index"}
@@ -341,7 +350,7 @@ def test_runtime_failure_preserves_existing_output(batch_model: Path, feed: Path
     with patch.object(
         ort.InferenceSession, "run", side_effect=RuntimeError("fixture kernel failed")
     ):
-        result = _compare_whole_feed(batch_model, feed, output, "--overwrite")
+        result = _compare_whole_input(batch_model, feed, output, "--overwrite")
     assert result.exit_code != 0
     assert "fixture kernel failed" in result.output
     assert output.read_bytes() == b"previous result"
@@ -363,7 +372,7 @@ def test_write_failure_does_not_publish_partial_archive(
         return open_member(archive, name, mode, *args, **kwargs)
 
     monkeypatch.setattr(ZipFile, "open", fail_second_member)
-    result = _compare_whole_feed(batch_model, feed, output, "--overwrite")
+    result = _compare_whole_input(batch_model, feed, output, "--overwrite")
     assert result.exit_code != 0
     assert "simulated write failure" in result.output
     if existing:

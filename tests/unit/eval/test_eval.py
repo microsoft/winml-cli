@@ -61,21 +61,31 @@ class TestPreparePipeline:
 class TestEvaluationConfig:
     """Tests for config and result dataclasses."""
 
-    def test_python_whole_feed_uses_the_same_report_as_the_cli(self, tmp_path):
+    def test_python_compare_rejects_unknown_input_mode(self):
+        from winml.modelkit.eval import evaluate
+
+        with pytest.raises(ValueError, match=r"input[-_]mode"):
+            evaluate(WinMLEvaluationConfig.from_dict({"mode": "compare", "input_mode": "batch"}))
+
+    def test_retired_input_flag_is_rejected_in_serialized_config(self):
+        with pytest.raises(ValueError, match="whole_feed"):
+            WinMLEvaluationConfig.from_dict({"mode": "compare", "whole_feed": True})
+
+    def test_python_whole_input_uses_the_same_report_as_the_cli(self, tmp_path):
         from winml.modelkit.eval import evaluate
 
         model = tmp_path / "model.onnx"
         model.touch()
         cfg = WinMLEvaluationConfig(
             mode="compare",
-            whole_feed=True,
+            input_mode="whole",
             model_path=str(model),
             input_data="feed.npz",
             reference_path=str(model),
         )
         receipt = {
             "mode": "compare",
-            "whole_feed": True,
+            "input_mode": "whole",
             "dataset": {"samples": 1},
             "metrics": {"cosine_similarity_min": {"logits": 1.0}},
             "comparison": {"whole_model": {"cosine_similarity": 1.0}},
@@ -89,12 +99,12 @@ class TestEvaluationConfig:
         assert result.metrics == receipt["metrics"]
         assert cfg.device == "auto"
 
-    def test_python_whole_feed_rejects_dataset_before_running(self):
+    def test_python_whole_input_rejects_dataset_before_running(self):
         from winml.modelkit.eval import evaluate
 
         cfg = WinMLEvaluationConfig(
             mode="compare",
-            whole_feed=True,
+            input_mode="whole",
             dataset=DatasetConfig(samples=3),
         )
         with pytest.raises(ValueError, match="dataset"):
@@ -1418,20 +1428,14 @@ class TestEvalCli:
         """When --ep is omitted, ep is read from raw build-config JSON."""
         from winml.modelkit.commands.eval import eval as eval_cmd
 
-        config_file = tmp_path / "build.yaml"
-        config_file.touch()
-
-        raw_cfg = {"compile": {"execution_provider": "dml"}}
+        config_file = tmp_path / "build.json"
+        config_file.write_text('{"compile": {"execution_provider": "dml"}}')
 
         runner = CliRunner()
         with (
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="auto", device="gpu"),
-            ),
-            patch(
-                "winml.modelkit.utils.cli.load_build_config",
-                return_value=(MagicMock(), raw_cfg),
             ),
             patch("winml.modelkit.eval.evaluate") as mock_evaluate,
         ):
@@ -1460,20 +1464,14 @@ class TestEvalCli:
         """Explicit --ep on the CLI must take precedence over build config value."""
         from winml.modelkit.commands.eval import eval as eval_cmd
 
-        config_file = tmp_path / "build.yaml"
-        config_file.touch()
-
-        raw_cfg = {"compile": {"execution_provider": "dml"}}
+        config_file = tmp_path / "build.json"
+        config_file.write_text('{"compile": {"execution_provider": "dml"}}')
 
         runner = CliRunner()
         with (
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="auto", device="npu"),
-            ),
-            patch(
-                "winml.modelkit.utils.cli.load_build_config",
-                return_value=(MagicMock(), raw_cfg),
             ),
             patch("winml.modelkit.eval.evaluate") as mock_evaluate,
         ):

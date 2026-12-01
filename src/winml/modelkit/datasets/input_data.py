@@ -19,7 +19,7 @@ The requested sampling policy controls how the NPZ is used:
   axis** and runs each sample independently, chunked to the candidate's batch
   size (a dynamic batch collapses to one row per run), so the similarity table
   reflects a distribution across samples rather than a single call.
-* With ``--whole-feed``, compare submits the entire archive once per model
+* With ``--input-mode whole``, compare submits the entire archive once per model
   using the input names, dtypes and shapes as supplied.
 """
 

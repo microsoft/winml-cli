@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Untimed whole-feed evaluation of a candidate and an optional ONNX reference."""
+"""Untimed evaluation of a whole input on a candidate and an optional ONNX reference."""
 
 from __future__ import annotations
 
@@ -200,7 +200,7 @@ def capture_outputs(
     from ._ort_capture import capture_ort
 
     if output_data is None and reference is None:
-        raise click.UsageError("--whole-feed requires --reference or --output-data.")
+        raise click.UsageError("--input-mode whole requires --reference or --output-data.")
     if reference is None and (
         reference_device != "cpu" or reference_ep is not None or reference_device_luid is not None
     ):
@@ -288,7 +288,7 @@ def capture_outputs(
     receipt = {
         **identity,
         "mode": "compare",
-        "whole_feed": True,
+        "input_mode": "whole",
         "dataset": {"samples": 1},
         "metrics": {},
         "model": str(model),

@@ -305,7 +305,7 @@ class EvalResult:
     # it from the archive). ``None`` means "use ``config.dataset.samples``".
     num_samples: int | None = None
     onnx_path: str | dict[str, str] | None = None
-    # Whole-feed results carry the actual provider binding and any artifact digest.
+    # Results for a whole input carry the actual provider binding and any artifact digest.
     receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -707,13 +707,13 @@ def _prepare_supplied_pytorch_model(
     )
 
 
-def _evaluate_whole_feed(config: WinMLEvaluationConfig, overwrite: bool) -> EvalResult:
+def _evaluate_whole_input(config: WinMLEvaluationConfig, overwrite: bool) -> EvalResult:
     from .._tensor_capture import capture_outputs
 
     if not isinstance(config.model_path, str) or not Path(config.model_path).is_file():
-        raise ValueError("--whole-feed requires a single local model file (-m/--model).")
+        raise ValueError("--input-mode whole requires a single local model file (-m/--model).")
     if not config.input_data:
-        raise ValueError("--whole-feed requires --input-data.")
+        raise ValueError("--input-mode whole requires --input-data.")
     if config.allow_cpu_fallback is not None and not isinstance(config.allow_cpu_fallback, bool):
         raise ValueError("eval.allow_cpu_fallback must be a boolean.")
     target = config.cgc_lowering_target
@@ -761,7 +761,7 @@ def evaluate(
 ) -> EvalResult:
     """Run model evaluation.
 
-    Whole-feed compare runs each local model once. ``overwrite`` controls whether
+    Compare with ``input_mode="whole"`` runs each local model once. ``overwrite`` controls whether
     its NPZ and JSON destinations may replace existing files.
     A supplied ``pytorch_model`` is passed directly to the selected evaluator.
     ``config.model_id`` remains an explicit processor/tokenizer override; when
@@ -773,11 +773,11 @@ def evaluate(
     """
     from ..utils.eval_utils import EVAL_MODES
 
-    config.validate_whole_feed_options()
-    if config.whole_feed:
+    config.validate_input_mode_options()
+    if config.input_mode == "whole":
         if pytorch_model is not None or config.runtime == "pytorch":
-            raise ValueError("Whole-feed compare requires a local ONNX or Runtime model.")
-        return _evaluate_whole_feed(config, overwrite)
+            raise ValueError("--input-mode whole requires a local ONNX or Runtime model.")
+        return _evaluate_whole_input(config, overwrite)
     if config.runtime not in ("winml-ort", "winml-runtime", "pytorch"):
         raise ValueError(
             f"Invalid runtime {config.runtime!r}; expected 'winml-ort', "
