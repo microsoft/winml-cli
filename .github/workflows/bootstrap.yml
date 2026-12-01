@@ -1,0 +1,33 @@
+name: Development bootstrap
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - scripts/bootstrap.ps1
+      - pyproject.toml
+      - .python-version
+      - .github/workflows/bootstrap.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Bootstrap a fresh checkout
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1
+      - name: Verify resolved dependencies
+        run: uv run --no-sync python -m pytest tests/unit/test_uv_lock.py --no-cov -q
+      - name: Retain the resolved lockfile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bootstrap-lock
+          path: uv.lock
+          if-no-files-found: error

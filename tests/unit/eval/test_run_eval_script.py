@@ -748,22 +748,41 @@ class TestRunSubprocessTimeouts:
         assert monitors[0].poll() is not None
 
     def test_stale_active_download_monitor_cannot_suspend_timeout_forever(self, run_eval, tmp_path):
-        monitor_script = "\n".join(
-            [
-                "import json, sys, time",
-                "from pathlib import Path",
-                "now = time.perf_counter()",
-                "state = {'observed_at': now, 'active': True, 'last_progress': now}",
-                "Path(sys.argv[3]).write_text(json.dumps(state), encoding='utf-8')",
-                "time.sleep(30)",
-            ]
-        )
+        # Exercise the timeout clock, not Windows process startup/cleanup latency.
+        now = 100.0
+        proc = MagicMock(pid=123, returncode=None)
+        proc.poll.return_value = None
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+
+        def wait(timeout):
+            nonlocal now
+            if proc.poll.return_value is not None:
+                return proc.poll.return_value
+            now += timeout
+            raise run_eval.subprocess.TimeoutExpired("test-child", timeout)
+
+        def kill():
+            proc.poll.return_value = -1
+
+        def start_monitor(pid, env, progress_path):
+            progress_path.write_text(
+                json.dumps({"observed_at": now, "active": True, "last_progress": now}),
+                encoding="utf-8",
+            )
+            return monitor
+
+        proc.wait.side_effect = wait
+        proc.kill.side_effect = kill
 
         with (
             self._cache_env(run_eval, HF_HOME=tmp_path),
             patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", 0.5),
             patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 5.0),
-            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_CODE", monitor_script),
+            patch.object(run_eval.time, "perf_counter", side_effect=lambda: now),
+            patch.object(run_eval.subprocess, "Popen", return_value=proc),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
+            patch.object(run_eval, "_kill_process_tree"),
         ):
             result = run_eval._run_subprocess(
                 [sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.5
@@ -772,6 +791,15 @@ class TestRunSubprocessTimeouts:
         assert result["timeout"] is True
         assert result["hf_download_stalled"] is False
         assert result["elapsed"] < 2.0
+        events = [
+            json.loads(line)["event"]
+            for line in (Path(result["log_dir"]) / "events.jsonl").read_text().splitlines()
+        ]
+        assert events.index("download_active") < events.index("monitor_disabled")
+        assert events.index("monitor_disabled") < events.index("execution_resumed")
+        assert events.index("execution_resumed") < events.index("timeout")
+        proc.kill.assert_called_once()
+        monitor.kill.assert_called()
 
     def test_monitor_start_failure_keeps_execution_timeout(self, run_eval, tmp_path):
         with (
