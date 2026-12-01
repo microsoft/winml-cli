@@ -411,6 +411,7 @@ class TestCompileStageProcess:
         fake_winml_session = MagicMock()
         fake_winml_session._session = fake_session
         fake_winml_session.running_model_path = tmp_path / "model_trtrtx_ctx.onnx"
+        create_epcontext_onnx(fake_winml_session.running_model_path, "embedded", embed_mode=1)
 
         context = CompileContext(
             model_path=model_path,
@@ -439,8 +440,8 @@ class TestCompileStageProcess:
         fake_winml_session.reset.assert_called_once()
         assert context.session is None
 
-    def test_process_finalizes_markerless_context_before_reset(self, tmp_path):
-        """Session-owned EPContext artifacts remain present until publication."""
+    def test_process_finalizes_markerless_context_after_reset(self, tmp_path):
+        """Staged artifacts survive deletion of the session-owned originals."""
         from unittest.mock import MagicMock, patch
 
         from winml.modelkit.compiler import CompileContext, CompileStage
@@ -449,7 +450,15 @@ class TestCompileStageProcess:
         model_path = tmp_path / "model.onnx"
         create_simple_model(model_path)
         markerless_path = tmp_path / "model_npu_ctx_private.onnx"
-        markerless_path.write_bytes(b"markerless context")
+        binary_path = tmp_path / "resources" / "context.bin"
+        binary_path.parent.mkdir()
+        binary_path.write_bytes(model_path.read_bytes())
+        create_epcontext_onnx(markerless_path, "resources/context.bin", partition_name="partition")
+        schematic_path = tmp_path / "partition_schematic.bin"
+        schematic_path.write_bytes(model_path.read_bytes())
+        expected_model = onnx.load(markerless_path)
+        expected_binary = binary_path.read_bytes()
+        expected_schematic = schematic_path.read_bytes()
         events: list[str] = []
         fake_winml_session = MagicMock()
         fake_winml_session._session = None
@@ -458,9 +467,18 @@ class TestCompileStageProcess:
         def _reset() -> None:
             events.append("reset")
             markerless_path.unlink()
+            binary_path.unlink()
+            schematic_path.unlink()
 
         def _finalize(*_args, src_ctx_path: Path, **_kwargs) -> None:
+            assert events == ["reset"]
+            assert not markerless_path.exists()
             assert src_ctx_path.is_file()
+            assert onnx.load(src_ctx_path) == expected_model
+            assert (src_ctx_path.parent / "resources" / "context.bin").read_bytes() == (
+                expected_binary
+            )
+            assert (src_ctx_path.parent / schematic_path.name).read_bytes() == (expected_schematic)
             events.append("finalize")
 
         fake_winml_session.reset.side_effect = _reset
@@ -488,7 +506,7 @@ class TestCompileStageProcess:
             registry.return_value.auto_device.return_value = ep_device
             CompileStage().process(context)
 
-        assert events == ["finalize", "reset"]
+        assert events == ["reset", "finalize"]
 
     def test_process_reconstructs_explicit_serialized_device(self, tmp_path):
         from unittest.mock import MagicMock, patch
@@ -507,6 +525,7 @@ class TestCompileStageProcess:
         fake_winml_session = MagicMock()
         fake_winml_session._session = fake_session
         identity_ctx_path = tmp_path / "model_1234567890abcdef_ctx.onnx"
+        create_epcontext_onnx(identity_ctx_path, "embedded", embed_mode=1)
         fake_winml_session.running_model_path = identity_ctx_path
 
         context = CompileContext(
@@ -549,7 +568,10 @@ class TestCompileStageProcess:
 
         mock_resolve_device.assert_called_once_with(EPDeviceTarget(ep="qnn", device="gpu"))
         assert mock_finalize_output.call_args.kwargs["device"] == "gpu"
-        assert mock_finalize_output.call_args.kwargs["src_ctx_path"] == identity_ctx_path
+        staged_path = mock_finalize_output.call_args.kwargs["src_ctx_path"]
+        assert staged_path.name == identity_ctx_path.name
+        assert staged_path.parent != identity_ctx_path.parent
+        assert not staged_path.exists()
 
     def test_single_model_compile_fallback_does_not_publish_stale_context(self, tmp_path):
         """A raw running path wins over stale identity artifacts in the same directory."""

@@ -338,6 +338,25 @@ def test_compilation_failure_is_not_reported_as_success(
     assert "Success!" not in result.output
 
 
+@pytest.mark.parametrize("success", [False, True])
+def test_unsuccessful_or_missing_artifact_result_is_not_reported_as_success(
+    success: bool,
+    compile_arguments: list[str],
+    compile_backend: Mock,
+) -> None:
+    errors = [] if success else ["native compilation failed"]
+    compile_backend.side_effect = None
+    compile_backend.return_value = compiler.CompileResult(success=success, errors=errors)
+
+    result = CliRunner().invoke(compile, compile_arguments)
+
+    assert result.exit_code == 1, result.output
+    message = "No compiled artifact was produced." if success else errors[0]
+    assert message in result.output
+    assert "Success!" not in result.output
+    assert "Artifact validation: passed" not in result.output
+
+
 @pytest.mark.parametrize(
     ("ep_name", "selector", "value", "target", "canonical", "label"),
     [

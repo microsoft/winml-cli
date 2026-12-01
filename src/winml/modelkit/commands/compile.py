@@ -42,6 +42,7 @@ from ..utils.constants import COMPILER_NAMES, ORT_SESSION_COMPILER, normalize_ep
 if TYPE_CHECKING:
     from typing import Literal, TypeGuard
 
+    from ..compiler import WinMLCompileConfig
     from ..utils.constants import CompilerName, EPAlias, EPName
 from ..utils.logging import configure_logging
 from ._ep_arg import EpAtSourceParamType
@@ -415,7 +416,7 @@ def compile(
             cli_utils.is_cli_provided(ctx, "embed") or "embed_context" in config_compile_keys
         ):
             raise click.UsageError("Off-device compilation requires embedded context. Use --embed.")
-        from ..compiler import EPConfig, WinMLCompileConfig, compile_onnx
+        from ..compiler import EPConfig, WinMLCompileConfig
 
         destination = output or (output_dir or model[0].parent) / f"{model[0].stem}_ctx.onnx"
         cli_utils.guard_output(destination, overwrite)
@@ -432,26 +433,7 @@ def compile(
             validate=validate,
             verbose=bool(verbose),
         )
-        try:
-            result = compile_onnx(
-                model[0],
-                output_path=destination,
-                config=config,
-                overwrite=overwrite,
-            )
-            if not result.success or result.output_path is None:
-                detail = "; ".join(result.errors) or "No compiled artifact was produced."
-                raise RuntimeError(detail)
-        except Exception as e:
-            logger.exception("Off-device compilation failed")
-            raise click.ClickException(f"Off-device compilation failed: {e}") from e
-        console.print("[bold green]Success![/bold green] Model compiled off-device")
-        target_label = "Compiler backend" if is_vitisai else "Target platform"
-        console.print(f"[dim]{target_label}: {target}[/dim]")
-        console.print(f"[dim]Output: {result.output_path}[/dim]")
-        console.print("Artifact validation: passed (embedded-context checks)")
-        for warning in result.warnings:
-            console.print(warning, markup=False)
+        _compile_and_report([model[0]], destination, config, overwrite=overwrite)
         return
 
     _device_arg = "auto" if (device is None or device.lower() == "auto") else device.lower()
@@ -505,7 +487,7 @@ def compile(
         )
 
     # Import compiler (late import to speed up CLI)
-    from ..compiler import WinMLCompileConfig, compile_multiple_onnx, compile_onnx
+    from ..compiler import WinMLCompileConfig
     from ..session import expand_ep_name
 
     # Build config from the already-resolved EPDeviceTarget (ep_device is never None here).
@@ -556,21 +538,49 @@ def compile(
     elif output_dir:
         console.print(f"[bold blue]Output dir:[/bold blue] {output_dir}")
 
+    _compile_and_report(models, resolved_output, config)
+
+
+def _compile_and_report(
+    models: list[Path],
+    output_path: Path | None,
+    config: WinMLCompileConfig,
+    *,
+    overwrite: bool = True,
+) -> None:
+    """Execute compilation and report results for either compilation mode."""
+    from ..compiler import compile_multiple_onnx, compile_onnx
+
+    off_device = config.ep_config.compiler == "offdevice"
+    failure_prefix = "Off-device compilation failed" if off_device else "Compilation failed"
+
     try:
-        console.print("\n[bold]Compiling model(s)...[/bold]")
-        if len(models) == 1 and compiler != ORT_SESSION_COMPILER:
+        if not off_device:
+            console.print("\n[bold]Compiling model(s)...[/bold]")
+        if len(models) == 1 and config.ep_config.compiler != ORT_SESSION_COMPILER:
             # Default path: single model via ort.ModelCompiler (staged pipeline).
-            results = [compile_onnx(models[0], output_path=resolved_output, config=config)]
+            results = [
+                compile_onnx(
+                    models[0],
+                    output_path=output_path,
+                    config=config,
+                    overwrite=overwrite,
+                )
+            ]
         else:
             # Multi-model (shared EP context) and/or inference-session backend.
             # Multiple models require --output-dir (a directory, enforced above); a
             # single inference_session model may use -o (a file) or --output-dir.
-            results = compile_multiple_onnx(models, resolved_output, config)
+            results = compile_multiple_onnx(models, output_path, config)
 
         # Report every model's result (not just the first failure).
         multi = len(results) > 1
         failures = 0
         for model_path, result in zip(models, results, strict=True):
+            if off_device and (not result.success or result.output_path is None):
+                detail = "; ".join(result.errors) or "No compiled artifact was produced."
+                raise RuntimeError(detail)
+
             label = f" — {model_path.name}" if multi else ""
             if result.success:
                 if config.ep_config.enable_ep_context and not result.output_path:
@@ -580,13 +590,28 @@ def compile(
                         f"no output file was written to the output directory.{label}"
                     )
                     continue
-                console.print(f"\n[bold green]Success![/bold green] Model compiled{label}")
+                description = "Model compiled off-device" if off_device else "Model compiled"
+                console.print(f"\n[bold green]Success![/bold green] {description}{label}")
+                if off_device:
+                    platform = config.ep_config.target_platform
+                    target_label = "Target platform" if platform is not None else "Compiler backend"
+                    target_value = (
+                        platform
+                        if platform is not None
+                        else config.ep_config.provider_options.get("target")
+                    )
+                    console.print(f"[dim]{target_label}: {target_value}[/dim]")
                 if result.output_path:
                     console.print(f"[dim]Output: {result.output_path}[/dim]")
-                if result.compile_time:
-                    console.print(f"[dim]Compile time: {result.compile_time:.2f}s[/dim]")
-                if result.total_time:
-                    console.print(f"[dim]Total time: {result.total_time:.2f}s[/dim]")
+                if off_device:
+                    console.print("Artifact validation: passed (embedded-context checks)")
+                    for warning in result.warnings:
+                        console.print(warning, markup=False)
+                else:
+                    if result.compile_time:
+                        console.print(f"[dim]Compile time: {result.compile_time:.2f}s[/dim]")
+                    if result.total_time:
+                        console.print(f"[dim]Total time: {result.total_time:.2f}s[/dim]")
             else:
                 failures += 1
                 console.print(f"\n[bold red]Compilation failed:[/bold red]{label}")
@@ -603,6 +628,7 @@ def compile(
     except click.ClickException:
         raise
     except Exception as e:
-        console.print(f"\n[bold red]Compilation failed:[/bold red] {e}")
-        logger.exception("Compilation failed")
-        raise click.ClickException(f"Compilation failed: {e}") from e
+        if not off_device:
+            console.print(f"\n[bold red]Compilation failed:[/bold red] {e}")
+        logger.exception(failure_prefix)
+        raise click.ClickException(f"{failure_prefix}: {e}") from e

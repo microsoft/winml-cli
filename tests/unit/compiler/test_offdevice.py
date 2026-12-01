@@ -211,7 +211,7 @@ def test_regular_compilation_binding_uses_the_existing_registry(
         ("vitisai_payload", "vitisai", None, {"target": "X2"}),
     ],
 )
-def test_offdevice_stage_publishes_before_cleanup(
+def test_offdevice_stage_publishes_after_cleanup(
     payload_fixture: str,
     provider: str,
     platform: str | None,
@@ -244,8 +244,8 @@ def test_offdevice_stage_publishes_before_cleanup(
 
     def reset(session: WinMLOffDeviceSession) -> None:
         selected.unregister.assert_not_called()
-        assert context.output_path == compilation.output
-        assert context.output_path.is_file()
+        assert context.output_path is None
+        assert not compilation.output.exists()
         staged_path = session.running_model_path
         original_reset(session)
         assert not staged_path.exists()
@@ -822,7 +822,10 @@ def test_vitisai_pipeline_binds_only_owned_virtual_npu_and_cleans_up(
         compilation.output.write_bytes(b"previous output")
 
     def unregister(_name: str) -> None:
-        assert onnx.load(compilation.output).graph == compilation.context.graph
+        if overwrite:
+            assert compilation.output.read_bytes() == b"previous output"
+        else:
+            assert not compilation.output.exists()
         staged = Path(compilation.native.compile_to_file.call_args.args[0])
         assert not staged.parent.exists()
 
@@ -899,10 +902,7 @@ def test_vitisai_pipeline_failure_releases_only_owned_registrations(
         owned.append(name)
 
     def unregister(name: str) -> None:
-        if phase in {"canonical-unregister", "bootstrap-unregister"}:
-            assert onnx.load(compilation.output).graph == compilation.context.graph
-        else:
-            assert compilation.output.read_bytes() == b"previous output"
+        assert compilation.output.read_bytes() == b"previous output"
         if (phase == "canonical-unregister" and name == "VitisAIExecutionProvider") or (
             phase == "bootstrap-unregister" and name.endswith(".virtual")
         ):
@@ -930,12 +930,8 @@ def test_vitisai_pipeline_failure_releases_only_owned_registrations(
             compilation.model, compilation.output, "X2", ep_name="vitisai", overwrite=True
         )
     assert [call.args[0] for call in vitisai_payload.unregister.call_args_list] == owned[::-1]
-    if phase in {"canonical-unregister", "bootstrap-unregister"}:
-        assert onnx.load(compilation.output).graph == compilation.context.graph
-        assert list(compilation.output.parent.iterdir()) == [compilation.output]
-    else:
-        assert compilation.output.read_bytes() == b"previous output"
-        assert list(compilation.output.parent.iterdir()) == [compilation.output]
+    assert compilation.output.read_bytes() == b"previous output"
+    assert list(compilation.output.parent.iterdir()) == [compilation.output]
     if phase not in {"compile", "canonical-unregister", "bootstrap-unregister"}:
         compilation.factory.assert_not_called()
 
@@ -953,7 +949,7 @@ def test_vitisai_rejects_context_with_temporary_provider_identity(
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
-def test_pipeline_publishes_and_resets_before_unregister(
+def test_pipeline_resets_before_unregister_and_publishes_afterward(
     overwrite: bool, compilation: SimpleNamespace, payload: SimpleNamespace
 ) -> None:
     if overwrite:
@@ -961,7 +957,10 @@ def test_pipeline_publishes_and_resets_before_unregister(
         compilation.output.write_bytes(b"previous output")
 
     def unregister(_name: str) -> None:
-        assert onnx.load(compilation.output).graph == compilation.context.graph
+        if overwrite:
+            assert compilation.output.read_bytes() == b"previous output"
+        else:
+            assert not compilation.output.exists()
         staged = Path(compilation.native.compile_to_file.call_args.args[0])
         assert not staged.parent.exists()
 
@@ -1126,28 +1125,41 @@ def test_offdevice_reports_skipped_inference(
     assert serialized["validation_passed"] is False
 
 
-@pytest.mark.parametrize("phase", ["compile", "unregister"])
+@pytest.mark.parametrize("phase", ["compile", "reset", "unregister"])
 def test_pipeline_failure_preserves_output_until_publication(
-    phase: str, compilation: SimpleNamespace, payload: SimpleNamespace
+    phase: str,
+    compilation: SimpleNamespace,
+    payload: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fail_compile(path: str) -> None:
         Path(path).write_bytes(b"partial output")
         raise RuntimeError("native failure")
 
     compilation.output.parent.mkdir()
-    compilation.output.write_bytes(b"previous output")
+    create_epcontext_onnx(compilation.output, "previous.bin")
+    previous_binary = compilation.output.parent / "previous.bin"
+    previous_binary.write_bytes(compilation.model.read_bytes())
+    previous_files = {path.name: path.read_bytes() for path in compilation.output.parent.iterdir()}
+    original_reset = WinMLOffDeviceSession.reset
+
+    def fail_reset(session: WinMLOffDeviceSession) -> None:
+        original_reset(session)
+        raise RuntimeError("native failure")
+
     if phase == "compile":
         compilation.native.compile_to_file.side_effect = fail_compile
+    elif phase == "reset":
+        monkeypatch.setattr(WinMLOffDeviceSession, "reset", fail_reset)
     else:
         payload.unregister.side_effect = RuntimeError("native failure")
     with pytest.raises(RuntimeError, match="native failure"):
         _compile_model(compilation.model, compilation.output, "4000", overwrite=True)
-    if phase == "compile":
-        assert compilation.output.read_bytes() == b"previous output"
-        assert list(compilation.output.parent.iterdir()) == [compilation.output]
-    else:
-        assert onnx.load(compilation.output).graph == compilation.context.graph
-        assert list(compilation.output.parent.iterdir()) == [compilation.output]
+    assert {
+        path.name: path.read_bytes() for path in compilation.output.parent.iterdir()
+    } == previous_files
+    staged = Path(compilation.native.compile_to_file.call_args.args[0])
+    assert not staged.parent.exists()
     payload.unregister.assert_called_once()
 
 

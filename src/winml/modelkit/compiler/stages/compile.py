@@ -135,50 +135,104 @@ class CompileStage(BaseStage):
             if compiler != "offdevice":
                 target = resolve_device(target)
 
-        with bind_compilation_device(target, ep_config=ep_config) as ep_device:
-            session_cls_name = getattr(session_cls, "__name__", session_cls.__class__.__name__)
-            context.log(f"Creating {session_cls_name} for {target.ep}/{target.device}")
-            winml_session = session_cls(
-                onnx_path=model_path,
-                ep_device=ep_device,
-                ep_config=ep_config,
-            )
-            try:
-                winml_session.compile()
-                running_model_path = winml_session.running_model_path
+        with tempfile.TemporaryDirectory(prefix="winml-compile-stage-") as staging_dir:
+            staged_ctx_path: Path | None = None
+            device: str | None = None
+            with bind_compilation_device(target, ep_config=ep_config) as ep_device:
+                session_cls_name = getattr(session_cls, "__name__", session_cls.__class__.__name__)
+                context.log(f"Creating {session_cls_name} for {target.ep}/{target.device}")
+                winml_session = session_cls(
+                    onnx_path=model_path,
+                    ep_device=ep_device,
+                    ep_config=ep_config,
+                )
+                try:
+                    winml_session.compile()
+                    running_model_path = winml_session.running_model_path
 
-                if compiler == "offdevice":
-                    context.add_warning(
-                        "Target-device inference validation: skipped "
-                        "(off-device compilation)"
-                    )
+                    if compiler == "offdevice":
+                        context.add_warning(
+                            "Target-device inference validation: skipped (off-device compilation)"
+                        )
 
-                session = winml_session._session
-                context.session = session
-                if session is not None:
-                    context.log(f"Actual providers: {session.get_providers()}")
-                    if context.validate:
-                        self._validate_model(session, context)
-                    self._collect_model_info(session, context)
+                    session = winml_session._session
+                    context.session = session
+                    if session is not None:
+                        context.log(f"Actual providers: {session.get_providers()}")
+                        if context.validate:
+                            self._validate_model(session, context)
+                        self._collect_model_info(session, context)
 
-                if ep_config.enable_ep_context:
-                    if running_model_path == model_path:
-                        context.add_warning(f"No EPContext produced for {model_path.name}")
-                        return
-                    self._finalize_output(
-                        context,
-                        model_path,
-                        output_dir,
-                        device=(
+                    if ep_config.enable_ep_context:
+                        if running_model_path == model_path:
+                            context.add_warning(f"No EPContext produced for {model_path.name}")
+                            return
+                        device = (
                             "npu"
                             if compiler == "offdevice"
                             else ep_device.device.device_type.lower()
-                        ),
-                        src_ctx_path=running_model_path,
-                    )
-            finally:
-                context.session = None
-                winml_session.reset()
+                        )
+                        staged_ctx_path = self._stage_compiled_output(
+                            running_model_path, Path(staging_dir)
+                        )
+                finally:
+                    context.session = None
+                    winml_session.reset()
+
+            # Device-scope exit must also succeed before publishing.
+            if staged_ctx_path is not None:
+                self._finalize_output(
+                    context,
+                    model_path,
+                    output_dir,
+                    device=device,
+                    src_ctx_path=staged_ctx_path,
+                )
+
+    @staticmethod
+    def _stage_compiled_output(src_ctx_path: Path, staging_dir: Path) -> Path:
+        """Preserve compiled artifacts independently of session cleanup."""
+        model = load_onnx(src_ctx_path, validate=False)
+        source_root = src_ctx_path.parent.resolve()
+        staging_root = staging_dir.resolve()
+        references: set[str] = set()
+        for node in model.graph.node:
+            if node.op_type != "EPContext":
+                continue
+            attrs = {attr.name: attr for attr in node.attribute}
+            embed_mode = attrs.get("embed_mode")
+            cache_ref = attrs.get("ep_cache_context")
+            if (
+                embed_mode is not None
+                and embed_mode.type == AttributeProto.INT
+                and embed_mode.i == 0
+                and cache_ref is not None
+                and cache_ref.type == AttributeProto.STRING
+            ):
+                references.add(cache_ref.s.decode("utf-8"))
+
+        for reference in references:
+            relative_path = Path(reference)
+            if not reference or relative_path.is_absolute() or relative_path.drive:
+                raise ValueError(f"unsafe EPContext binary reference: {reference!r}")
+            source = (source_root / relative_path).resolve()
+            destination = (staging_root / relative_path).resolve()
+            try:
+                source.relative_to(source_root)
+                destination.relative_to(staging_root)
+            except ValueError as exc:
+                raise ValueError(f"unsafe EPContext binary reference: {reference!r}") from exc
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+
+        staged_ctx_path = staging_dir / src_ctx_path.name
+        save_onnx(model, staged_ctx_path)
+        partition_name = select_main_epcontext_partition_name(src_ctx_path)
+        if partition_name is not None:
+            schematic = src_ctx_path.parent / f"{partition_name}_schematic.bin"
+            if schematic.is_file():
+                shutil.copy2(schematic, staging_dir / schematic.name)
+        return staged_ctx_path
 
     def _compile_shared_context(self, context: CompileContext) -> None:
         """Compile through shared SessionOptions for multi-model and ORT-session flows."""
