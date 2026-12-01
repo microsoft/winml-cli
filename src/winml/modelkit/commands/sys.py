@@ -135,7 +135,7 @@ if sys.platform == "win32":
             ctypes.POINTER(ctypes.c_ushort),
         ]
         _IS_WOW64_PROCESS_2.restype = ctypes.wintypes.BOOL
-    except OSError, AttributeError:
+    except (OSError, AttributeError):
         _KERNEL32 = None  # type: ignore[assignment]
         _IS_WOW64_PROCESS_2 = None  # type: ignore[assignment]
 else:
