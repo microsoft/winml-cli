@@ -17,6 +17,12 @@ Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
 The CLI no longer supports older Python runtimes. On Windows on Arm, explicitly
 install the x64 interpreter rather than a native Arm64 build.
 
+From a fresh Windows checkout with Git and uv available, run
+`./scripts/bootstrap.ps1` in PowerShell. It installs the supported x64 interpreter,
+syncs all development dependencies, installs hooks, and checks `winml --help`.
+It stops at the first failed command; rerun it after resolving the reported
+failure. The equivalent individual commands are:
+
 ```bash
 git clone https://github.com/microsoft/winml-cli.git
 cd winml-cli
@@ -26,6 +32,21 @@ uv run pre-commit install
 ```
 
 This installs all dependencies and enables [pre-commit hooks](https://pre-commit.com/) that automatically check license headers, formatting (Ruff), trailing whitespace, and YAML syntax on every commit.
+
+The bootstrap checks CLI startup, not model execution or hardware readiness.
+Install the runtime check rules below before tasks that require them, then run
+the pytest scope relevant to your change.
+
+### Dependency reproducibility
+
+The repository currently ignores `uv.lock`, so a new checkout resolves the
+version ranges in `pyproject.toml` again. The bootstrap standardizes the runtime
+and setup commands but does not guarantee identical dependency versions across
+machines. Keep the generated local lockfile when reproducing an issue and
+record the source commit, `uv --version`, and `uv run --no-sync python --version`.
+Do not copy a lockfile from a different source revision. Moving to a committed
+lockfile requires validating resolution for both Windows x64 development and
+Linux documentation builds before CI can use `uv sync --locked`.
 
 ### Runtime check rules
 
