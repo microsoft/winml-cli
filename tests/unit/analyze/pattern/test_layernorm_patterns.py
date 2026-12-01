@@ -53,11 +53,13 @@ class TestLayerNormCrossMatching:
         results = matcher.match()
 
         pow_matches = [
-            r for r in results
+            r
+            for r in results
             if type(r.skeleton_match_result.pattern).__name__ == "LayerNormalizationPowPattern"
         ]
         mul_matches = [
-            r for r in results
+            r
+            for r in results
             if type(r.skeleton_match_result.pattern).__name__ == "LayerNormalizationMulPattern"
         ]
         assert len(pow_matches) == 1
@@ -79,11 +81,13 @@ class TestLayerNormCrossMatching:
         results = matcher.match()
 
         pow_matches = [
-            r for r in results
+            r
+            for r in results
             if type(r.skeleton_match_result.pattern).__name__ == "LayerNormalizationPowPattern"
         ]
         mul_matches = [
-            r for r in results
+            r
+            for r in results
             if type(r.skeleton_match_result.pattern).__name__ == "LayerNormalizationMulPattern"
         ]
         assert len(pow_matches) == 0

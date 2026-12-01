@@ -119,12 +119,9 @@ class CGCExporter:
         export_start = time.monotonic()
 
         model_proto = onnx.load(str(source_path), load_external_data=False)
-        initializer_names = {
-            initializer.name for initializer in model_proto.graph.initializer
-        }
+        initializer_names = {initializer.name for initializer in model_proto.graph.initializer}
         initializer_names.update(
-            initializer.values.name
-            for initializer in model_proto.graph.sparse_initializer
+            initializer.values.name for initializer in model_proto.graph.sparse_initializer
         )
         self._freeze_dims = _parse_freeze_dims(self.options.freeze_dims)
         self._freeze_batch_size(model_proto, initializer_names)
@@ -149,7 +146,9 @@ class CGCExporter:
         return result
 
     def _freeze_batch_size(
-        self, model: onnx.ModelProto, initializer_names: set[str],
+        self,
+        model: onnx.ModelProto,
+        initializer_names: set[str],
     ) -> None:
         """Supplement explicit dimension overrides with a detected batch_size default."""
         if "batch_size" not in self._freeze_dims and any(
@@ -162,12 +161,14 @@ class CGCExporter:
             self.console.print(
                 "[yellow]Warning:[/yellow] Automatically freezing input dimension "
                 "'batch_size' to 1. The CGIR artifact will use batch size 1. "
-                "Override it with --cgc-options \"freeze-dims=batch_size=<N>\" "
+                'Override it with --cgc-options "freeze-dims=batch_size=<N>" '
                 "and include any other required dimensions."
             )
 
     def _validate_input_dimensions(
-        self, model: onnx.ModelProto, initializer_names: set[str],
+        self,
+        model: onnx.ModelProto,
+        initializer_names: set[str],
     ) -> None:
         """Report input symbols missing from the dimension overrides."""
         missing: list[str] = []
@@ -185,14 +186,18 @@ class CGCExporter:
 
         overrides = {**self._freeze_dims, **missing_dims}
         assignments = ",".join(f"{name}={size}" for name, size in overrides.items())
-        raise ValueError("\n".join([
-            "Unresolved dynamic input dimensions for CGIR conversion.",
-            *missing,
-            "Provide all named dimensions with positive deployment sizes:",
-            f'  --cgc-options "freeze-dims={assignments}"',
-            "Use the same --cgc-options with winml export, winml config, or winml build.",
-            "Freezing specializes the model; it does not resize input data.",
-        ]))
+        raise ValueError(
+            "\n".join(
+                [
+                    "Unresolved dynamic input dimensions for CGIR conversion.",
+                    *missing,
+                    "Provide all named dimensions with positive deployment sizes:",
+                    f'  --cgc-options "freeze-dims={assignments}"',
+                    "Use the same --cgc-options with winml export, winml config, or winml build.",
+                    "Freezing specializes the model; it does not resize input data.",
+                ]
+            )
+        )
 
     def export(
         self,
@@ -267,9 +272,7 @@ class CGCExporter:
         ) as temporary:
             staging_dir = Path(temporary)
             staged_output = staging_dir / output_path.name
-            staged_weights = (
-                staging_dir / final_weights.name if final_weights is not None else None
-            )
+            staged_weights = staging_dir / final_weights.name if final_weights is not None else None
             staged_metadata = cgc_metadata_path(staged_output)
 
             ir = self._convert_to_cgir(
@@ -349,9 +352,7 @@ class CGCExporter:
         try:
             ir = serialized.decode("utf-8")
         except UnicodeDecodeError as e:
-            raise RuntimeError(
-                "FoundryToolbox returned non-UTF-8 CGC textual MLIR"
-            ) from e
+            raise RuntimeError("FoundryToolbox returned non-UTF-8 CGC textual MLIR") from e
         if not ir.strip():
             raise RuntimeError("FoundryToolbox returned empty CGC textual MLIR")
         if "cgc." not in ir.lower() and "#cgc" not in ir.lower():
@@ -367,17 +368,12 @@ class CGCExporter:
             UnsupportedOperationError,
         )
 
-        result_name = (
-            error.result.name if isinstance(error.result, Result) else str(error.result)
-        )
+        result_name = error.result.name if isinstance(error.result, Result) else str(error.result)
         details = [f"Foundry failed to convert ONNX to CGC IR [{result_name}]."]
         if isinstance(error, UnsupportedOperationError) and error.op_name:
             details.append(f"ONNX operator '{error.op_name}' is not supported.")
         elif isinstance(error, MissingExternalDataFileError) and error.file_path:
-            details.append(
-                f"ONNX external weights file was not found: "
-                f"'{error.file_path}'."
-            )
+            details.append(f"ONNX external weights file was not found: '{error.file_path}'.")
         if error.message:
             details.append(error.message)
         if isinstance(error, ShapeInferenceError) and not self._freeze_dims:
@@ -387,6 +383,7 @@ class CGCExporter:
                 "using the model's dimension names."
             )
         return " ".join(details)
+
 
 def export_cgc(
     model: str | Path,
@@ -411,8 +408,7 @@ def _parse_freeze_dims(value: str) -> dict[str, int]:
         raw_size = raw_size.strip()
         if not separator or not name or not raw_size:
             raise ValueError(
-                "freeze-dims expects comma-separated NAME=SIZE values, "
-                f"got {assignment!r}."
+                f"freeze-dims expects comma-separated NAME=SIZE values, got {assignment!r}."
             )
         try:
             size = int(raw_size)
@@ -421,9 +417,7 @@ def _parse_freeze_dims(value: str) -> dict[str, int]:
                 f"freeze-dims value for {name!r} must be an integer, got {raw_size!r}."
             ) from e
         if size <= 0:
-            raise ValueError(
-                f"freeze-dims value for {name!r} must be greater than zero."
-            )
+            raise ValueError(f"freeze-dims value for {name!r} must be greater than zero.")
         if name in overrides:
             raise ValueError(f"freeze-dims contains duplicate dimension {name!r}.")
         overrides[name] = size

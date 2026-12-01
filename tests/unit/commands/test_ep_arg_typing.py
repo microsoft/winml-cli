@@ -11,6 +11,7 @@ If the annotation is wrong AND any code in that command's body
 consumes ``ep`` before unpacking (e.g. ``f"EP: {ep}"``), the render
 leaks a tuple like ``EP: ('qnn', 'pypi')`` into user-visible output.
 """
+
 from __future__ import annotations
 
 import importlib

@@ -382,9 +382,7 @@ class TestLocalEPFallback:
         assert [node.op_type for node in pattern_model.graph.node] == ["Add", "Relu"]
         assert {value.name for value in pattern_model.graph.input} == {"input"}
         assert {value.name for value in pattern_model.graph.output} == {"output"}
-        assert {initializer.name for initializer in pattern_model.graph.initializer} == {
-            "weight"
-        }
+        assert {initializer.name for initializer in pattern_model.graph.initializer} == {"weight"}
 
     def test_pattern_model_promotes_external_initializer_without_value_info(self):
         """External pattern inputs use initializer metadata when value info is absent."""

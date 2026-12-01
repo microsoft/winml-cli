@@ -122,7 +122,7 @@ class ONNXUtils:
                         if "source" in hierarchy_info:
                             node_hierarchy[node_name]["source"] = hierarchy_info["source"]
 
-                except (json.JSONDecodeError, TypeError):
+                except json.JSONDecodeError, TypeError:
                     # Skip nodes with invalid JSON
                     continue
 
@@ -182,7 +182,7 @@ class ONNXUtils:
                         tagged_nodes += 1
                         tags = hierarchy_info.get("hierarchy_tags", [])
                         unique_tags.update(tags)
-                except (json.JSONDecodeError, TypeError):
+                except json.JSONDecodeError, TypeError:
                     continue
 
         coverage_ratio = tagged_nodes / total_nodes if total_nodes > 0 else 0.0
@@ -408,7 +408,7 @@ def get_io_config(model_proto: onnx.ModelProto) -> dict:
             # Extract dtype
             try:
                 dtype = tensor_dtype_to_np_dtype(tensor_type.elem_type)
-            except (KeyError, AttributeError):
+            except KeyError, AttributeError:
                 dtype = np.dtype(np.float32)  # Default fallback
 
             # Extract shape (None for dynamic dims) and capture symbolic

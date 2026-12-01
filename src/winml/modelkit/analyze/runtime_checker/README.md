@@ -95,7 +95,7 @@ When creating a new `OpInputGenerator` subclass to test a different ONNX operato
 1. Read the doc of the op, to understand what are the valid inputs of this op like:
 ```python
 # Note that we use fixed opset22 for docs, but the opset used during check may differ.
-help(onnxscript.opset22.Reshape) # replace `Reshape` with the op you are working on
+help(onnxscript.opset22.Reshape)  # replace `Reshape` with the op you are working on
 ```
 2. Read @op_input_gen/op_input_gen.py, especially class `OpInputGenerator` to understand how it works and how it should be subclassed; check also `ExampleReshapeInputGenerator` for a brief example.
 

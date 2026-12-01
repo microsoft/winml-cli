@@ -101,17 +101,20 @@ def capture_module_io(
         # Get forward parameter names for input naming
         try:
             sig = inspect.signature(module.forward)
-            param_names = [
-                p.name for p in sig.parameters.values() if p.name != "self"
-            ]
-        except (ValueError, TypeError):
+            param_names = [p.name for p in sig.parameters.values() if p.name != "self"]
+        except ValueError, TypeError:
             param_names = []
 
         def make_hook(
-            mod_name: str, cls_name: str, fwd_params: list[str],
+            mod_name: str,
+            cls_name: str,
+            fwd_params: list[str],
         ) -> Callable[[nn.Module, tuple[Any, ...], dict[str, Any], Any], None]:
             def hook(
-                mod: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any], output: Any,
+                mod: nn.Module,
+                args: tuple[Any, ...],
+                kwargs: dict[str, Any],
+                output: Any,
             ) -> None:
                 info = ModuleIOInfo(class_name=cls_name, module_path=mod_name)
 

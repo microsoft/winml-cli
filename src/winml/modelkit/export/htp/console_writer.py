@@ -263,9 +263,7 @@ class ConsoleWriter(StepAwareWriter):
         self.console.print("=" * self.SEPARATOR_LENGTH)
 
         self.console.print("Done: Node tagging completed successfully")
-        self.console.print(
-            f"Coverage: {self._bright_cyan(f'{data.node_tagging.coverage:.1f}%')}"
-        )
+        self.console.print(f"Coverage: {self._bright_cyan(f'{data.node_tagging.coverage:.1f}%')}")
         self.console.print(
             f"Tagged nodes: {self._bright_cyan(len(data.node_tagging.tagged_nodes))}"
             f"/{self._bright_cyan(data.node_tagging.total_nodes)}"
@@ -406,9 +404,7 @@ class ConsoleWriter(StepAwareWriter):
         # Count nodes by hierarchy tag
         tag_counts = Counter(tagged_nodes.values())
 
-        self.console.print(
-            f"\nTop {self._bright_cyan(self.TOP_NODES_COUNT)} nodes by hierarchy:"
-        )
+        self.console.print(f"\nTop {self._bright_cyan(self.TOP_NODES_COUNT)} nodes by hierarchy:")
         self.console.print("-" * 30)
 
         sorted_tags = tag_counts.most_common(self.TOP_NODES_COUNT)

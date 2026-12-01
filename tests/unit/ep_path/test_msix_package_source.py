@@ -45,9 +45,7 @@ class _FakePackageId:
         self.version = version
         # full_name is informational; resolve() does not use it.
         head, _, tail = family_name.partition("_")
-        ver_str = (
-            f"{version.major}.{version.minor}.{version.build}.{version.revision}"
-        )
+        ver_str = f"{version.major}.{version.minor}.{version.build}.{version.revision}"
         self.full_name = f"{head}_{ver_str}_arm64__{tail}"
 
 
@@ -151,9 +149,7 @@ class TestMSIXPackageSourceResolve:
         # Two builds within the same family: pick the highest.
         pkg_old = _make_qnn_package(tmp_path, "2", (2, 2400, 1, 0))
         pkg_new = _make_qnn_package(tmp_path, "2", (2, 2420, 44, 0))
-        monkeypatch.setattr(
-            _ep, "_get_pkg_manager", lambda: _FakeManager([pkg_old, pkg_new])
-        )
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([pkg_old, pkg_new]))
 
         src = MSIXPackageSource(
             family_name_prefix="MicrosoftCorporationII.WinML.Qualcomm.QNN.EP.2_",
@@ -173,9 +169,7 @@ class TestMSIXPackageSourceResolve:
     ) -> None:
         pkg_v1 = _make_qnn_package(tmp_path, "1.8", (1, 8, 30, 0))
         pkg_v2 = _make_qnn_package(tmp_path, "2", (2, 2420, 44, 0))
-        monkeypatch.setattr(
-            _ep, "_get_pkg_manager", lambda: _FakeManager([pkg_v1, pkg_v2])
-        )
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([pkg_v1, pkg_v2]))
 
         src = MSIXPackageSource(
             family_name_prefix="MicrosoftCorporationII.WinML.Qualcomm.QNN.EP.",  # spans both
@@ -228,9 +222,7 @@ class TestMSIXPackageSourceResolve:
         tmp_path: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        pkg = _make_qnn_package(
-            tmp_path, "1.8", (1, 8, 30, 0), create_dll=False
-        )
+        pkg = _make_qnn_package(tmp_path, "1.8", (1, 8, 30, 0), create_dll=False)
         monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([pkg]))
 
         src = MSIXPackageSource(
@@ -239,6 +231,7 @@ class TestMSIXPackageSourceResolve:
             eps=("QNNExecutionProvider",),
         )
         import logging
+
         with caplog.at_level(logging.WARNING, logger="winml.modelkit.ep_path"):
             assert list(src.resolve()) == []
         assert any("DLL missing" in r.message for r in caplog.records)
@@ -292,6 +285,7 @@ class TestMSIXPackageSourceResolve:
             eps=("QNNExecutionProvider",),
         )
         import logging
+
         with caplog.at_level(logging.WARNING, logger="winml.modelkit.ep_path"):
             assert list(src.resolve()) == []
         assert any("find_packages_by_user_security_id" in r.message for r in caplog.records)
@@ -313,9 +307,7 @@ class TestListMsixEps:
     ) -> None:
         pkg_v1 = _make_qnn_package(tmp_path, "1.8", (1, 8, 30, 0))
         pkg_v2 = _make_qnn_package(tmp_path, "2", (2, 2420, 44, 0))
-        monkeypatch.setattr(
-            _ep, "_get_pkg_manager", lambda: _FakeManager([pkg_v1, pkg_v2])
-        )
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([pkg_v1, pkg_v2]))
 
         results = _list_msix_eps()
         assert len(results) == 2
@@ -393,9 +385,7 @@ class TestListMsixEps:
             (1, 0, 0, 0),
             tmp_path / "unrelated",
         )
-        monkeypatch.setattr(
-            _ep, "_get_pkg_manager", lambda: _FakeManager([qnn, other_pkg])
-        )
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([qnn, other_pkg]))
 
         results = _list_msix_eps()  # default prefix
         assert len(results) == 1
@@ -414,27 +404,21 @@ class TestListMsixEps:
         # ``MicrosoftCorporationII.WinML.Intel.OpenVINO.EP.*``. The default
         # prefix list must catch both so ``winml sys --list-ep`` surfaces
         # the OEM-provisioned package alongside any catalog-managed one.
-        family_oem = (
-            "WindowsWorkload.EP.Intel.OpenVINO.1.8_8wekyb3d8bbwe"
-        )
+        family_oem = "WindowsWorkload.EP.Intel.OpenVINO.1.8_8wekyb3d8bbwe"
         oem_root = tmp_path / family_oem
         ep_dir_oem = oem_root / "ExecutionProvider"
         ep_dir_oem.mkdir(parents=True)
         (ep_dir_oem / "onnxruntime_providers_openvino_plugin.dll").write_bytes(b"")
         oem_pkg = _FakePackage(family_oem, (1, 8, 61, 0), oem_root)
 
-        family_catalog = (
-            "MicrosoftCorporationII.WinML.Intel.OpenVINO.EP.1.8_8wekyb3d8bbwe"
-        )
+        family_catalog = "MicrosoftCorporationII.WinML.Intel.OpenVINO.EP.1.8_8wekyb3d8bbwe"
         catalog_root = tmp_path / family_catalog
         ep_dir_cat = catalog_root / "ExecutionProvider"
         ep_dir_cat.mkdir(parents=True)
         (ep_dir_cat / "onnxruntime_providers_openvino_plugin.dll").write_bytes(b"")
         catalog_pkg = _FakePackage(family_catalog, (1, 8, 69, 0), catalog_root)
 
-        monkeypatch.setattr(
-            _ep, "_get_pkg_manager", lambda: _FakeManager([oem_pkg, catalog_pkg])
-        )
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([oem_pkg, catalog_pkg]))
 
         results = _list_msix_eps()  # default prefixes
         family_names = {r.family_name_prefix for r in results}
@@ -466,6 +450,7 @@ class TestListMsixEps:
             lambda: _FakeManager(RuntimeError("WinRT failure")),
         )
         import logging
+
         with caplog.at_level(logging.WARNING, logger="winml.modelkit.ep_path"):
             assert _list_msix_eps() == []
         assert any("find_packages_by_user_security_id" in r.message for r in caplog.records)

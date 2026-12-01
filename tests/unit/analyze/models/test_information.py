@@ -414,9 +414,7 @@ class TestActionItemModelRewrite:
 
         skeleton_rules = config_data.get("SkeletonPatternRules", [])
         skeleton_entry = next(
-            e
-            for e in skeleton_rules
-            if e.get("pattern_id") == "SUBGRAPH/TransposeAttentionPattern"
+            e for e in skeleton_rules if e.get("pattern_id") == "SUBGRAPH/TransposeAttentionPattern"
         )
         assert "Attention operator" in skeleton_entry["explanation"]
 

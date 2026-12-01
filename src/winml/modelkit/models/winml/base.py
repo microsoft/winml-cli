@@ -100,10 +100,7 @@ class WinMLPreTrainedModel(PreTrainedModel, ABC):
         # Set by WinMLAutoModel.from_pretrained() after construction
         self._build_config: Any = None
 
-        runtime_kwargs: dict[str, Any] = (
-            {"backend": backend}
-            if runtime == "winml-runtime" else {}
-        )
+        runtime_kwargs: dict[str, Any] = {"backend": backend} if runtime == "winml-runtime" else {}
         if ep_config is not None:
             if runtime != "winml-ort":
                 raise ValueError("ep_config requires runtime='winml-ort'.")

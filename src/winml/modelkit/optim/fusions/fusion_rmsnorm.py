@@ -139,9 +139,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
             adjusted_weight = np.array([sqrt_n], dtype=weight_array.dtype)
 
         adjusted_weight_name = f"{weight_name}_l2norm_adjusted"
-        adjusted_tensor = numpy_helper.from_array(
-            adjusted_weight, name=adjusted_weight_name
-        )
+        adjusted_tensor = numpy_helper.from_array(adjusted_weight, name=adjusted_weight_name)
         self.model.add_initializer(adjusted_tensor)
 
         # 3. New Mul with adjusted weight

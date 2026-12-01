@@ -774,8 +774,7 @@ class TestWinmlEpPathOverride:
         assert len(sources) == 1
         assert next(sources[0].resolve()).dll_path == dll.resolve()
         assert any(
-            repr(str(unknown)) in record.message
-            and "not a DLL file" in record.message
+            repr(str(unknown)) in record.message and "not a DLL file" in record.message
             for record in caplog.records
         )
 

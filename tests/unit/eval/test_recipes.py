@@ -207,9 +207,7 @@ class TestCopyRecipeTarget:
         (source_dir / "task_fp32_config.json").write_text("source-fp32")
         (target_dir / "task_fp16_config.json").write_text("target-fp16")
 
-        copied = recipes.copy_recipe_target(
-            tmp_path, "org/model", "cpu", "cpu", "qnn", "npu"
-        )
+        copied = recipes.copy_recipe_target(tmp_path, "org/model", "cpu", "cpu", "qnn", "npu")
 
         assert copied == [target_dir / "task_fp32_config.json"]
         assert (target_dir / "task_fp16_config.json").read_text() == "target-fp16"
@@ -221,9 +219,7 @@ class TestCopyRecipeTarget:
         (source_dir / "task_fp16_config.json").write_text("{}")
         (source_dir / "task_fp32_config.json").write_text("{}")
 
-        recipes.copy_recipe_target(
-            tmp_path, "org/model", "dml", "gpu", "nv_tensorrt_rtx", "gpu"
-        )
+        recipes.copy_recipe_target(tmp_path, "org/model", "dml", "gpu", "nv_tensorrt_rtx", "gpu")
         variants = recipes.discover_recipe_variants(
             tmp_path,
             "org/model",

@@ -33,13 +33,18 @@ def test_cgc_options_replace_whole_value_and_preserve_other_keys(key):
     from winml.modelkit.export import WinMLExportConfig
     from winml.modelkit.export.cgc import CGCExporter, CGCOptions
 
-    config = WinMLBuildConfig(convert=WinMLExportConfig(
-        target="cgir", options={key: "height=3,width=4", "external_weights": True},
-    ))
+    config = WinMLBuildConfig(
+        convert=WinMLExportConfig(
+            target="cgir",
+            options={key: "height=3,width=4", "external_weights": True},
+        )
+    )
     value = "height=7"
     _apply_cgc_options(config, (f" {key} = {value} ", "update-opset=false"))
     assert config.convert.options == {
-        "freeze-dims": value, "external-weights": True, "update-opset": "false",
+        "freeze-dims": value,
+        "external-weights": True,
+        "update-opset": "false",
     }
     restored = WinMLBuildConfig.from_dict(json.loads(json.dumps(config.to_dict())))
     parsed = parse_options(
@@ -231,10 +236,21 @@ def test_cgc_cgc_options_are_stored_without_loading_compiler(runner, tmp_path, o
     output = tmp_path / "cgc.json"
     value = "height=5,width=7"
     with patch.dict(sys.modules, {"_foundry": None}):
-        result = runner.invoke(config, [
-            "-m", str(onnx_model_path), "--backend", "cgc", "-o", str(output),
-            "--cgc-options", f"freeze-dims={value}", "--cgc-options", "update-opset=false",
-        ])
+        result = runner.invoke(
+            config,
+            [
+                "-m",
+                str(onnx_model_path),
+                "--backend",
+                "cgc",
+                "-o",
+                str(output),
+                "--cgc-options",
+                f"freeze-dims={value}",
+                "--cgc-options",
+                "update-opset=false",
+            ],
+        )
     assert result.exit_code == 0, result.output
     data = json.loads(output.read_text(encoding="utf-8"))
     assert data["export"] is None

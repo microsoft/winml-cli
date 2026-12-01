@@ -90,6 +90,7 @@ class TestFromOnnx:
         from winml.modelkit.compiler import EPConfig
 
         ep_config = EPConfig(enable_ep_context=False)
+
         def session_options():
             options = ort.SessionOptions()
             options.enable_profiling = True
@@ -97,12 +98,13 @@ class TestFromOnnx:
 
         provider_options = {"vitisai_profiling": "1"}
         factory = MagicMock()
-        with patch.dict(
-            "winml.modelkit.models.winml.base.SESSION_CLASSES", {"winml-ort": factory}
-        ):
+        with patch.dict("winml.modelkit.models.winml.base.SESSION_CLASSES", {"winml-ort": factory}):
             model = getattr(WinMLAutoModel, loader)(
-                fake_onnx, ep_device=cpu_ep_device, skip_build=True,
-                provider_options=provider_options, session_options=session_options,
+                fake_onnx,
+                ep_device=cpu_ep_device,
+                skip_build=True,
+                provider_options=provider_options,
+                session_options=session_options,
                 ep_config=ep_config,
             )
         assert model._session is factory.return_value
@@ -124,15 +126,19 @@ class TestFromOnnx:
                 enable_ep_context=enable_context,
                 provider_options={"use_arena": "0"},
             )
-            if enable_context is not None else None
+            if enable_context is not None
+            else None
         )
         with (
             patch("winml.modelkit.session.session.ort.InferenceSession") as native,
             patch("winml.modelkit.session.session.ort.SessionOptions"),
         ):
             model = getattr(WinMLAutoModel, loader)(
-                fake_onnx, ep_device=cpu_ep_device, skip_build=True,
-                ep_config=ep_config, provider_options={"use_arena": "1"},
+                fake_onnx,
+                ep_device=cpu_ep_device,
+                skip_build=True,
+                ep_config=ep_config,
+                provider_options={"use_arena": "1"},
             )
         expected = EPConfig().enable_ep_context if enable_context is None else enable_context
         assert model._session._persist_jit is expected
@@ -151,15 +157,14 @@ class TestFromOnnx:
             pytest.raises(ValueError, match="ep_config requires runtime='winml-ort'"),
         ):
             getattr(WinMLAutoModel, loader)(
-                fake_onnx, runtime="winml-runtime",
+                fake_onnx,
+                runtime="winml-runtime",
                 ep_config=EPConfig(enable_ep_context=False),
             )
         registry.assert_not_called()
 
     @pytest.mark.parametrize("loader", ["from_onnx", "from_pretrained"])
-    def test_runtime_ep_config_does_not_reach_build_stage(
-        self, fake_onnx, cpu_ep_device, loader
-    ):
+    def test_runtime_ep_config_does_not_reach_build_stage(self, fake_onnx, cpu_ep_device, loader):
         from types import SimpleNamespace
 
         from winml.modelkit.compiler import EPConfig
@@ -168,20 +173,23 @@ class TestFromOnnx:
         factory = MagicMock()
         artifact = SimpleNamespace(
             result=SimpleNamespace(final_onnx_path=fake_onnx),
-            model_type=None, task=None, hf_config=None, build_config=None,
+            model_type=None,
+            task=None,
+            hf_config=None,
+            build_config=None,
         )
         with (
             patch("winml.modelkit.build.build_onnx_model", return_value=artifact.result) as build,
             patch.object(
                 WinMLAutoModel, "_build_pretrained_artifact", return_value=artifact
             ) as hf_build,
-            patch.dict(
-                "winml.modelkit.models.winml.base.SESSION_CLASSES", {"winml-ort": factory}
-            ),
+            patch.dict("winml.modelkit.models.winml.base.SESSION_CLASSES", {"winml-ort": factory}),
         ):
             getattr(WinMLAutoModel, loader)(
                 fake_onnx if loader == "from_onnx" else "test/generated",
-                ep_device=cpu_ep_device, ep_config=ep_config, use_cache=False,
+                ep_device=cpu_ep_device,
+                ep_config=ep_config,
+                use_cache=False,
             )
         assert factory.call_args.kwargs["ep_config"] is ep_config
         active_build = build if loader == "from_onnx" else hf_build
@@ -218,9 +226,7 @@ class TestFromOnnx:
         assert wrapper_kwargs["onnx_path"] == fake_onnx
         assert wrapper_kwargs["runtime"] == "winml-runtime"
 
-    def test_winml_cg_ep_passes_onnx_directly_to_ort(
-        self, fake_onnx: Path
-    ) -> None:
+    def test_winml_cg_ep_passes_onnx_directly_to_ort(self, fake_onnx: Path) -> None:
         ep_device = MagicMock()
         ep_device.ep_short_name = "winmlcg"
         ep_device.device.device_type = "GPU"

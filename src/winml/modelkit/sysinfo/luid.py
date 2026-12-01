@@ -31,7 +31,7 @@ def get_ep_device_luid(ep_device: _EPDeviceWithMetadata) -> str | None:
     """Return the PDH-formatted LUID published by one concrete ORT EP device."""
     try:
         metadata = dict(ep_device.device.metadata)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
     decimal_luid = metadata.get("LUID")
@@ -39,5 +39,5 @@ def get_ep_device_luid(ep_device: _EPDeviceWithMetadata) -> str | None:
         return None
     try:
         return format_pdh_luid(decimal_luid)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None

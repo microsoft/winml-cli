@@ -216,9 +216,7 @@ class TestInferenceTasksAreKnown:
     # Pipeline-sugar aliases that live only in inference.tasks (they share another
     # task's input schema; there is no separate canonical task). A NEW canonical
     # task belongs in _TASK_REGISTRY (loader/task.py), NOT in this allowlist.
-    INFERENCE_ONLY_ALIASES = frozenset(
-        {"sentiment-analysis", "ner", "vqa", "text-to-speech"}
-    )
+    INFERENCE_ONLY_ALIASES = frozenset({"sentiment-analysis", "ner", "vqa", "text-to-speech"})
 
     def test_inference_tasks_are_known_or_alias(self) -> None:
         from winml.modelkit.inference.tasks import TASK_REGISTRY as INFERENCE_TASKS

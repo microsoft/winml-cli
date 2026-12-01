@@ -1663,7 +1663,7 @@ def _find_submodules_by_class(
         if len(keyword_names) == len(input_names) and len(set(keyword_names)) == len(keyword_names):
             try:
                 inspect.signature(model.forward).bind(**dummy_inputs)
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass
             else:
                 use_named_inputs = True
@@ -1749,7 +1749,7 @@ def _find_submodules_by_class(
                 layer_input_names = [p.name for p in sig.parameters.values() if p.name != "self"][
                     : len(layer_input_shapes)
                 ]
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 layer_input_names = []
 
         results.append(

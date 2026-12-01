@@ -169,7 +169,7 @@ class OneCollectorLogExporter(LogRecordExporter):
                 data=body,
                 timeout=_HTTP_TIMEOUT,
             )
-        except (requests.ConnectionError, requests.Timeout):
+        except requests.ConnectionError, requests.Timeout:
             _LOGGER.debug("telemetry network failure", exc_info=True)
             return False
         if 200 <= response.status_code < 300:

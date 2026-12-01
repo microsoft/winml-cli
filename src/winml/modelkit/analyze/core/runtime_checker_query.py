@@ -1493,10 +1493,7 @@ class RuntimeCheckerQuery:
             raise ValueError("Pattern match has no nodes")
 
         produced_names = {
-            output_name
-            for node in matched_nodes
-            for output_name in node.output
-            if output_name
+            output_name for node in matched_nodes for output_name in node.output if output_name
         }
         graph_inputs: list[onnx.ValueInfoProto] = []
         graph_initializers: list[onnx.TensorProto] = []

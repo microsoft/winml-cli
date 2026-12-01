@@ -94,8 +94,7 @@ class TensorSimilarityMetric:
         """Compute all scalar metrics on one pair and append to per-metric lists."""
         if prediction.shape != reference.shape:
             raise ValueError(
-                f"shape mismatch: prediction {prediction.shape} vs "
-                f"reference {reference.shape}",
+                f"shape mismatch: prediction {prediction.shape} vs reference {reference.shape}",
             )
         ref = reference.astype(np.float64).ravel()
         test = prediction.astype(np.float64).ravel()

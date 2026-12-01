@@ -1141,7 +1141,7 @@ class GenaiSession:
             try:
                 default_value = json.loads(defaults[key])
                 override_value = json.loads(overrides[key])
-            except (TypeError, json.JSONDecodeError):
+            except TypeError, json.JSONDecodeError:
                 continue
             if isinstance(default_value, dict) and isinstance(override_value, dict):
                 merged[key] = json.dumps(
@@ -1553,17 +1553,15 @@ class GenaiSession:
             try:
                 if is_compiled_onnx(src):
                     return False
-            except (ValueError, OSError):
+            except ValueError, OSError:
                 return False
             try:
                 locations = get_external_data_files(src)
-            except (ValueError, OSError):
+            except ValueError, OSError:
                 return False
             for location in locations:
                 source = (src.parent / location).resolve()
-                destination = (
-                    self._bundle_dir / self._COMPILED_SUBDIR / location
-                ).resolve()
+                destination = (self._bundle_dir / self._COMPILED_SUBDIR / location).resolve()
                 previous = external_sources.get(destination)
                 if previous is not None and not self._files_identical(previous, source):
                     logger.info(
@@ -1637,7 +1635,7 @@ class GenaiSession:
         if src_onnx.exists():
             try:
                 already_compiled = is_compiled_onnx(src_onnx)
-            except (ValueError, OSError):
+            except ValueError, OSError:
                 already_compiled = False
         if already_compiled:
             logger.info(
@@ -1688,8 +1686,7 @@ class GenaiSession:
         stage_keys = [stage[0] for stage in group]
         srcs = [self._bundle_dir / onnx_filename for _sk, onnx_filename, _ea, _eo in group]
         ctx_outs = [
-            compiled_dir / f"{stage_key}_{ep_alias}_ctx.onnx"
-            for stage_key, _fn, _ea, _eo in group
+            compiled_dir / f"{stage_key}_{ep_alias}_ctx.onnx" for stage_key, _fn, _ea, _eo in group
         ]
 
         # Reuse only when every stage's cached EPContext is fresh; weight sharing
@@ -1699,9 +1696,7 @@ class GenaiSession:
             for src, ctx in zip(srcs, ctx_outs, strict=True)
         ):
             logger.info("Stages %s: reusing cached shared EPContext", stage_keys)
-            for (stage_key, onnx_filename, _ea, _eo), ctx in zip(
-                group, ctx_outs, strict=True
-            ):
+            for (stage_key, onnx_filename, _ea, _eo), ctx in zip(group, ctx_outs, strict=True):
                 self._patch_stage_filename(modified_cfg, stage_key, ctx.name)
                 compiled_stage_filenames.add(onnx_filename)
             self._link_shared_weight_sources(group, compiled_dir, modified_cfg)
@@ -1751,7 +1746,7 @@ class GenaiSession:
                 else:
                     try:
                         dst.symlink_to(src.resolve())
-                    except (OSError, NotImplementedError):
+                    except OSError, NotImplementedError:
                         shutil.copy2(src, dst)
 
         stage_keys = {stage[0] for stage in group}
@@ -1916,7 +1911,7 @@ class GenaiSession:
 
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             return False
         return bool(recorded.get("ep") == ep_alias and recorded.get("provider_options") == ep_opts)
 
@@ -2112,12 +2107,12 @@ class GenaiSession:
         try:
             if not is_compiled_onnx(candidate):
                 return False
-        except (ValueError, OSError):
+        except ValueError, OSError:
             return False
 
         try:
             GenaiSession._epcontext_external_sidecars(candidate)
-        except (ValueError, OSError):
+        except ValueError, OSError:
             return False
         return True
 
@@ -2226,7 +2221,7 @@ class GenaiSession:
             if src.is_file():
                 try:
                     dst.symlink_to(src.resolve())
-                except (OSError, NotImplementedError):
+                except OSError, NotImplementedError:
                     shutil.copy2(src, dst)
 
     @staticmethod

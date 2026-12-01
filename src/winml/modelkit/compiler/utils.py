@@ -63,9 +63,7 @@ DYNAMIC_QUANT_OP_TYPES: frozenset[str] = frozenset(
 # Union of all quantization op types (QDQ + QOperator + dynamic). Use
 # this for "is the model already quantized?" detection regardless of
 # which format the producer used.
-QUANTIZATION_OP_TYPES: frozenset[str] = (
-    QDQ_OP_TYPES | QOPERATOR_OP_TYPES | DYNAMIC_QUANT_OP_TYPES
-)
+QUANTIZATION_OP_TYPES: frozenset[str] = QDQ_OP_TYPES | QOPERATOR_OP_TYPES | DYNAMIC_QUANT_OP_TYPES
 
 
 # CodeQL flagged ``QUANTIZATION_OP_TYPES`` as unused because it is

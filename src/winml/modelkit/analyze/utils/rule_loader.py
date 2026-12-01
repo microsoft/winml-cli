@@ -347,9 +347,7 @@ class RuleLoader:
 
         if ihv_type is None:
             files = [
-                f
-                for f in pattern_rules_dir.glob("*.json")
-                if not f.name.endswith(".schema.json")
+                f for f in pattern_rules_dir.glob("*.json") if not f.name.endswith(".schema.json")
             ]
             return sorted(files)
 

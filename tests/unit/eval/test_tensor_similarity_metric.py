@@ -25,6 +25,7 @@ _STATS = ("mean", "std", "min", "max")
 # Per-metric numerical correctness on a single (pred, ref) pair
 # ---------------------------------------------------------------------------
 
+
 class TestPerSampleMath:
     def test_identical_inputs(self):
         m = TensorSimilarityMetric()
@@ -86,6 +87,7 @@ class TestPerSampleMath:
 # Cosine zero-vector convention (asymmetric)
 # ---------------------------------------------------------------------------
 
+
 class TestCosineZeroHandling:
     def test_both_zero_returns_one(self):
         z = np.zeros(8)
@@ -109,6 +111,7 @@ class TestCosineZeroHandling:
 # SQNR/PSNR degenerate signal: -inf, not 0
 # ---------------------------------------------------------------------------
 
+
 class TestDegenerateSignal:
     def test_zero_ref_nonzero_test_yields_neg_inf(self):
         ref = np.zeros(4)
@@ -123,6 +126,7 @@ class TestDegenerateSignal:
 # ---------------------------------------------------------------------------
 # All-non-finite aggregation: must NOT misreport as +inf "perfect"
 # ---------------------------------------------------------------------------
+
 
 class TestAllNonFiniteAggregation:
     def test_all_nan_predictions_aggregate_to_nan(self):
@@ -158,7 +162,7 @@ class TestAllNonFiniteAggregation:
         ref_b = np.zeros(4)
         test_b = np.array([0.1, 0.2, 0.3, 0.4])
         m = TensorSimilarityMetric()
-        m.update(ref_a, ref_a)   # SQNR = +inf
+        m.update(ref_a, ref_a)  # SQNR = +inf
         m.update(test_b, ref_b)  # SQNR = -inf
         r = m.compute()
         assert math.isnan(r["sqnr_db_mean"])
@@ -171,6 +175,7 @@ class TestAllNonFiniteAggregation:
 # ---------------------------------------------------------------------------
 # Multi-sample aggregation (mean/std/min/max)
 # ---------------------------------------------------------------------------
+
 
 class TestAggregation:
     def test_mean_filters_non_finite(self):

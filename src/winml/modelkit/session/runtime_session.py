@@ -620,7 +620,7 @@ def _cgc_external_weight_options(path: Path) -> dict[str, Any]:
                 f"offset={tensor.offset}, size={tensor.size}, file_size={len(mapped)}."
             )
         # Views retain their mmap; Runtime retains the buffers through dependent stages.
-        resources[tensor.key] = memoryview(mapped)[tensor.offset:end]
+        resources[tensor.key] = memoryview(mapped)[tensor.offset : end]
     return {"resources": resources} if resources else {}
 
 
@@ -864,9 +864,7 @@ class WinMLRuntimeSession:
         resolved_target = self._resolve_target(runtime, wr)
         try:
             if self._backend == "cgc":
-                model, ort_schema, has_named_bindings = self._load_on_cgc(
-                    runtime, resolved_target
-                )
+                model, ort_schema, has_named_bindings = self._load_on_cgc(runtime, resolved_target)
             else:
                 model, ort_schema, has_named_bindings = self._load_onnx_on_ort(runtime)
             builder = runtime.create_pipeline_builder()
@@ -980,14 +978,17 @@ class WinMLRuntimeSession:
         outputs = [
             np.empty(tuple(shape), dtype=dtype) if all(dim is not None for dim in shape) else None
             for shape, dtype in zip(
-                self._io_config["output_shapes"], self._io_config["output_types"], strict=True,
+                self._io_config["output_shapes"],
+                self._io_config["output_types"],
+                strict=True,
             )
         ]
         for index, output in enumerate(outputs):
             if output is None:
                 self._stage.request_output(index)
         self._stage.bind_buffers(
-            [inputs[name] for name in self._io_config["input_names"]], outputs,
+            [inputs[name] for name in self._io_config["input_names"]],
+            outputs,
         )
         return outputs
 
@@ -1025,8 +1026,11 @@ class WinMLRuntimeSession:
             from .gpu_capture import active_capture
 
             capture = active_capture.get()
-            measured = (capture is not None and self._perf_stats is not None
-                        and len(self._perf_stats.all_samples_ms) >= self._perf_stats.warmup)
+            measured = (
+                capture is not None
+                and self._perf_stats is not None
+                and len(self._perf_stats.all_samples_ms) >= self._perf_stats.warmup
+            )
             begin = capture.mark() if measured else None
             self._pipeline.run()
             if begin is not None:
@@ -1088,9 +1092,7 @@ class WinMLRuntimeSession:
                 compiled_model = runtime.load_model(str(destination))
             with _translate_native_errors("build", device_class=resolved_target.device_class):
                 builder = runtime.create_pipeline_builder()
-                stage = builder.add_model_stage(
-                    compiled_model, resolved_target.execution_target
-                )
+                stage = builder.add_model_stage(compiled_model, resolved_target.execution_target)
                 pipeline = builder.build()
                 compiled_schema = _stage_schema(wr, stage)
                 try:

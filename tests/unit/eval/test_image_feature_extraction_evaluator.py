@@ -19,6 +19,7 @@ from winml.modelkit.eval import KNNAccuracyMetric, WinMLImageFeatureExtractionEv
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def make_evaluator(columns_mapping=None):
     """Instantiate evaluator by patching external dependencies."""
     from winml.modelkit.eval import DatasetConfig, WinMLEvaluationConfig
@@ -47,8 +48,10 @@ def make_evaluator(columns_mapping=None):
         dataset=DatasetConfig(path="timm/mini-imagenet", columns_mapping=mapping),
     )
 
-    with patch("datasets.load_dataset", return_value=mock_ds), \
-         patch("transformers.pipeline", return_value=mock_pipe):
+    with (
+        patch("datasets.load_dataset", return_value=mock_ds),
+        patch("transformers.pipeline", return_value=mock_pipe),
+    ):
         return WinMLImageFeatureExtractionEvaluator(config, model)
 
 
@@ -56,17 +59,20 @@ def make_evaluator(columns_mapping=None):
 # KNNAccuracyMetric
 # ---------------------------------------------------------------------------
 
+
 class TestKNNAccuracyMetric:
     def test_perfect_clusters(self):
         """Embeddings from the same class are identical -> 100% accuracy."""
         metric = KNNAccuracyMetric(k=3)
         # 4 samples, 2 classes. Class 0 at origin-ish, class 1 far away.
-        embeddings = np.array([
-            [1.0, 0.0, 0.0],
-            [0.99, 0.01, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.01, 0.0, 0.99],
-        ])
+        embeddings = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.99, 0.01, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.01, 0.0, 0.99],
+            ]
+        )
         labels = np.array([0, 0, 1, 1])
         result = metric.compute(embeddings, labels)
         assert result["knn_top1_accuracy"] == 100.0
@@ -85,11 +91,13 @@ class TestKNNAccuracyMetric:
     def test_k_capped_to_n_minus_1(self):
         """k should be capped when larger than N-1."""
         metric = KNNAccuracyMetric(k=100)
-        embeddings = np.array([
-            [1.0, 0.0],
-            [0.9, 0.1],
-            [0.0, 1.0],
-        ])
+        embeddings = np.array(
+            [
+                [1.0, 0.0],
+                [0.9, 0.1],
+                [0.0, 1.0],
+            ]
+        )
         labels = np.array([0, 0, 1])
         # Should not raise, k capped to 2
         result = metric.compute(embeddings, labels)
@@ -126,6 +134,7 @@ class TestKNNAccuracyMetric:
 # ---------------------------------------------------------------------------
 # WinMLImageFeatureExtractionEvaluator
 # ---------------------------------------------------------------------------
+
 
 class TestImageFeatureExtractionEvaluatorInit:
     def test_default_label_column(self):
@@ -205,6 +214,7 @@ class TestImageFeatureExtractionEvaluatorRegistry:
 # WinMLImageFeatureExtractionEvaluator.compute
 # ---------------------------------------------------------------------------
 
+
 class TestCompute:
     """End-to-end: pipeline output -> CLS extraction -> kNN metric."""
 
@@ -229,12 +239,14 @@ class TestCompute:
             {"image": "img3", "label": 1},
             {"image": "img4", "label": 1},
         ]
-        outputs = iter([
-            self._token_sequence(cluster_a),
-            self._token_sequence([0.99, 0.01, 0.0]),
-            self._token_sequence(cluster_b),
-            self._token_sequence([0.01, 0.99, 0.0]),
-        ])
+        outputs = iter(
+            [
+                self._token_sequence(cluster_a),
+                self._token_sequence([0.99, 0.01, 0.0]),
+                self._token_sequence(cluster_b),
+                self._token_sequence([0.01, 0.99, 0.0]),
+            ]
+        )
         ev.pipe = MagicMock(side_effect=lambda _img: next(outputs))
 
         result = ev.compute()
@@ -250,14 +262,16 @@ class TestCompute:
 
         ev.data = [
             {"image": "img1", "label": 0},
-            {"image": None, "label": 0},          # skipped
-            {"image": "img2", "label": None},     # skipped
+            {"image": None, "label": 0},  # skipped
+            {"image": "img2", "label": None},  # skipped
             {"image": "img3", "label": 1},
         ]
-        outputs = iter([
-            self._token_sequence([1.0, 0.0]),
-            self._token_sequence([0.0, 1.0]),
-        ])
+        outputs = iter(
+            [
+                self._token_sequence([1.0, 0.0]),
+                self._token_sequence([0.0, 1.0]),
+            ]
+        )
         ev.pipe = MagicMock(side_effect=lambda _img: next(outputs))
 
         result = ev.compute()
@@ -274,10 +288,7 @@ class TestCompute:
             {"image": "img1", "label": 0},
             {"image": None, "label": 0},
         ]
-        ev.pipe = MagicMock(
-            return_value=self._token_sequence([1.0, 0.0])
-        )
+        ev.pipe = MagicMock(return_value=self._token_sequence([1.0, 0.0]))
 
         with pytest.raises(ValueError, match="at least 2 valid samples"):
             ev.compute()
-

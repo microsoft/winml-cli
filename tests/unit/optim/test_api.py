@@ -106,9 +106,7 @@ def test_cgc_build_config_skips_ort_graph(simple_model):
     from winml.modelkit.optim import WinMLOptimizationConfig
     from winml.modelkit.optim.pipes import ORTGraphPipe
 
-    config = WinMLOptimizationConfig.from_dict(
-        WinMLOptimizationConfig.for_cgc().to_dict()
-    )
+    config = WinMLOptimizationConfig.from_dict(WinMLOptimizationConfig.for_cgc().to_dict())
     with patch.object(ORTGraphPipe, "process", side_effect=AssertionError("ORT graph ran")):
         result = optimize_onnx(simple_model, **config)
     onnx.checker.check_model(result)

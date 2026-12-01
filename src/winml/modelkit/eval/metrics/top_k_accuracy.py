@@ -78,6 +78,5 @@ class TopKAccuracyMetric:
             raise ValueError("No samples recorded. Call update() before compute().")
 
         return {
-            f"top{k}_accuracy": round(self._correct[k] / self._total * 100, 4)
-            for k in self._ks
+            f"top{k}_accuracy": round(self._correct[k] / self._total * 100, 4) for k in self._ks
         }

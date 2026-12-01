@@ -62,7 +62,7 @@ def _metadata_int(value: object, field: str) -> int:
     """Normalize a QNN numeric metadata value, including float strings."""
     try:
         return round(float(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning(
             "QNNMonitor: could not parse %r as a number for metadata field %r; "
             "defaulting to 0. This may corrupt cycle_to_us and duration_us values.",
@@ -653,9 +653,7 @@ class QNNMonitor(WinMLEPMonitor):
                     op.get("_accel_execute_us", accel_us),
                     "accel_execute_us",
                 )
-                cycle_to_us = (
-                    op_accel_us / op_total_cycles if op_total_cycles > 0 else 0.0
-                )
+                cycle_to_us = op_accel_us / op_total_cycles if op_total_cycles > 0 else 0.0
                 entry["durations_us"].append(op["cycles"] * cycle_to_us)
                 entry["percentages"].append(
                     op["cycles"] / total_cycles * 100 if total_cycles > 0 else 0.0

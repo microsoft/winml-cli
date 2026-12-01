@@ -216,8 +216,7 @@ class WinMLObjectDetectionEvaluator(WinMLEvaluator):
         ann = dataset.features.get(self._annotation_col)
         if ann is None:
             raise DatasetValidationError(
-                f"No column '{self._annotation_col}'. "
-                f"Available: {list(dataset.features.keys())}.",
+                f"No column '{self._annotation_col}'. Available: {list(dataset.features.keys())}.",
             )
         sub = ann
         if hasattr(ann, "feature") and isinstance(ann.feature, dict):

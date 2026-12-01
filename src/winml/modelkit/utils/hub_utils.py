@@ -46,7 +46,7 @@ def _is_local_path(value: str | None) -> bool:
     try:
         if Path(value).exists():
             return True
-    except (OSError, ValueError):
+    except OSError, ValueError:
         # Path may be syntactically invalid on the current platform
         # (e.g. control characters); treat as "not a local path" so the
         # caller can apply Hub-format heuristics instead.

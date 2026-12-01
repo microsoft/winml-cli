@@ -36,6 +36,7 @@ _HF_PIPELINE_TASK_MAP: dict[str, str] = {
     "sentence-similarity": "feature-extraction",
 }
 
+
 def _is_transformers4() -> bool:
     """Return whether the active Transformers runtime is version 4.x."""
     from transformers import __version__
@@ -701,7 +702,7 @@ def _detect_tokenizer_dict_param(
     # The except clause degrades gracefully to "no nested dict detected".
     try:
         src = inspect.getsource(type(pipe).preprocess)
-    except (OSError, TypeError):
+    except OSError, TypeError:
         return None
     if "tokenizer_params" in src:
         return "tokenizer_params"

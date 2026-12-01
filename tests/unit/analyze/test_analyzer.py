@@ -836,7 +836,7 @@ class TestRuntimeDebugDetailsSummary:
                             "match_status": "pattern_match",
                         },
                     ),
-                )
+                ),
             ],
         }
 
@@ -1061,9 +1061,7 @@ class TestONNXStaticAnalyzer:
                     total_operators=1,
                     operator_counts={"Conv": 1},
                     unique_operator_types=1,
-                    detected_pattern_count={
-                        "QNNExecutionProvider": {"SUBGRAPH/Test": 1}
-                    },
+                    detected_pattern_count={"QNNExecutionProvider": {"SUBGRAPH/Test": 1}},
                 ),
                 "subgraph_patterns": [pattern_match],
                 "parquet_lookup_supported": False,
@@ -1349,12 +1347,7 @@ class TestONNXStaticAnalyzer:
 
         assert result.output.metadata.detected_pattern_count == pattern_counts_by_ep
         assert (
-            sum(
-                result.output.metadata.detected_pattern_count[
-                    "QNNExecutionProvider"
-                ].values()
-            )
-            == 2
+            sum(result.output.metadata.detected_pattern_count["QNNExecutionProvider"].values()) == 2
         )
 
         # Verify RuntimeChecker was called 3 times (once per NPU-capable EP)

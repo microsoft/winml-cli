@@ -580,9 +580,7 @@ def _patched_sam2_prompt_encoder_forward(
 
     # _original_forward is added dynamically by Sam2ModelPatcher (not on the class),
     # so it's reached via nn.Module.__getattr__ (typed Tensor | Module); type it callable.
-    orig_forward = cast(
-        "Callable[..., tuple[torch.Tensor, torch.Tensor]]", self._original_forward
-    )
+    orig_forward = cast("Callable[..., tuple[torch.Tensor, torch.Tensor]]", self._original_forward)
 
     # If use_mask_input not provided, use original behavior
     if use_mask_input is None:

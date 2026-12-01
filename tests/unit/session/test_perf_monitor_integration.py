@@ -49,6 +49,7 @@ def _make_cpu_session(model_path, **kwargs):
 # Tests
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("failure", [None, "enter", "body", "exit"])
 def test_explicit_reuse_profiles_first_session_without_restoration(tmp_path, monkeypatch, failure):
     from unittest.mock import Mock
@@ -83,9 +84,7 @@ def test_explicit_reuse_profiles_first_session_without_restoration(tmp_path, mon
         monitor.configure_session_options(options)
         return options
 
-    session = _make_cpu_session(
-        get_minimal_onnx_model_path(), session_options=session_options
-    )
+    session = _make_cpu_session(get_minimal_onnx_model_path(), session_options=session_options)
     native_session_id = id(session._session)
     session.compile()
     factory.assert_called_once()
@@ -97,6 +96,7 @@ def test_explicit_reuse_profiles_first_session_without_restoration(tmp_path, mon
             io["input_names"], io["input_shapes"], io["input_types"], strict=True
         )
     }
+
     def run():
         with session.perf(monitor=monitor, warmup=1, reuse_session=True) as ctx:
             assert id(session._session) == native_session_id
@@ -184,8 +184,7 @@ def test_runtime_ep_config_controls_compilation_without_changing_defaults(
         get_minimal_onnx_model_path(),
         provider_options={"use_arena": "1"},
         ep_config=(
-            EPConfig(enable_ep_context=explicit_compile)
-            if explicit_compile is not None else None
+            EPConfig(enable_ep_context=explicit_compile) if explicit_compile is not None else None
         ),
     )
     expected = EPConfig().enable_ep_context if explicit_compile is None else explicit_compile

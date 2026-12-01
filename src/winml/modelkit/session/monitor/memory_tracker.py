@@ -634,9 +634,14 @@ class ProcessMemoryTracker:
                 "counter_backend": self.backend,
                 "phase_query_errors": dict(self._phase_errors),
                 "phase_statistics": {
-                    phase: {key: {"median_mib": statistics.median(values),
-                                  "peak_mib": max(values), "samples": len(values)}
-                            for key, values in counters.items()}
+                    phase: {
+                        key: {
+                            "median_mib": statistics.median(values),
+                            "peak_mib": max(values),
+                            "samples": len(values),
+                        }
+                        for key, values in counters.items()
+                    }
                     for phase, counters in self._phase_samples.items()
                 },
                 "configured_poll_delay_sec": self.interval,

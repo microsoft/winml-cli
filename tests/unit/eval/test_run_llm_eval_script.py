@@ -283,9 +283,7 @@ class TestResultContract:
         jsonschema.validate(result, schema)
         assert result["run"]["passed"] is True
 
-    def test_main_writes_schema_valid_result(
-        self, runner, tmp_path: Path, monkeypatch
-    ) -> None:
+    def test_main_writes_schema_valid_result(self, runner, tmp_path: Path, monkeypatch) -> None:
         bundle = tmp_path / "qwen3-bundle"
         bundle.mkdir()
         (bundle / "genai_config.json").write_text("{}", encoding="utf-8")
@@ -346,9 +344,7 @@ class TestResultContract:
         assert "winml.modelkit.cli perf" in result["run"]["command"]
         assert not stale_failure.exists()
 
-    def test_failed_rerun_removes_stale_result(
-        self, runner, tmp_path: Path, monkeypatch
-    ) -> None:
+    def test_failed_rerun_removes_stale_result(self, runner, tmp_path: Path, monkeypatch) -> None:
         bundle = tmp_path / "qwen3-bundle"
         bundle.mkdir()
         (bundle / "genai_config.json").write_text("{}", encoding="utf-8")
@@ -413,9 +409,7 @@ class TestResultContract:
         assert not stale_result.exists()
         assert not stale_failure.exists()
 
-    def test_concurrent_run_rejects_shared_output_directory(
-        self, runner, tmp_path: Path
-    ) -> None:
+    def test_concurrent_run_rejects_shared_output_directory(self, runner, tmp_path: Path) -> None:
         output_dir = tmp_path / "results"
         output_dir.mkdir()
         stale_result = output_dir / runner.RESULT_FILENAME
@@ -482,8 +476,7 @@ class TestProcessLifecycle:
     def test_timeout_kills_descendant_holding_output_pipe(self, runner) -> None:
         child_code = "import threading; threading.Event().wait(60)"
         parent_code = (
-            "import subprocess, sys; "
-            f"subprocess.Popen([sys.executable, '-c', {child_code!r}])"
+            f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child_code!r}])"
         )
         started = time.perf_counter()
 

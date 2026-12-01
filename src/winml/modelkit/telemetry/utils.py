@@ -222,11 +222,11 @@ def _decode_cache_entry(line: str) -> dict[str, Any] | None:
         return None
     try:
         raw = base64.b64decode(line.encode("ascii"), validate=True)
-    except (ValueError, UnicodeEncodeError):
+    except ValueError, UnicodeEncodeError:
         return None
     try:
         decoded = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         return None
     if not isinstance(decoded, dict):
         return None

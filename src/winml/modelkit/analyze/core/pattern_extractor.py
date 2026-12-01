@@ -114,6 +114,7 @@ class PatternMergePrepEntry(TypedDict):
     alternatives: list[dict[str, Any]]
     candidates: list[PatternRuleCompileRunResult]
 
+
 logger = logging.getLogger(__name__)
 _log_timing = make_timing_logger(logger)
 
@@ -258,7 +259,7 @@ class PatternExtractor:
         config_path = cls._available_providers_config_path()
         try:
             payload = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             logger.warning(
                 "Failed to load available providers config: %s",
                 config_path,
@@ -316,7 +317,7 @@ class PatternExtractor:
         try:
             with rules_file.open(encoding="utf-8") as f:
                 source_cfg = json.load(f)
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             logger.warning("Failed to load source rules config: %s", rules_file, exc_info=True)
             self._RULES_PATTERN_CACHE[source] = []
             return []
@@ -408,8 +409,7 @@ class PatternExtractor:
         """Shallow-copy grouped-match containers while reusing match objects."""
         return {
             source: {
-                pattern_class: list(matches)
-                for pattern_class, matches in source_group.items()
+                pattern_class: list(matches) for pattern_class, matches in source_group.items()
             }
             for source, source_group in grouped.items()
         }

@@ -469,9 +469,7 @@ def device_from_provider_option_hints(
     device or ``None`` if the supplied selectors are unknown or conflicting.
     """
     specs = [spec for spec in EP_DEVICE_SPECS if spec.ep == ep and spec.provider_option_hints]
-    selector_keys = {
-        key for spec in specs for key in spec.provider_option_hints
-    }
+    selector_keys = {key for spec in specs for key in spec.provider_option_hints}
     if not any(key in options for key in selector_keys):
         return False, None
 
@@ -851,10 +849,7 @@ def resolve_device(
             key=lambda spec: spec.ep not in available_eps,
         )
         for spec in candidates:
-            if (
-                vendor_detection_failed
-                and spec.device != "cpu"
-            ):
+            if vendor_detection_failed and spec.device != "cpu":
                 continue
             try:
                 if not EP_CATALOG.is_compatible(spec.ep, spec.device):

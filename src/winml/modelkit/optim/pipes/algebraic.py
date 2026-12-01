@@ -248,7 +248,7 @@ def _constant_array(index: _GraphIndex, name: str) -> np.ndarray | None:
             return None
         try:
             return np.asarray(onnx.numpy_helper.to_array(initializer))
-        except (TypeError, ValueError, RuntimeError, onnx.checker.ValidationError):
+        except TypeError, ValueError, RuntimeError, onnx.checker.ValidationError:
             return None
 
     producer = index.producers.get(name)
@@ -260,7 +260,7 @@ def _constant_array(index: _GraphIndex, name: str) -> np.ndarray | None:
             return None
         try:
             return np.asarray(onnx.numpy_helper.to_array(value))
-        except (TypeError, ValueError, RuntimeError, onnx.checker.ValidationError):
+        except TypeError, ValueError, RuntimeError, onnx.checker.ValidationError:
             return None
     for attribute_name, dtype in (
         ("value_float", np.float32),
@@ -302,7 +302,7 @@ def _single_attribute_or_input_ints(
             if not np.issubdtype(values.dtype, np.integer):
                 return None, True
             from_attribute = [int(value) for value in values.reshape(-1).tolist()]
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return None, True
 
     from_input = None
@@ -1064,7 +1064,7 @@ def _compact_log_scale_for_input(
     elif scale.size == _shape_element_count(input_shape):
         try:
             log_scale = np.asarray(np.log(scale).reshape(input_shape), dtype=scale.dtype)
-        except (MemoryError, ValueError):
+        except MemoryError, ValueError:
             return None
     else:
         return None

@@ -486,7 +486,10 @@ class TestEvaluate:
         ],
     )
     def test_onnx_compare_ignores_explicit_task_and_skips_resolution(
-        self, model_path, runtime, task,
+        self,
+        model_path,
+        runtime,
+        task,
     ):
         """Two-ONNX compare preserves all raw outputs by clearing the task."""
         import importlib
@@ -538,7 +541,9 @@ class TestEvaluate:
             pytest.raises(ValueError, match="from_mlir does not support task='text-generation'"),
         ):
             WinMLAutoModel.from_mlir(
-                f"model{suffix}", ep_device=MagicMock(), task="text-generation",
+                f"model{suffix}",
+                ep_device=MagicMock(),
+                task="text-generation",
             )
         get_winml_class.assert_not_called()
 

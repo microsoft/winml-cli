@@ -76,9 +76,7 @@ def test_restore_reinstates_and_verifies_runtime_callback(
     assert (doc["intact"], doc["restored"]) == (True, True)
 
 
-def test_restore_leaves_a_replaced_logger_alone(
-    capture: NativeLogCapture, api: FakeLogApi
-) -> None:
+def test_restore_leaves_a_replaced_logger_alone(capture: NativeLogCapture, api: FakeLogApi) -> None:
     capture.install()
     api.callback = 0x9999
     calls = len(api.set_calls)

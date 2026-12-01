@@ -617,6 +617,7 @@ class TestBuildQwen3TransformerOnlyStages:
             provider = stage_map[name].session_options["provider_options"][0]["openvino"]
             assert provider == {"device_type": "GPU"}
 
+
 # ---------------------------------------------------------------------------
 # Tests: write_genai_bundle wrapper (ep routing + transformer_onnx_passes)
 # ---------------------------------------------------------------------------

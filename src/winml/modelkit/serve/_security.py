@@ -90,7 +90,7 @@ def _is_same_origin(scope: Scope) -> bool:
 
     try:
         origin = urlsplit(origin_header.decode("ascii"))
-    except (UnicodeDecodeError, ValueError):
+    except UnicodeDecodeError, ValueError:
         return False
     if origin.scheme not in {"http", "https"} or origin.path or origin.query or origin.fragment:
         return False
@@ -117,7 +117,7 @@ def _is_same_origin(scope: Scope) -> bool:
     else:
         try:
             target = urlsplit(f"{target_scheme}://{host_header.decode('ascii')}")
-        except (UnicodeDecodeError, ValueError):
+        except UnicodeDecodeError, ValueError:
             return False
         if (
             target.path

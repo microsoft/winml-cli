@@ -114,8 +114,7 @@ class InputTensorSpec:
             lo, hi = self.value_range
             if torch_dtype.is_floating_point:
                 return (
-                    torch.rand(concrete_shape, dtype=torch_dtype, generator=generator)
-                    * (hi - lo)
+                    torch.rand(concrete_shape, dtype=torch_dtype, generator=generator) * (hi - lo)
                     + lo
                 )
             # bbox uses the HF convention: a [..., 4] tensor of box corners
@@ -329,7 +328,7 @@ def get_io_config(
                     vr = spec.get("value_range")
                     if name and vr is not None:
                         io_config["value_ranges"][name] = tuple(vr)
-            except (json.JSONDecodeError, TypeError):
+            except json.JSONDecodeError, TypeError:
                 logger.debug("Failed to parse winml.io.inputs metadata")
             break
 

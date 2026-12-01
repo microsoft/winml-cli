@@ -21,9 +21,7 @@ from winml.modelkit.session.session import _build_session_options
         (ort.GraphOptimizationLevel.ORT_DISABLE_ALL, 2),
     ],
 )
-def test_cgep_capture_session_options(
-    tmp_path, allow_fallback, optimization, threads
-):
+def test_cgep_capture_session_options(tmp_path, allow_fallback, optimization, threads):
     capture = GpuCapture(tmp_path)
     capture.execution_path = "winmlcgep"
     capture.allow_cpu_fallback = allow_fallback

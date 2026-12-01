@@ -43,13 +43,7 @@ def _make_cache_pkg(
 
     Returns the absolute path to the DLL (whether or not it was created).
     """
-    pkg_dir = (
-        home
-        / ".nuget"
-        / "packages"
-        / distribution.lower()
-        / version
-    )
+    pkg_dir = home / ".nuget" / "packages" / distribution.lower() / version
     pkg_dir.mkdir(parents=True, exist_ok=True)
     dll_path = pkg_dir / relative_dll
     if create_dll:

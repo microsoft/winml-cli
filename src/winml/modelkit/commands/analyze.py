@@ -178,10 +178,7 @@ def _format_count_breakdown(
         return ""
 
     displayed_items = ranked_items[:max_items]
-    tokens = [
-        f"{name.split('/')[-1]}({count})"
-        for name, count in displayed_items
-    ]
+    tokens = [f"{name.split('/')[-1]}({count})" for name, count in displayed_items]
     if len(ranked_items) > max_items:
         tokens.append("...")
 
@@ -570,9 +567,7 @@ def _render_analysis_summary(
             ep_display = "current EP"
 
         elapsed_seconds = max(0.0, analyze_elapsed_ms / 1000.0)
-        summary_title += (
-            f" [dim](Analyze total: {ep_display}, {elapsed_seconds:.2f}s)[/dim]"
-        )
+        summary_title += f" [dim](Analyze total: {ep_display}, {elapsed_seconds:.2f}s)[/dim]"
 
     console.print(summary_title)
     console.print("═" * 80)
@@ -608,11 +603,7 @@ def _render_analysis_summary(
         if ep_data is None:
             ep_data = {}
         has_instance_data = any(
-            sum(
-                counts.get(level, 0)
-                for level in _SUPPORT_LEVEL_KEYS
-            )
-            > 0
+            sum(counts.get(level, 0) for level in _SUPPORT_LEVEL_KEYS) > 0
             for counts in ep_data.values()
         )
 
@@ -626,9 +617,7 @@ def _render_analysis_summary(
                 for pid, p in sorted(patterns.items(), key=lambda x: x[1]["count"], reverse=True):
                     status = p["status"]
                     label = status
-                    console.print(
-                        f"      [dim]{pid}[/dim] ({p['count']} instances, {label})"
-                    )
+                    console.print(f"      [dim]{pid}[/dim] ({p['count']} instances, {label})")
             else:
                 console.print("      [dim]Op check skipped — no rule data, no patterns[/dim]")
             console.print()
@@ -651,10 +640,7 @@ def _render_analysis_summary(
             ep_style = "bold red"
         elif agg.get("partial", 0) > 0:
             ep_style = "bold yellow"
-        elif (
-            agg.get("unknown", 0) > 0
-            and agg.get("supported", 0) == 0
-        ):
+        elif agg.get("unknown", 0) > 0 and agg.get("supported", 0) == 0:
             ep_style = "bold bright_black"
         else:
             ep_style = "bold green"
@@ -692,9 +678,7 @@ def _render_analysis_summary(
             for pid, p in sorted(bad_patterns.items(), key=lambda x: x[1]["count"], reverse=True):
                 status = p["status"]
                 label = status
-                console.print(
-                    f"         [dim]{pid}[/dim] ({p['count']} instances, {label})"
-                )
+                console.print(f"         [dim]{pid}[/dim] ({p['count']} instances, {label})")
 
         # "Ready to deploy" requires actual op-check data; suppress when skipped.
         if not op_check_skipped:
@@ -1452,8 +1436,7 @@ def analyze(
                 _total_ops = len(_proto.graph.node)
                 _unique_ops = len({n.op_type for n in _proto.graph.node})
                 console.print(
-                    f"   Opset: [green]{_opset}[/green]\n"
-                    f"   Producer: [green]{_producer}[/green]"
+                    f"   Opset: [green]{_opset}[/green]\n   Producer: [green]{_producer}[/green]"
                 )
                 console.print(
                     f"   Operators: [cyan]{_total_ops}[/cyan] total, "
@@ -1734,9 +1717,7 @@ def analyze(
             # Reset for new EP (normalize keys to display names)
             current_ep_device_pair = (ep_name, current_device)
             all_op_counts = {
-                _display_name(k): int(v)
-                for k, v in operator_counts.items()
-                if int(v) > 0
+                _display_name(k): int(v) for k, v in operator_counts.items() if int(v) > 0
             }
             instance_counts = {}
 
@@ -2071,7 +2052,7 @@ def analyze(
 
     except FileNotFoundError as e:
         raise click.UsageError(f"File not found: {e}") from e
-    except (click.exceptions.Exit, click.ClickException):
+    except click.exceptions.Exit, click.ClickException:
         # Exit/click exceptions are intentional control flow; re-raise so the
         # catch-all below doesn't relabel them as "Analysis failed".
         raise

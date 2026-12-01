@@ -148,9 +148,7 @@ def test_ort_options_are_fresh_and_receive_dimensions_before_use(monkeypatch):
 
 
 @pytest.mark.parametrize("runtime", ["winml-ort", "winml-runtime"])
-def test_perf_hands_shapes_to_runtime_before_compilation(
-    tmp_path, monkeypatch, runtime
-):
+def test_perf_hands_shapes_to_runtime_before_compilation(tmp_path, monkeypatch, runtime):
     from winml.modelkit.models import WinMLAutoModel
 
     model_path = _model(tmp_path)

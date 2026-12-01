@@ -555,8 +555,7 @@ class TestCapabilityFinding:
 
     def test_node_ref_label_qualifies_custom_domains(self) -> None:
         assert (
-            NodeRef("Gelu", "gelu", ("y",), "com.microsoft").label()
-            == "com.microsoft::Gelu 'gelu'"
+            NodeRef("Gelu", "gelu", ("y",), "com.microsoft").label() == "com.microsoft::Gelu 'gelu'"
         )
         assert NodeRef("Add", "add", ("y",), "ai.onnx").label() == "Add 'add'"
 

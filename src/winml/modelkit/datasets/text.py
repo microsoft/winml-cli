@@ -133,8 +133,9 @@ class TextDataset(BaseTaskDataset):
         if subset:
             load_args.append(subset)
 
-        logger.info("Loading: %s (subset=%s, split=%s)",
-                    self._dataset_name, subset, self._data_split)
+        logger.info(
+            "Loading: %s (subset=%s, split=%s)", self._dataset_name, subset, self._data_split
+        )
 
         try:
             dataset = load_dataset(*load_args, split=self._data_split)
@@ -151,11 +152,7 @@ class TextDataset(BaseTaskDataset):
 
         if self._max_samples is not None:
             n = min(self._max_samples, len(dataset))
-            indices = (
-                Random(seed).sample(range(len(dataset)), n)
-                if shuffle
-                else list(range(n))
-            )
+            indices = Random(seed).sample(range(len(dataset)), n) if shuffle else list(range(n))
             dataset = dataset.select(indices)
         elif shuffle:
             dataset = dataset.shuffle(seed=seed)
@@ -165,26 +162,31 @@ class TextDataset(BaseTaskDataset):
 
         def tokenize(example: dict) -> dict:
             texts = [example[col] for col in self._text_cols]
-            return dict(tokenizer(
-                *texts,
-                padding="max_length",
-                truncation=True,
-                max_length=self._max_length,
-                return_tensors="pt",
-            ))
+            return dict(
+                tokenizer(
+                    *texts,
+                    padding="max_length",
+                    truncation=True,
+                    max_length=self._max_length,
+                    return_tensors="pt",
+                )
+            )
 
         # 7. Apply tokenization, remove text columns
-        self._dataset = (
-            dataset
-            .map(tokenize, remove_columns=self._text_cols)
-            .with_format("torch", output_all_columns=True)
+        self._dataset = dataset.map(tokenize, remove_columns=self._text_cols).with_format(
+            "torch", output_all_columns=True
         )
 
         # 8. Rename columns for custom ONNX
         self._apply_io_mapping()
 
-        logger.info("Initialized: %d samples, max_length=%d, text=%s, label=%s",
-                    len(self._dataset), self._max_length, self._text_cols, self._label_col)
+        logger.info(
+            "Initialized: %d samples, max_length=%d, text=%s, label=%s",
+            len(self._dataset),
+            self._max_length,
+            self._text_cols,
+            self._label_col,
+        )
 
     def _detect_columns(self, dataset: Any) -> None:
         """Detect text and label columns by feature type."""
@@ -210,9 +212,12 @@ class TextDataset(BaseTaskDataset):
         self._text_cols = text_cols[:2]
         self._label_col = label_col
 
-        logger.info("Detected: text=%s, label=%s (%d classes)",
-                    self._text_cols, label_col,
-                    self._label_feature.num_classes if self._label_feature else 0)
+        logger.info(
+            "Detected: text=%s, label=%s (%d classes)",
+            self._text_cols,
+            label_col,
+            self._label_feature.num_classes if self._label_feature else 0,
+        )
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
         """Get tokenized sample."""

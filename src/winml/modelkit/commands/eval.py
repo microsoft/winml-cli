@@ -382,10 +382,7 @@ def eval(
 
     # ── 2. Resolve in place ──
     _resolve_model(cfg, model, model_id, allow_missing_model_id=cfg.reference_path is not None)
-    is_mlir = (
-        isinstance(cfg.model_path, str)
-        and Path(cfg.model_path).suffix.lower() == ".mlir"
-    )
+    is_mlir = isinstance(cfg.model_path, str) and Path(cfg.model_path).suffix.lower() == ".mlir"
     if is_mlir and cfg.runtime != "winml-runtime":
         raise click.UsageError("MLIR inputs require --runtime winml-runtime.")
     try:
@@ -1078,12 +1075,10 @@ def display_eval_report(result: EvalResult, console: Console) -> None:
             console.print(f"[dim]Candidate EP:[/dim] {cfg.ep or 'auto'}")
         console.print(f"[dim]Reference:[/dim]  {cfg.reference_path or cfg.model_id}")
         console.print(
-            f"[dim]Reference runtime:[/dim] "
-            f"{'winml-ort' if cfg.reference_path else 'pytorch'}"
+            f"[dim]Reference runtime:[/dim] {'winml-ort' if cfg.reference_path else 'pytorch'}"
         )
         console.print(
-            f"[dim]Reference device:[/dim] "
-            f"{cfg.reference_device if cfg.reference_path else 'cpu'}"
+            f"[dim]Reference device:[/dim] {cfg.reference_device if cfg.reference_path else 'cpu'}"
         )
         console.print(
             f"[dim]Reference EP:[/dim] "

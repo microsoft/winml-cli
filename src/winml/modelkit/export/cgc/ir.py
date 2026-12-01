@@ -57,9 +57,7 @@ def _bind(dll: Any, name: str, argtypes: list[Any], restype: Any) -> Any:
 def _read_mlir(path: Path, attribute: bytes | None = None) -> str:
     """Parse text or bytecode CGC IR and return its UTF-8 textual form."""
     dll = _cgc_ir_library()
-    context_create = _bind(
-        dll, "mlirContextCreateWithThreading", [ctypes.c_bool], _MlirHandle
-    )
+    context_create = _bind(dll, "mlirContextCreateWithThreading", [ctypes.c_bool], _MlirHandle)
     context_destroy = _bind(dll, "mlirContextDestroy", [_MlirHandle], None)
     register_dialect = _bind(
         dll,
@@ -74,9 +72,7 @@ def _read_mlir(path: Path, attribute: bytes | None = None) -> str:
         _MlirHandle,
     )
     module_destroy = _bind(dll, "cgcModuleDestroy", [_MlirHandle], None)
-    module_operation = _bind(
-        dll, "cgcModuleGetOperation", [_MlirHandle], _MlirHandle
-    )
+    module_operation = _bind(dll, "cgcModuleGetOperation", [_MlirHandle], _MlirHandle)
     operation_print = _bind(
         dll,
         "mlirOperationPrint",
@@ -116,17 +112,25 @@ def _read_mlir(path: Path, attribute: bytes | None = None) -> str:
             operation_print(operation, callback, None)
         else:
             get_attribute = _bind(
-                dll, 'mlirOperationGetAttributeByName',
-                [_MlirHandle, _MlirStringRef], _MlirHandle,
+                dll,
+                "mlirOperationGetAttributeByName",
+                [_MlirHandle, _MlirStringRef],
+                _MlirHandle,
             )
-            value = get_attribute(operation, _MlirStringRef(
-                ctypes.cast(ctypes.c_char_p(attribute), ctypes.c_void_p), len(attribute),
-            ))
+            value = get_attribute(
+                operation,
+                _MlirStringRef(
+                    ctypes.cast(ctypes.c_char_p(attribute), ctypes.c_void_p),
+                    len(attribute),
+                ),
+            )
             if not value.ptr:
-                return ''
+                return ""
             attribute_print = _bind(
-                dll, 'mlirAttributePrint',
-                [_MlirHandle, _StringCallback, ctypes.c_void_p], None,
+                dll,
+                "mlirAttributePrint",
+                [_MlirHandle, _StringCallback, ctypes.c_void_p],
+                None,
             )
             attribute_print(value, callback, None)
         try:
@@ -148,4 +152,4 @@ def is_output_ir(path: Path) -> bool:
     """Identify compiled Output IR using the parsed module interface attribute."""
     # Inspect the parsed module attribute, not filenames, comments or op names.
     # The native parser handles both text and bytecode artifacts.
-    return _read_mlir(path, b'interface').strip() == '#cgc.interface<cgc_output>'
+    return _read_mlir(path, b"interface").strip() == "#cgc.interface<cgc_output>"

@@ -535,7 +535,8 @@ class TransposedSingleLayerNormalizationPattern(LayerNormalizationPatternBase):
 
 
 class LayerNormalizationPatternInputGenerator(
-    PatternInputGenerator, get_runtime_checker_op("LayerNormalization")  # type: ignore[misc]  # dynamic base class (runtime-checker op)
+    PatternInputGenerator,
+    get_runtime_checker_op("LayerNormalization"),  # type: ignore[misc]  # dynamic base class (runtime-checker op)
 ):
     """Base PatternInputGenerator for LayerNormalization patterns.
 

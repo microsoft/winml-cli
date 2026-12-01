@@ -820,11 +820,7 @@ if __name__ == "__main__":
             try:
                 parquet_write_df.to_parquet(parquet_file, index=False, compression="snappy")
 
-                if (
-                    args.debug
-                    and debug_parquet_df is not None
-                    and debug_parquet_file is not None
-                ):
+                if args.debug and debug_parquet_df is not None and debug_parquet_file is not None:
                     debug_parquet_write_df = _encode_condition_columns_for_parquet(
                         debug_parquet_df,
                         condition_cols,

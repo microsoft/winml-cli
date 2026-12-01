@@ -535,9 +535,7 @@ class TestDetailOpTracingAutoCompile:
         assert captured["no_compile"] is False
         assert captured["skip_build"] is False
         assert captured["compile_ep_options"]["profiling_level"] == "optrace"
-        mock_resolve.assert_called_once_with(
-            EPDeviceTarget(ep="auto", device="npu", source=source)
-        )
+        mock_resolve.assert_called_once_with(EPDeviceTarget(ep="auto", device="npu", source=source))
         mock_monitor_available.assert_not_called()
 
     @pytest.mark.parametrize(

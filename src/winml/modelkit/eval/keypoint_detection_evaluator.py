@@ -169,7 +169,7 @@ class WinMLKeypointDetectionEvaluator(WinMLEvaluator):
         forward = getattr(self.model, "forward", None)
         try:
             return forward is not None and "dataset_index" in inspect.signature(forward).parameters
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return False
 
     def _predict_poses(

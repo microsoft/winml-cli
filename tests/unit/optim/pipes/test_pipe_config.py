@@ -165,9 +165,7 @@ class TestORTGraphPipeConfigInit:
             ),
             patch("winml.modelkit.session.lookup_device_spec", return_value=None),
         ):
-            inference_session.return_value.get_providers.return_value = [
-                ep_device.device.ep_name
-            ]
+            inference_session.return_value.get_providers.return_value = [ep_device.device.ep_name]
             result = ORTGraphPipe().process(model, config)
 
         assert result is optimized_model
@@ -189,9 +187,7 @@ class TestORTGraphPipeConfigInit:
             patch("winml.modelkit.session.lookup_device_spec", return_value=None),
             pytest.raises(OptimizationError, match="was not activated"),
         ):
-            inference_session.return_value.get_providers.return_value = [
-                "CPUExecutionProvider"
-            ]
+            inference_session.return_value.get_providers.return_value = ["CPUExecutionProvider"]
             ORTGraphPipe().process(model, config)
 
     def test_always_disabled_optimizers(self) -> None:

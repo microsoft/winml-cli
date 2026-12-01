@@ -279,7 +279,7 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
         elif strategy == "output_file" and tmp_output is not None and tmp_output.exists():
             try:
                 parsed = json.loads(tmp_output.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
+            except json.JSONDecodeError, OSError:
                 parsed = None
 
     # Clean up temp file
