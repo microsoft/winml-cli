@@ -27,7 +27,7 @@ failure. The equivalent individual commands are:
 git clone https://github.com/microsoft/winml-cli.git
 cd winml-cli
 uv python install cpython-3.14-windows-x86_64-none
-uv sync --python cpython-3.14-windows-x86_64-none --all-extras --all-groups
+uv sync --locked --python cpython-3.14-windows-x86_64-none --all-extras --all-groups
 uv run pre-commit install
 ```
 
@@ -39,14 +39,13 @@ the pytest scope relevant to your change.
 
 ### Dependency reproducibility
 
-The repository currently ignores `uv.lock`, so a new checkout resolves the
-version ranges in `pyproject.toml` again. The bootstrap standardizes the runtime
-and setup commands but does not guarantee identical dependency versions across
-machines. Keep the generated local lockfile when reproducing an issue and
-record the source commit, `uv --version`, and `uv run --no-sync python --version`.
-Do not copy a lockfile from a different source revision. Moving to a committed
-lockfile requires validating resolution for both Windows x64 development and
-Linux documentation builds before CI can use `uv sync --locked`.
+The committed `uv.lock` records dependency versions for Windows development
+and Linux documentation builds. Bootstrap and GitHub CI use `uv sync --locked`
+so stale dependency metadata fails instead of silently changing the lockfile.
+For an intentional dependency change, run `uv lock`, review the diff, and commit
+`pyproject.toml` and `uv.lock` together. Record the source commit, `uv --version`,
+and `uv run --no-sync python --version` when reproducing an issue. Hardware and
+externally acquired runtime check rules remain separate prerequisites.
 
 ### Runtime check rules
 

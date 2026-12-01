@@ -9,7 +9,7 @@ try {
     $python = 'cpython-3.14-windows-x86_64-none'
     & uv python install $python
     if ($LASTEXITCODE -ne 0) { throw 'Python installation failed.' }
-    & uv sync --python $python --all-extras --all-groups
+    & uv sync --locked --python $python --all-extras --all-groups
     if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
     & uv run --no-sync pre-commit install
     if ($LASTEXITCODE -ne 0) { throw 'Hook installation failed.' }
