@@ -46,7 +46,6 @@ $ winml eval [options]
 | `--input-data` | | `PATH` | — | Named NPZ inputs for `compare`. |
 | `--input-mode` | | `samples` / `whole` | `samples` | How `compare` interprets `--input-data`. `samples` splits the leading axis using the model's batch size. `whole` submits the complete NPZ once per model with its original shapes and dtypes. |
 | `--output-data` | | `PATH` | — | Save all named candidate outputs to an NPZ archive. Requires `--input-mode whole`. |
-| `--cgc-lowering-target` | | `auto` / `dml` | Runtime default | With `--input-mode whole`, select the candidate's CGC target for WinMLCG or online Runtime CGC. `disable-d3d12` is an alias for `dml`. Omit for precompiled IR. |
 | `--allow-cpu-fallback` / `--no-allow-cpu-fallback` | | flag | ORT default | With `--input-mode whole`, set the candidate's WinMLCG session fallback policy. |
 | `--reference` | | `TEXT` | — | Compare with a reference ONNX model. With `--input-mode whole`, supply a local ONNX file. ORT runs the reference on CPU by default. |
 | `--reference-device` | | `cpu\|gpu\|npu\|auto` | `cpu` | Device for the reference ONNX model. With `--input-mode whole`, choose an ORT CPU or GPU device. Only valid with `--reference`. |
@@ -63,11 +62,11 @@ Supply `--reference` to compute similarity, `--output-data` to save every named 
 | --- | --- | --- |
 | ORT CPU | `--runtime winml-ort --device cpu --ep cpu` | Source ONNX and its external weights |
 | ORT DirectML | `--runtime winml-ort --device gpu --ep dml --device-luid <luid>` | Source ONNX |
-| ORT WinMLCG | `--runtime winml-ort --device gpu --ep winmlcg --device-luid <luid> --cgc-lowering-target dml` (or `auto`) | Source ONNX |
+| ORT WinMLCG | `--runtime winml-ort --device gpu --ep winmlcg --device-luid <luid>` | Source ONNX |
 | WinML Runtime CGC, online | `--runtime winml-runtime --device gpu --backend cgc --device-luid <luid>` | Source ONNX with concrete shapes supplied by the input archive |
-| WinML Runtime CGC, offline / Importer | Same Runtime options, omitting the lowering target | Precompiled CGC Output IR, matching `<stem>_metadata.json` and referenced weights |
+| WinML Runtime CGC, offline / Importer | Same Runtime options | Precompiled CGC Output IR, matching `<stem>_metadata.json` and referenced weights |
 
-For WinMLCG, `--allow-cpu-fallback` or `--no-allow-cpu-fallback` selects an explicit ORT session policy. ORT receipts record the providers bound to the session. GPU receipts identify the physical adapter. For online Runtime CGC, explicitly requesting DML requires WindowsML bindings exposing the native DML lowering option. A missing capability fails before inference. The target for a precompiled IR comes from its compilation.
+For WinMLCG, `--allow-cpu-fallback` or `--no-allow-cpu-fallback` selects an explicit ORT session policy. ORT receipts record the providers bound to the session. GPU receipts identify the physical adapter. Online Runtime CGC uses the compiler's default target selection. Precompiled Output IR retains the target chosen at compilation.
 
 For CLI-compiled Output IR, retain its original I/O sidecar and `<stem>_compile.json`. The receipt binds the IR and sidecar hashes. For an independently compiled Output IR, the ordered I/O sidecar must bind that IR through `model_sha256`. These bindings map native output slots to logical tensor names.
 

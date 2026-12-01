@@ -40,6 +40,8 @@ def read_input_mode(section: Mapping[str, object], *, override: str | None = Non
     # silently split an archive that the caller intended to run as one input.
     if "whole_feed" in section:
         raise ValueError("Replace eval.whole_feed with eval.input_mode ('samples' or 'whole').")
+    if "cgc_lowering_target" in section:
+        raise ValueError("winml eval does not support eval.cgc_lowering_target.")
     value = section.get("input_mode", "samples") if override is None else override
     return parse_input_mode(value)
 

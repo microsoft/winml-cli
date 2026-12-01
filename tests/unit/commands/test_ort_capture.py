@@ -18,34 +18,15 @@ from winml.modelkit.session import EPDeviceTarget, WinMLEPRegistry
 
 
 @pytest.mark.parametrize(
-    ("ep", "provider", "target", "fallback", "settings"),
+    ("ep", "provider", "fallback", "settings"),
     [
-        ("dml", "DmlExecutionProvider", None, None, {}),
-        (
-            "winmlcg",
-            "WinMLCGExecutionProvider",
-            "auto",
-            True,
-            {
-                "ep.winmlcgexecutionprovider.compile_target_flags": "0",
-                "session.disable_cpu_ep_fallback": "0",
-            },
-        ),
-        (
-            "winmlcg",
-            "WinMLCGExecutionProvider",
-            "dml",
-            False,
-            {
-                "ep.winmlcgexecutionprovider.compile_target_flags": "1",
-                "session.disable_cpu_ep_fallback": "1",
-            },
-        ),
+        ("dml", "DmlExecutionProvider", None, {}),
+        ("winmlcg", "WinMLCGExecutionProvider", None, {}),
+        ("winmlcg", "WinMLCGExecutionProvider", True, {"session.disable_cpu_ep_fallback": "0"}),
+        ("winmlcg", "WinMLCGExecutionProvider", False, {"session.disable_cpu_ep_fallback": "1"}),
     ],
 )
-def test_gpu_capture_binds_device_target_and_entire_feed(
-    tmp_path, ep, provider, target, fallback, settings
-):
+def test_gpu_capture_binds_device_and_runs_whole_input(tmp_path, ep, provider, fallback, settings):
     handle = SimpleNamespace(device=SimpleNamespace(metadata={"LUID": "66"}))
     binding = SimpleNamespace(
         device=SimpleNamespace(ep_name=provider, device_type="GPU", ort_handle=handle)
@@ -78,7 +59,6 @@ def test_gpu_capture_binds_device_target_and_entire_feed(
             device="gpu",
             ep=ep,
             device_luid=luid,
-            lowering_target=target,
             allow_cpu_fallback=fallback,
         )
     selected = registry.return_value.auto_device.call_args
@@ -88,7 +68,7 @@ def test_gpu_capture_binds_device_target_and_entire_feed(
     options.add_provider_for_devices.assert_called_once_with([handle], {})
     create.assert_called_once_with(str(model), sess_options=options)
     assert dict(call.args for call in options.add_session_config_entry.call_args_list) == settings
-    if target is not None:
+    if provider == "WinMLCGExecutionProvider":
         options.add_free_dimension_override_by_name.assert_called_once_with("N", 3)
     session.disable_fallback.assert_called_once()
     session.run.assert_called_once_with(["Y"], inputs)
@@ -96,7 +76,6 @@ def test_gpu_capture_binds_device_target_and_entire_feed(
     assert receipt["providers"] == [provider, "CPUExecutionProvider"]
     assert receipt["device_luid"] == luid
     assert receipt["session_config"] == settings
-    assert receipt.get("cgc_lowering_target") == target
 
 
 def test_gpu_capture_rejects_mismatched_adapter_before_opening_model(tmp_path):
@@ -133,28 +112,25 @@ def test_gpu_without_ep_uses_device_resolver(tmp_path):
     ):
         _, receipt = capture_ort(model, {}, device="gpu", ep=None, device_luid="adapter")
     resolve.assert_called_once_with(EPDeviceTarget(ep="auto", device="gpu"))
-    bind.assert_called_once_with(model, {}, selected.ep, "adapter", None, None)
+    bind.assert_called_once_with(model, {}, selected.ep, "adapter", None)
     assert receipt["providers"] == [selected.ep]
 
 
 @pytest.mark.parametrize(
-    ("device", "ep", "target", "fallback", "match"),
+    ("device", "ep", "fallback", "match"),
     [
-        ("gpu", "cpu", None, None, "dml or winmlcg"),
-        ("gpu", "dml", "auto", None, "CGC lowering targets"),
-        ("cpu", "dml", None, None, "CPU capture"),
-        ("gpu", "winmlcg", "other", None, "Unsupported CGEP"),
-        ("gpu", "dml", None, False, "CPU fallback option"),
+        ("gpu", "cpu", None, "dml or winmlcg"),
+        ("cpu", "dml", None, "CPU capture"),
+        ("gpu", "dml", False, "CPU fallback option"),
     ],
 )
-def test_capture_rejects_incompatible_targets(tmp_path, device, ep, target, fallback, match):
+def test_capture_rejects_incompatible_targets(tmp_path, device, ep, fallback, match):
     with patch.object(ort, "InferenceSession") as create, pytest.raises(ValueError, match=match):
         capture_ort(
             tmp_path / "model.onnx",
             {},
             device=device,
             ep=ep,
-            lowering_target=target,
             allow_cpu_fallback=fallback,
         )
     create.assert_not_called()

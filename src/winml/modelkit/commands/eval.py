@@ -233,11 +233,6 @@ logger = logging.getLogger(__name__)
     help="[compare --input-mode whole] Save all named candidate outputs to this NPZ.",
 )
 @click.option(
-    "--cgc-lowering-target",
-    type=click.Choice(["auto", "dml", "disable-d3d12"], case_sensitive=False),
-    help="[compare --input-mode whole] GPU CGC compiler target. disable-d3d12 is an alias for dml.",
-)
-@click.option(
     "--allow-cpu-fallback/--no-allow-cpu-fallback",
     default=None,
     help="[compare --input-mode whole] CPU fallback policy for the WinMLCG execution provider.",
@@ -317,7 +312,6 @@ def eval(
     input_data: str | None,
     input_mode: InputMode,
     output_data: str | None,
-    cgc_lowering_target: str | None,
     allow_cpu_fallback: bool | None,
     reference: str | None,
     reference_device: str,
@@ -367,7 +361,7 @@ def eval(
     if show_schema:
         if input_mode == "whole" or any(
             ctx.params[key] is not None or eval_data.get(key) is not None
-            for key in ("output_data", "cgc_lowering_target", "allow_cpu_fallback")
+            for key in ("output_data", "allow_cpu_fallback")
         ):
             raise click.UsageError(
                 "--schema describes evaluation datasets and cannot be used with --input-mode whole."

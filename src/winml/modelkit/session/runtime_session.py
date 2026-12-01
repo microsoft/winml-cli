@@ -538,31 +538,14 @@ def _compile_runtime_model(
     *,
     symbolic_dimensions: Mapping[str, int] | None = None,
     compiled_form: Any | None = None,
-    force_dml: bool = False,
 ) -> None:
     """Compile a loaded Runtime model while owning compiler/options lifetimes."""
     with _translate_native_errors("build", device_class=resolved_target.device_class):
         compiler = resolved_target.execution_target.model_compiler()
         options = None
         try:
-            if symbolic_dimensions or compiled_form is not None or force_dml:
+            if symbolic_dimensions or compiled_form is not None:
                 options = compiler.create_options()
-                if force_dml:
-                    # Some Runtime versions removed the public lowering selector. An
-                    # attribute on the Python wrapper alone wouldn't change compilation.
-                    targets = getattr(import_runtime(), "CgcLoweringTarget", None)
-                    target = getattr(targets, "DML", None)
-                    selector = getattr(type(options), "cgc_lowering_target", None)
-                    if target is None or not hasattr(selector, "__set__"):
-                        raise click.ClickException(
-                            "The installed Windows ML Runtime cannot force DML lowering "
-                            "through its public compiler options."
-                        )
-                    options.cgc_lowering_target = target
-                    if options.cgc_lowering_target != target:
-                        raise click.ClickException(
-                            "The Runtime compiler did not select DML lowering."
-                        )
                 if symbolic_dimensions:
                     if not options.supports_symbolic_dimensions:
                         raise click.ClickException(
@@ -728,7 +711,6 @@ class WinMLRuntimeSession:
         session_options: Callable[[], Any] | None = None,
         backend: RuntimeBackend,
         device_luid: int | None = None,
-        force_dml: bool = False,
     ) -> None:
         """Initialize a Runtime session.
 
@@ -741,15 +723,11 @@ class WinMLRuntimeSession:
                 rejected for ONNX because the Runtime pipeline API does not
                 expose a per-EP option hook.
             backend: Resolved backend used for model execution.
-            force_dml: Require the native CGC compiler to use DML lowering for a source ONNX.
         """
         self._lock = threading.RLock()
         self._model_path = Path(model_path)
         self._is_mlir = self._model_path.suffix.lower() in {".mlir", ".mlirbc"}
         self._backend = backend
-        if force_dml and (backend != "cgc" or self._is_mlir):
-            raise ValueError("Explicit DML lowering requires source ONNX and backend=cgc.")
-        self._force_dml = force_dml
         if self._backend == "cgc" and ep_device is None and device_luid is None:
             raise ValueError("ep_device or device_luid is required for CGC Runtime sessions.")
         self._ep_device = ep_device
@@ -876,7 +854,6 @@ class WinMLRuntimeSession:
                 resolved_target,
                 artifact_path,
                 symbolic_dimensions=self._symbolic_dimensions,
-                force_dml=self._force_dml,
             )
 
             with _translate_native_errors("load"):

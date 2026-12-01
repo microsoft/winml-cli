@@ -24,7 +24,6 @@ def _gpu_session(
     inputs: dict[str, np.ndarray],
     provider: str,
     device_luid: str | None,
-    lowering_target: str | None,
     allow_cpu_fallback: bool | None,
 ) -> tuple[ort.InferenceSession, dict[str, Any]]:
     import onnxruntime as ort
@@ -34,12 +33,8 @@ def _gpu_session(
 
     if provider not in ("DmlExecutionProvider", "WinMLCGExecutionProvider"):
         raise ValueError("ORT GPU capture requires the dml or winmlcg execution provider.")
-    if lowering_target is not None and provider != "WinMLCGExecutionProvider":
-        raise ValueError("CGC lowering targets require the WinMLCG execution provider.")
     if allow_cpu_fallback is not None and provider != "WinMLCGExecutionProvider":
         raise ValueError("The CPU fallback option requires the WinMLCG execution provider.")
-    if lowering_target not in (None, "auto", "dml", "disable-d3d12"):
-        raise ValueError(f"Unsupported CGEP lowering target: {lowering_target!r}.")
 
     target = resolve_device(EPDeviceTarget(ep=provider, device="gpu"))
     binding = WinMLEPRegistry.instance().auto_device(target, device_luid=device_luid)
@@ -68,10 +63,6 @@ def _gpu_session(
         shapes = {name: tensor.shape for name, tensor in inputs.items()}
         for name, extent in _symbolic_dimensions_for_inputs(schema, shapes).items():
             options.add_free_dimension_override_by_name(name, extent)
-        if lowering_target is not None:
-            settings["ep.winmlcgexecutionprovider.compile_target_flags"] = (
-                "0" if lowering_target == "auto" else "1"
-            )
     if allow_cpu_fallback is not None:
         settings["session.disable_cpu_ep_fallback"] = "0" if allow_cpu_fallback else "1"
     for key, value in settings.items():
@@ -88,8 +79,6 @@ def _gpu_session(
         "graph_optimization_level": actual.graph_optimization_level.name,
         "intra_op_num_threads": actual.intra_op_num_threads,
     }
-    if lowering_target is not None:
-        binding_info["cgc_lowering_target"] = "auto" if lowering_target == "auto" else "dml"
     return session, binding_info
 
 
@@ -100,7 +89,6 @@ def capture_ort(
     device: str,
     ep: str | None,
     device_luid: str | None = None,
-    lowering_target: str | None = None,
     allow_cpu_fallback: bool | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Return every graph output and the provider/device binding for the single run."""
@@ -116,16 +104,16 @@ def capture_ort(
         device, ep = target.device, target.ep
     provider = normalize_ep_name(ep)
     if device == "cpu":
-        if provider != "CPUExecutionProvider" or any(
-            arg is not None for arg in (device_luid, lowering_target, allow_cpu_fallback)
+        if (
+            provider != "CPUExecutionProvider"
+            or device_luid is not None
+            or allow_cpu_fallback is not None
         ):
             raise ValueError("CPU capture requires the CPU EP and accepts no GPU options.")
         session = ort.InferenceSession(str(model), providers=[provider])
         binding: dict[str, Any] = {}
     elif device == "gpu":
-        session, binding = _gpu_session(
-            model, inputs, provider, device_luid, lowering_target, allow_cpu_fallback
-        )
+        session, binding = _gpu_session(model, inputs, provider, device_luid, allow_cpu_fallback)
     else:
         raise ValueError("ORT capture requires CPU or a GPU with an explicit execution provider.")
 

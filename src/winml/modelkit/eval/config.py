@@ -31,7 +31,6 @@ WHOLE_INPUT_OPTIONS = frozenset(
         "input_data",
         "output_data",
         "output_path",
-        "cgc_lowering_target",
         "allow_cpu_fallback",
         "reference_path",
         "reference_device",
@@ -139,7 +138,6 @@ class WinMLEvaluationConfig:
             sample batching rules. ``"whole"`` preserves every input shape and dtype
             and requires a local model and either reference_path or output_data.
         output_data: Optional destination for named candidate outputs with ``input_mode="whole"``.
-        cgc_lowering_target: Optional GPU CGC compiler target for source ONNX capture.
         allow_cpu_fallback: Optional WinMLCG execution provider fallback policy for capture.
         reference_path: Path to an ONNX file used as the reference in
             ``--mode compare``. When set, both ``model_path`` and ``reference_path``
@@ -191,7 +189,6 @@ class WinMLEvaluationConfig:
     input_data: str | None = None
     input_mode: InputMode = field(default="samples", kw_only=True)
     output_data: str | None = field(default=None, kw_only=True)
-    cgc_lowering_target: str | None = field(default=None, kw_only=True)
     allow_cpu_fallback: bool | None = field(default=None, kw_only=True)
     reference_path: str | None = field(default=None, metadata={"cli_name": "reference"})
     reference_device: str = "cpu"
@@ -259,17 +256,9 @@ class WinMLEvaluationConfig:
                 raise ValueError(
                     f"Unsupported options for --input-mode whole: {', '.join(invalid)}"
                 )
-        elif any(
-            v is not None
-            for v in (
-                self.output_data,
-                self.cgc_lowering_target,
-                self.allow_cpu_fallback,
-            )
-        ):
+        elif self.output_data is not None or self.allow_cpu_fallback is not None:
             raise ValueError(
-                "--output-data, --cgc-lowering-target and --allow-cpu-fallback "
-                "require --mode compare --input-mode whole."
+                "--output-data and --allow-cpu-fallback require --mode compare --input-mode whole."
             )
 
     def to_dict(self) -> dict:
@@ -287,8 +276,6 @@ class WinMLEvaluationConfig:
             result["input_mode"] = self.input_mode
         if self.output_data is not None:
             result["output_data"] = str(self.output_data)
-        if self.cgc_lowering_target is not None:
-            result["cgc_lowering_target"] = self.cgc_lowering_target
         if self.allow_cpu_fallback is not None:
             result["allow_cpu_fallback"] = self.allow_cpu_fallback
         if self.reference_path is not None:
@@ -361,7 +348,6 @@ class WinMLEvaluationConfig:
             input_data=data.get("input_data"),
             input_mode=read_input_mode(data),
             output_data=data.get("output_data"),
-            cgc_lowering_target=data.get("cgc_lowering_target"),
             allow_cpu_fallback=data.get("allow_cpu_fallback"),
             reference_path=data.get("reference_path"),
             reference_device=data.get("reference_device", "cpu"),

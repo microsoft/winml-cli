@@ -65,8 +65,6 @@ def test_whole_input_config_overrides_and_independent_reference_device(tmp_path:
                 "dml",
                 "--reference-device-luid",
                 "0x00000000_0x00000008",
-                "--cgc-lowering-target",
-                "disable-d3d12",
                 "--no-allow-cpu-fallback",
             ],
         )
@@ -81,7 +79,6 @@ def test_whole_input_config_overrides_and_independent_reference_device(tmp_path:
         ep="winmlcg",
         device_luid="0x00000000_0x00000007",
         backend=None,
-        lowering_target="dml",
         allow_cpu_fallback=False,
         overwrite=False,
         reference=model,
@@ -100,12 +97,12 @@ def test_whole_input_config_round_trip_omits_dataset_defaults() -> None:
             "model_path": "model.onnx",
             "input_data": "feed.npz",
             "output_data": "result.npz",
-            "cgc_lowering_target": "auto",
             "allow_cpu_fallback": True,
         }
     )
     data = cfg.to_dict()
     assert data["input_mode"] == "whole"
+    assert data["allow_cpu_fallback"] is True
     assert "dataset" not in data and "device" not in data
     assert WinMLEvaluationConfig.from_dict(data) == cfg
 
@@ -147,23 +144,23 @@ def test_whole_input_rejects_incompatible_options(
     assert message in result.output
 
 
-def test_whole_input_rejects_dataset_in_config(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("field", "value"), [("dataset", {"shuffle": True}), ("cgc_lowering_target", "dml")]
+)
+def test_whole_input_rejects_unsupported_config(tmp_path: Path, field: str, value: object) -> None:
     config = tmp_path / "config.json"
     config.write_text(
-        json.dumps(
-            {"eval": {"mode": "compare", "input_mode": "whole", "dataset": {"shuffle": True}}}
-        )
+        json.dumps({"eval": {"mode": "compare", "input_mode": "whole", field: value}})
     )
     result = CliRunner().invoke(main, ["eval", "--config", str(config)])
     assert result.exit_code != 0
-    assert "eval.dataset" in result.output
+    assert f"eval.{field}" in result.output
 
 
 @pytest.mark.parametrize(
     "options",
     [
         ["--output-data", "out.npz"],
-        ["--cgc-lowering-target", "auto"],
         ["--no-allow-cpu-fallback"],
     ],
 )
@@ -181,13 +178,17 @@ def test_explicit_input_mode_requires_compare_mode(input_mode: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("args", "option"),
-    [(["--input-mode", "batch"], "--input-mode"), (["--whole-feed"], "--whole-feed")],
+    ("args", "message"),
+    [
+        (["--input-mode", "batch"], "Invalid value"),
+        (["--whole-feed"], "No such option"),
+        (["--cgc-lowering-target", "dml"], "No such option"),
+    ],
 )
-def test_unrecognized_input_option_is_rejected(args: list[str], option: str) -> None:
+def test_unrecognized_option_is_rejected(args: list[str], message: str) -> None:
     result = CliRunner().invoke(main, ["eval", "--mode", "compare", *args])
     assert result.exit_code != 0
-    assert option in result.output
+    assert message in result.output and args[0] in result.output
 
 
 @pytest.mark.parametrize(

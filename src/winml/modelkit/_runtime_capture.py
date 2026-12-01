@@ -87,39 +87,28 @@ def capture_runtime(
     inputs: dict[str, np.ndarray],
     *,
     device_luid: str | None,
-    lowering_target: str | None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Capture source ONNX or precompiled Output IR on one identified CGC GPU."""
     suffix = model.suffix.lower()
     precompiled = suffix in {".mlir", ".mlirbc"}
     if suffix != ".onnx" and not precompiled:
         raise click.UsageError("Runtime capture requires a local ONNX or precompiled Output IR.")
-    if lowering_target not in (None, "auto", "dml"):
-        raise click.UsageError("Unsupported CGC lowering target; choose auto or dml.")
     evidence: dict[str, Any] = {"runtime": "winml-runtime", "backend": "cgc", "device": "gpu"}
     metadata = None
     if precompiled:
-        if lowering_target is not None:
-            raise click.UsageError(
-                "Output IR already contains its lowering; omit --cgc-lowering-target."
-            )
         if not is_output_ir(model):
             raise click.UsageError("Runtime capture requires compiled Output IR for an MLIR input.")
         metadata, evidence["io_metadata"] = _output_ir_metadata(model)
         evidence["model_format"] = "cg-output-ir"
     else:
-        evidence.update(model_format="onnx", cgc_lowering_target=lowering_target or "auto")
+        evidence["model_format"] = "onnx"
 
     # Resolve the actual DXCore adapter (including when the user omitted the LUID),
     # then use that exact adapter for native compilation and pipeline execution.
     with open_gpu_adapter(device_luid) as adapter:
         high, low = adapter.luid.split("_")
         luid = (int(high, 16) << 32) | int(low, 16)
-        with closing(
-            WinMLRuntimeSession(
-                model, backend="cgc", device_luid=luid, force_dml=lowering_target == "dml"
-            )
-        ) as session:
+        with closing(WinMLRuntimeSession(model, backend="cgc", device_luid=luid)) as session:
             if not precompiled:
                 session.set_input_shapes(
                     {name: array.shape for name, array in inputs.items()},

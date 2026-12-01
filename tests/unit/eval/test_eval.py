@@ -67,9 +67,12 @@ class TestEvaluationConfig:
         with pytest.raises(ValueError, match=r"input[-_]mode"):
             evaluate(WinMLEvaluationConfig.from_dict({"mode": "compare", "input_mode": "batch"}))
 
-    def test_retired_input_flag_is_rejected_in_serialized_config(self):
-        with pytest.raises(ValueError, match="whole_feed"):
-            WinMLEvaluationConfig.from_dict({"mode": "compare", "whole_feed": True})
+    @pytest.mark.parametrize(
+        ("field", "value"), [("whole_feed", True), ("cgc_lowering_target", "dml")]
+    )
+    def test_retired_option_is_rejected_in_serialized_config(self, field: str, value: object):
+        with pytest.raises(ValueError, match=field):
+            WinMLEvaluationConfig.from_dict({"mode": "compare", field: value})
 
     def test_python_whole_input_uses_the_same_report_as_the_cli(self, tmp_path):
         from winml.modelkit.eval import evaluate

@@ -187,7 +187,6 @@ def capture_outputs(
     ep: str | None,
     device_luid: str | None = None,
     backend: str | None = None,
-    lowering_target: str | None = None,
     allow_cpu_fallback: bool | None = None,
     overwrite: bool = False,
     reference: Path | None = None,
@@ -265,7 +264,6 @@ def capture_outputs(
             device=device,
             ep=ep,
             device_luid=device_luid,
-            lowering_target=lowering_target,
             allow_cpu_fallback=allow_cpu_fallback,
         )
     elif runtime == "winml-runtime":
@@ -280,9 +278,7 @@ def capture_outputs(
             )
         from ._runtime_capture import capture_runtime
 
-        outputs, identity = capture_runtime(
-            model, inputs, device_luid=device_luid, lowering_target=lowering_target
-        )
+        outputs, identity = capture_runtime(model, inputs, device_luid=device_luid)
     else:
         raise click.UsageError("Capture supports winml-ort and winml-runtime.")
     receipt = {
@@ -304,7 +300,6 @@ def capture_outputs(
             device=reference_device,
             ep=reference_ep,
             device_luid=reference_device_luid,
-            lowering_target=None,
             allow_cpu_fallback=None,
         )
         comparison = _compare(ref_outputs, outputs)

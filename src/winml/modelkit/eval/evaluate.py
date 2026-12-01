@@ -716,9 +716,6 @@ def _evaluate_whole_input(config: WinMLEvaluationConfig, overwrite: bool) -> Eva
         raise ValueError("--input-mode whole requires --input-data.")
     if config.allow_cpu_fallback is not None and not isinstance(config.allow_cpu_fallback, bool):
         raise ValueError("eval.allow_cpu_fallback must be a boolean.")
-    target = config.cgc_lowering_target
-    if target not in (None, "auto", "dml", "disable-d3d12"):
-        raise ValueError("eval.cgc_lowering_target must be auto, dml or disable-d3d12.")
     device = config.device
     if device == "auto":
         cpu = config.runtime == "winml-ort" and (config.ep or "cpu").lower() in (
@@ -735,7 +732,6 @@ def _evaluate_whole_input(config: WinMLEvaluationConfig, overwrite: bool) -> Eva
         ep=config.ep,
         device_luid=config.device_luid,
         backend=config.backend,
-        lowering_target="dml" if target == "disable-d3d12" else target,
         allow_cpu_fallback=config.allow_cpu_fallback,
         overwrite=overwrite,
         reference=Path(config.reference_path) if config.reference_path else None,
