@@ -86,7 +86,9 @@ Add `--output-data dml.npz` to save the GPU tensors from that same inference. To
 
 With `--input-mode whole`, comparison requires matching output names, shapes and dtypes. A missing output or a non-finite tensor value fails comparison. The JSON report records `"input_mode": "whole"` and `dataset.samples` equals `1`. With a reference, `metrics` uses the usual per-output compare keys for that one invocation, including `cosine_similarity_min` and `mse_mean`. A non-finite metric, such as infinite PSNR for an exact match, is written as JSON `null`. Without a reference, `metrics` is empty.
 
-For benchmarking, `comparison.outputs` contains the cosine for each output and `comparison.whole_model` contains the cosine over all concatenated outputs. An undefined cosine is recorded as `null` with `zero_norm` identifying the side (`reference`, `candidate`, or `both`).
+For benchmarking, `comparison.outputs` contains the cosine for each output and `comparison.whole_model` contains the cosine over all concatenated outputs. If either vector has zero norm, its cosine with the other vector is undefined. The corresponding entry records `cosine_similarity` as `null` and sets `zero_norm` to `reference`, `candidate`, or `both`.
+
+For compatibility with sample-based `compare`, the per-output cosine scores in `metrics` use `1` when both vectors are all zeros and `0` when exactly one vector is all zeros. With one whole input, `cosine_similarity_mean`, `cosine_similarity_min`, and `cosine_similarity_max` each equal that score, and `cosine_similarity_std` is `0`.
 
 ## How it works
 
