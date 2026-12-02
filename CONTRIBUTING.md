@@ -59,9 +59,39 @@ The public lockfiles include registry identities and artifact URLs. Changing
 the default index is not a transparent mirror rewrite: `uv sync --locked` may
 reject the changed resolution, and `--frozen` may still download public URLs.
 Do not regenerate or relax the shared lock merely to bypass this restriction.
-If the proxy lacks a locked package/version, request that it be mirrored before
-continuing. The native ARM project also requires the official PyTorch CPU source
-documented in the installation guide.
+Instead, export the committed versions and hashes, then install those exact
+artifacts through the configured proxy. From the repository root, for x64:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync pre-commit install
+uv run --no-sync winml --help
+```
+
+For native ARM64, start at the repository root and use its separate project:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+cd _envs/arm64
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o ../../temp/arm-proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r ../../temp/arm-proxy-requirements.txt --find-links https://download-r2.pytorch.org/whl/cpu/torch/ --find-links https://download-r2.pytorch.org/whl/cpu/torchvision/
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+Stop if any command fails. Use `uv run --no-sync` for subsequent commands so uv
+does not try to resolve a new proxy-specific lock. Frozen export uses the current
+lock as-is; dependency maintainers must validate metadata/lock freshness against
+the public index in CI. The editable install has separate build dependencies;
+it does not re-resolve the locked runtime dependencies. If a locked version is
+missing from the proxy, request mirroring instead of disabling hash checks.
 
 ### Visual Studio Code
 
