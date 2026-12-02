@@ -3036,7 +3036,7 @@
 <p>If you want to contribute or run the latest unreleased code:</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/microsoft/winml-cli.git
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="nb">cd</span><span class="w"> </span>winml-cli
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>uv<span class="w"> </span>sync
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>uv<span class="w"> </span>sync<span class="w"> </span>--locked
 </span></code></pre></div>
 </div>
 <h3 id="windows-on-arm-choose-an-environment">Windows on Arm: choose an environment<a class="headerlink" href="#windows-on-arm-choose-an-environment" title="Permanent link">&para;</a></h3>
@@ -3069,8 +3069,8 @@ limitation. <code>WINMLCLI_RULES_DIR</code> selects where to find rules; it does
 install a Parquet reader.</p>
 <p><strong>From a checkout:</strong> choose the directory, then use the same commands in either
 one. Stay at the repository root for x64, or run <code>cd _envs\arm64</code> for native
-ARM64. <code>uv sync</code> uses that project's interpreter pin to create its own <code>.venv</code>.</p>
-<div class="language-powershell highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">uv</span> <span class="n">sync</span>
+ARM64. <code>uv sync --locked</code> uses that project's interpreter pin to create its own <code>.venv</code>.</p>
+<div class="language-powershell highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-locked</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">python</span> <span class="n">-c</span> <span class="s2">"import sysconfig; print(sysconfig.get_platform())"</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">winml</span> <span class="n">sys</span> <span class="p">-</span><span class="n">-list-device</span>
 </span></code></pre></div>
@@ -3094,7 +3094,7 @@ matching each interpreter. Run <code>winml.exe</code> from the environment you n
 <p>The <a href="../../_envs/arm64/pyproject.toml">ARM project</a> owns its interpreter pin
 and dependencies. From the repository root:</p>
 <div class="language-powershell highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="nb">cd </span><span class="n">_envs</span><span class="p">\</span><span class="n">arm64</span>
-</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">uv</span> <span class="n">sync</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-locked</span>
 </span></code></pre></div>
 <p>One install includes CPU Torch/TorchVision, Transformers, Optimum ONNX,
 ONNX Script and pandas. The source project configures the official PyTorch
@@ -3118,7 +3118,7 @@ supported. The separate native ARM64 project uses standard CPython 3.13. This po
 provider or model passes: known pipeline, cache, dataset, and QNN failures
 remain separate validation work.</p>
 <p>From a source checkout, create or update the project environment:</p>
-<div class="language-powershell highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-all-extras</span>
+<div class="language-powershell highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-locked</span> <span class="p">-</span><span class="n">-all-extras</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">python</span> <span class="n">-m</span> <span class="n">winml</span><span class="p">.</span><span class="n">modelkit</span><span class="p">.</span><span class="nb">cli </span><span class="p">-</span><span class="n">-help</span>
 </span></code></pre></div>
 <p>The root pin selects x64 even on Windows on Arm. Python 3.14
@@ -3134,7 +3134,7 @@ shape-inference changes still require comparison of regenerated rules and models
 Test each execution provider needed by your workload before adopting 3.14.</p>
 <p>For source validation, install development dependencies and run the suite:</p>
 <div class="language-powershell highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="nv">$env:WINML_CACHE_DIR</span> <span class="p">=</span> <span class="p">(</span><span class="nb">Join-Path</span> <span class="nv">$PWD</span> <span class="s2">"temp\python314-cache"</span><span class="p">)</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-all-extras</span> <span class="p">-</span><span class="n">-all-groups</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">uv</span> <span class="n">sync</span> <span class="p">-</span><span class="n">-locked</span> <span class="p">-</span><span class="n">-all-extras</span> <span class="p">-</span><span class="n">-all-groups</span>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">python</span> <span class="n">-m</span> <span class="n">pytest</span> <span class="n">tests</span> <span class="n">skills</span><span class="p">\</span><span class="n">adding-model-support</span><span class="p">\</span><span class="n">tests</span> <span class="n">skills</span><span class="p">\</span><span class="n">auto-optimize</span><span class="p">\</span><span class="n">tests</span>
 </span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">python</span> <span class="n">-m</span> <span class="n">pytest</span> <span class="n">tests</span><span class="p">\</span><span class="n">e2e</span> <span class="n">-m</span> <span class="s2">"e2e or e2e_run or e2e_serve"</span> <span class="p">-</span><span class="n">-no-cov</span>
 </span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="n">uv</span> <span class="n">run</span> <span class="p">-</span><span class="n">-no-sync</span> <span class="n">python</span> <span class="n">-m</span> <span class="n">pytest</span> <span class="n">tests</span><span class="p">\</span><span class="n">e2e</span> <span class="n">-m</span> <span class="s2">"not e2e and not e2e_run and not e2e_serve"</span> <span class="p">-</span><span class="n">-no-cov</span>
