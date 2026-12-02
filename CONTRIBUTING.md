@@ -2,6 +2,10 @@
 
 We're always looking for your help to improve the product (bug fixes, new features, documentation, etc).
 
+Agent-assisted contributions follow [AGENTS.md](AGENTS.md), with additional
+[test instructions](tests/AGENTS.md) for changes under `tests/`. Tools that do not
+discover AGENTS.md automatically should load these files explicitly.
+
 ## Contribute a code change
 
 * Start by reading the project [README](./README.md) to understand the scope and goals of WinML CLI.
