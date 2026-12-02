@@ -35,6 +35,85 @@ uv run --no-sync winml --help
 The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
 uv manages the interpreter and environment; no setup wrapper is required.
 
+### Package sources on Microsoft-managed machines
+
+External contributors use the default public package sources. Microsoft-managed
+machines that require the internal package proxy should set the override in the
+current PowerShell session before installing packages:
+
+```powershell
+$env:UV_DEFAULT_INDEX = "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+To persist it for new terminals, also run:
+
+```powershell
+setx UV_DEFAULT_INDEX "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+`setx` does not update an already-running terminal or VS Code process. Do not
+override this setting with a command-line public `--default-index` on an internal
+machine. Keep machine-specific sources out of committed project metadata.
+
+The public lockfiles include registry identities and artifact URLs. Changing
+the default index is not a transparent mirror rewrite: `uv sync --locked` may
+reject the changed resolution, and `--frozen` may still download public URLs.
+Do not regenerate or relax the shared lock merely to bypass this restriction.
+Instead, export the committed versions and hashes, then install those exact
+artifacts through the configured proxy. From the repository root, for x64:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync pre-commit install
+uv run --no-sync winml --help
+```
+
+For native ARM64, start at the repository root and use its separate project:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+cd _envs/arm64
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o ../../temp/arm-proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r ../../temp/arm-proxy-requirements.txt --find-links https://download-r2.pytorch.org/whl/cpu/torch/ --find-links https://download-r2.pytorch.org/whl/cpu/torchvision/
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+Stop if any command fails. Use `uv run --no-sync` for subsequent commands so uv
+does not try to resolve a new proxy-specific lock. Frozen export uses the current
+lock as-is; dependency maintainers must validate metadata/lock freshness against
+the public index in CI. The editable install has separate build dependencies;
+it does not re-resolve the locked runtime dependencies. If a locked version is
+missing from the proxy, request mirroring instead of disabling hash checks.
+
+### Visual Studio Code
+
+Open the repository root after installing the dependencies above. Install the
+recommended Python and Python Debugger extensions. The shared settings default
+to the root `.venv`; if VS Code previously selected another interpreter, use
+**Python: Select Interpreter** and select `.venv/Scripts/python.exe` explicitly.
+
+The Testing panel discovers `tests/cli` by default, avoiding a full-suite scan
+on every save. Refresh tests manually. To work on another module, change the
+local `python.testing.pytestArgs` selection to its exact test directory. Select
+`tests/unit/build` on its own: pytest recursion exclusions hide it when collecting
+an ancestor directory. This default is a focused developer view, not full CI
+coverage. Use **Debug Test** to debug a selected pytest case.
+
+The Run and Debug panel has explicit x64 and native ARM64 CLI entries. Both
+default to subcommand help; edit `args` locally for the workload being debugged.
+The ARM entry requires the separate ARM environment described below and uses
+that project as its working directory. Root test discovery continues to use
+the full x64 development environment. Do not commit machine-specific paths
+or local argument changes to the shared configuration.
+
 ### Native Windows ARM64 preview
 
 On Windows on Arm, start from the repository root:
