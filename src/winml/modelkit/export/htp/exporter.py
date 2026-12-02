@@ -652,7 +652,7 @@ class HTPExporter:
 
         try:
             parameters = inspect.signature(model.forward).parameters
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             logger.debug(
                 "Could not inspect %s.forward; preserving configured input order.",
                 type(model).__name__,

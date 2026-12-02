@@ -171,7 +171,7 @@ def _prompt_for_consent() -> Consent:
         sys.stdout.write(_PROMPT_TEXT)
         sys.stdout.flush()
         answer = sys.stdin.readline().strip().lower()
-    except OSError, EOFError:
+    except (OSError, EOFError):
         # If we can't read the answer, fall back to disabled - silent
         # environments must not default to emission.
         return "disabled"

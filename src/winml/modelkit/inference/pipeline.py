@@ -702,7 +702,7 @@ def _detect_tokenizer_dict_param(
     # The except clause degrades gracefully to "no nested dict detected".
     try:
         src = inspect.getsource(type(pipe).preprocess)
-    except OSError, TypeError:
+    except (OSError, TypeError):
         return None
     if "tokenizer_params" in src:
         return "tokenizer_params"

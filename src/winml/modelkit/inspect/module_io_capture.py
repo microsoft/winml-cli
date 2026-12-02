@@ -102,7 +102,7 @@ def capture_module_io(
         try:
             sig = inspect.signature(module.forward)
             param_names = [p.name for p in sig.parameters.values() if p.name != "self"]
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             param_names = []
 
         def make_hook(

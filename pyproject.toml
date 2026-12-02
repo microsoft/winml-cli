@@ -145,7 +145,7 @@ dev = [
   "pytest>=8.4",
   "pytest-cov>=7",
   "pytest-timeout>=2.4.0",
-  "ruff==0.16.8",
+  "ruff>=0.15",
   "scipy-stubs>=1.17.1.5",
   "seaborn>=0.13",
   "types-colorama>=0.4.15.20250801",

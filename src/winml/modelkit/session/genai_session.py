@@ -1141,7 +1141,7 @@ class GenaiSession:
             try:
                 default_value = json.loads(defaults[key])
                 override_value = json.loads(overrides[key])
-            except TypeError, json.JSONDecodeError:
+            except (TypeError, json.JSONDecodeError):
                 continue
             if isinstance(default_value, dict) and isinstance(override_value, dict):
                 merged[key] = json.dumps(
@@ -1553,11 +1553,11 @@ class GenaiSession:
             try:
                 if is_compiled_onnx(src):
                     return False
-            except ValueError, OSError:
+            except (ValueError, OSError):
                 return False
             try:
                 locations = get_external_data_files(src)
-            except ValueError, OSError:
+            except (ValueError, OSError):
                 return False
             for location in locations:
                 source = (src.parent / location).resolve()
@@ -1635,7 +1635,7 @@ class GenaiSession:
         if src_onnx.exists():
             try:
                 already_compiled = is_compiled_onnx(src_onnx)
-            except ValueError, OSError:
+            except (ValueError, OSError):
                 already_compiled = False
         if already_compiled:
             logger.info(
@@ -1746,7 +1746,7 @@ class GenaiSession:
                 else:
                     try:
                         dst.symlink_to(src.resolve())
-                    except OSError, NotImplementedError:
+                    except (OSError, NotImplementedError):
                         shutil.copy2(src, dst)
 
         stage_keys = {stage[0] for stage in group}
@@ -1911,7 +1911,7 @@ class GenaiSession:
 
         try:
             recorded = json.loads(marker.read_text(encoding="utf-8"))
-        except OSError, ValueError:
+        except (OSError, ValueError):
             return False
         return bool(recorded.get("ep") == ep_alias and recorded.get("provider_options") == ep_opts)
 
@@ -2107,12 +2107,12 @@ class GenaiSession:
         try:
             if not is_compiled_onnx(candidate):
                 return False
-        except ValueError, OSError:
+        except (ValueError, OSError):
             return False
 
         try:
             GenaiSession._epcontext_external_sidecars(candidate)
-        except ValueError, OSError:
+        except (ValueError, OSError):
             return False
         return True
 
@@ -2221,7 +2221,7 @@ class GenaiSession:
             if src.is_file():
                 try:
                     dst.symlink_to(src.resolve())
-                except OSError, NotImplementedError:
+                except (OSError, NotImplementedError):
                     shutil.copy2(src, dst)
 
     @staticmethod

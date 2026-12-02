@@ -66,7 +66,7 @@ class OS:
         """
         try:
             return int(self._build_number) >= 22000
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             return False
 
     def to_dict(self) -> dict:
@@ -193,7 +193,7 @@ def calculate_folder_hash(folder_path: str) -> str | None:
             file_content = file_path.read_bytes()
             hash_obj.update(len(file_content).to_bytes(8, "little"))
             hash_obj.update(file_content)
-        except PermissionError, OSError:
+        except (PermissionError, OSError):
             # Skip files that cannot be read due to permissions or other OS errors
             pass
 

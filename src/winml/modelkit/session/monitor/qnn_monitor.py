@@ -62,7 +62,7 @@ def _metadata_int(value: object, field: str) -> int:
     """Normalize a QNN numeric metadata value, including float strings."""
     try:
         return round(float(value))  # type: ignore[arg-type]
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         logger.warning(
             "QNNMonitor: could not parse %r as a number for metadata field %r; "
             "defaulting to 0. This may corrupt cycle_to_us and duration_us values.",

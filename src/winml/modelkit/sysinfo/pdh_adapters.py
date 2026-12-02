@@ -313,7 +313,7 @@ def _resolve_via_ort(kind: str, ep_name: EPName | None) -> tuple[str | None, boo
             continue
         try:
             formatted = _format_pdh_luid(decimal_luid)
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             logger.debug("Unparseable LUID metadata: %r", decimal_luid)
             continue
         logger.debug(

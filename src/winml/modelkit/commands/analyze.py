@@ -2052,7 +2052,7 @@ def analyze(
 
     except FileNotFoundError as e:
         raise click.UsageError(f"File not found: {e}") from e
-    except click.exceptions.Exit, click.ClickException:
+    except (click.exceptions.Exit, click.ClickException):
         # Exit/click exceptions are intentional control flow; re-raise so the
         # catch-all below doesn't relabel them as "Analysis failed".
         raise

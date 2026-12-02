@@ -73,7 +73,7 @@ def ensure_venv(
             if result.returncode == 0 and python_version in result.stdout:
                 logger.info(f"Using existing virtual environment at {venv_path}")
                 return venv_python
-        except subprocess.TimeoutExpired, OSError:
+        except (subprocess.TimeoutExpired, OSError):
             pass
 
         # Invalid environment, ask user before removing

@@ -115,7 +115,7 @@ def _parse_heuristic(value: str) -> Any:
             return path.read_bytes()
     try:
         return json.loads(value)
-    except json.JSONDecodeError, ValueError:
+    except (json.JSONDecodeError, ValueError):
         pass
     return value
 

@@ -678,7 +678,7 @@ class WinMLSession:
             try:
                 try:
                     locked_identity = self._epcontext_cache_identity()
-                except OSError, ValueError:
+                except (OSError, ValueError):
                     continue
                 if locked_identity != expected_identity:
                     continue
@@ -691,7 +691,7 @@ class WinMLSession:
                     continue
                 try:
                     final_identity = self._epcontext_cache_identity()
-                except OSError, ValueError:
+                except (OSError, ValueError):
                     if prepared.markerless and prepared.path != self._onnx_path:
                         self._discard_epcontext_generation(prepared.path)
                     continue
@@ -753,7 +753,7 @@ class WinMLSession:
         if cache_identity is not None:
             try:
                 current_identity = self._epcontext_cache_identity()
-            except OSError, ValueError:
+            except (OSError, ValueError):
                 self._discard_epcontext_generation(generation_path)
                 return None
             if current_identity != cache_identity:
@@ -784,7 +784,7 @@ class WinMLSession:
         try:
             for sidecar in cls._epcontext_external_sidecars(generation_path):
                 paths.setdefault(sidecar, None)
-        except OSError, ValueError, DecodeError:
+        except (OSError, ValueError, DecodeError):
             logger.debug(
                 "Could not parse EPContext sidecars for %s; using prefix cleanup fallback",
                 generation_path,
@@ -886,7 +886,7 @@ class WinMLSession:
         """Return a marker's validated sibling generation path."""
         try:
             recorded = json.loads(contents)
-        except json.JSONDecodeError, UnicodeDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             return None
         if not isinstance(recorded, dict):
             return None
@@ -1020,7 +1020,7 @@ class WinMLSession:
             return None
         try:
             raw_path = Path(value).expanduser()
-        except RuntimeError, ValueError:
+        except (RuntimeError, ValueError):
             return None
         candidates: tuple[Path, ...] = (
             (raw_path,) if raw_path.is_absolute() else (Path.cwd() / raw_path,)
@@ -1029,7 +1029,7 @@ class WinMLSession:
         for candidate in candidates:
             try:
                 resolved = candidate.resolve(strict=True)
-            except OSError, RuntimeError, ValueError:
+            except (OSError, RuntimeError, ValueError):
                 continue
             if resolved in seen:
                 continue

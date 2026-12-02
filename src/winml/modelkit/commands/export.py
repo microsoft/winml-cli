@@ -664,7 +664,7 @@ def export(
             _guard_export_output(output_path, exporter, overwrite)
             _run_component_export(task, output_path)
 
-    except click.UsageError, click.ClickException:
+    except (click.UsageError, click.ClickException):
         raise
     except Exception as e:
         console.print(f"\n[bold red]Export failed:[/bold red] {e}")

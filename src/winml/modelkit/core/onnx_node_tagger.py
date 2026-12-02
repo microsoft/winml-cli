@@ -363,7 +363,7 @@ class DynamoMetadataTagger:
             return []
         try:
             value = ast.literal_eval(raw)
-        except ValueError, SyntaxError:
+        except (ValueError, SyntaxError):
             return []
         if not isinstance(value, (list, tuple)):
             return []

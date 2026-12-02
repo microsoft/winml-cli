@@ -259,7 +259,7 @@ class PatternExtractor:
         config_path = cls._available_providers_config_path()
         try:
             payload = json.loads(config_path.read_text(encoding="utf-8"))
-        except OSError, json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             logger.warning(
                 "Failed to load available providers config: %s",
                 config_path,
@@ -317,7 +317,7 @@ class PatternExtractor:
         try:
             with rules_file.open(encoding="utf-8") as f:
                 source_cfg = json.load(f)
-        except OSError, json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             logger.warning("Failed to load source rules config: %s", rules_file, exc_info=True)
             self._RULES_PATTERN_CACHE[source] = []
             return []

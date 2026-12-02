@@ -243,7 +243,7 @@ def _discover_pipeline_params_from_task(task: str | None) -> list[dict]:
             return []
 
         sig = inspect.signature(pipeline_class._sanitize_parameters)
-    except ImportError, ValueError, TypeError, KeyError, AttributeError:
+    except (ImportError, ValueError, TypeError, KeyError, AttributeError):
         return []
 
     params: list[dict] = []
@@ -358,7 +358,7 @@ class InferenceEngine:
         if path.is_dir():
             try:
                 self._load_from_build_dir(path, task=task, device=device, ep=ep)
-            except FileNotFoundError, json.JSONDecodeError, KeyError:
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 # No cached ONNX for this task (or corrupt manifest) — check
                 # if the manifest has a model_id we can rebuild from (e.g.
                 # cache was built for a different task like feature-extraction
@@ -691,7 +691,7 @@ class InferenceEngine:
             import psutil
 
             return psutil.Process().memory_info().rss / (1024 * 1024)
-        except ImportError, OSError:
+        except (ImportError, OSError):
             return 0.0
 
     @property
@@ -1172,7 +1172,7 @@ def _discover_pipeline_params(pipeline: Any) -> list[dict]:
     """
     try:
         sig = inspect.signature(pipeline._sanitize_parameters)
-    except ValueError, TypeError:
+    except (ValueError, TypeError):
         return []
 
     params: list[dict] = []

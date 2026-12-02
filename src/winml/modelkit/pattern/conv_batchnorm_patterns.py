@@ -204,7 +204,7 @@ class _ConvAddBatchNormalizationPatternBase(Pattern):
             if int(batch_norm_attributes.get("training_mode", 0)) != 0:
                 return None
             epsilon = float(batch_norm_attributes.get("epsilon", 1e-5))
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return None
 
         denominator = variance + epsilon

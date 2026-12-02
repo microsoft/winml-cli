@@ -152,7 +152,7 @@ def capture_native_stderr(level: int = logging.INFO) -> Iterator[None]:
             write_fd = None
             _set_win32_std_handle_to_current_fd(2)
             reader.start()
-        except OSError, RuntimeError:
+        except (OSError, RuntimeError):
             _restore_redirected_fd(2, old_fd)
             _close_fd(old_fd)
             _close_fd(read_fd)

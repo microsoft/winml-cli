@@ -113,7 +113,7 @@ class VitisAIMonitor(WinMLEPMonitor):
             from ._xrt_smi import XrtSmiClient
 
             return XrtSmiClient().is_available
-        except ImportError, RuntimeError:
+        except (ImportError, RuntimeError):
             return False
 
     def to_dict(self) -> dict[str, Any]:

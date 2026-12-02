@@ -338,7 +338,7 @@ def get_io_config(
                     vr = spec.get("value_range")
                     if name and vr is not None:
                         io_config["value_ranges"][name] = tuple(vr)
-            except json.JSONDecodeError, TypeError:
+            except (json.JSONDecodeError, TypeError):
                 logger.debug("Failed to parse winml.io.inputs metadata")
             break
 

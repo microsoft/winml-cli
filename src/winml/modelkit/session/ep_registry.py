@@ -725,7 +725,7 @@ class WinMLEPRegistry:
             return self._available_eps_cache
         try:
             result = frozenset(e.ep_name for e in self._discovered)
-        except ImportError, RuntimeError:
+        except (ImportError, RuntimeError):
             result = frozenset()  # WinML / sysinfo not available
         except Exception:
             logger.warning("Unexpected error during WinML EP discovery", exc_info=True)

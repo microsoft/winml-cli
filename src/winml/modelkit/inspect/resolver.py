@@ -706,7 +706,7 @@ def _discover_io_attrs_from_onnx_config(
         for gen_cls in getattr(onnx_config, "DUMMY_INPUT_GENERATOR_CLASSES", []):
             try:
                 src = inspect.getsource(gen_cls.__init__)
-            except TypeError, OSError:
+            except (TypeError, OSError):
                 continue
             refs = re.findall(r"normalized_config\.(\w+)", src)
             attrs.update(r for r in refs if r != "has_attribute")
@@ -1042,7 +1042,7 @@ def _resolve_processor_from_hub_configs(model_id: str) -> _HubConfigResult:
         if "feature_extractor_type" in preprocessor_config:
             feature_extractor_class = preprocessor_config["feature_extractor_type"]
 
-    except EntryNotFoundError, RepositoryNotFoundError, OSError:
+    except (EntryNotFoundError, RepositoryNotFoundError, OSError):
         logger.debug("preprocessor_config.json not found for %s", model_id)
     except json.JSONDecodeError as e:
         logger.debug("Failed to parse preprocessor_config.json for %s: %s", model_id, e)
@@ -1061,7 +1061,7 @@ def _resolve_processor_from_hub_configs(model_id: str) -> _HubConfigResult:
         if "tokenizer_class" in tokenizer_config:
             tokenizer_class = tokenizer_config["tokenizer_class"]
 
-    except EntryNotFoundError, RepositoryNotFoundError, OSError:
+    except (EntryNotFoundError, RepositoryNotFoundError, OSError):
         logger.debug("tokenizer_config.json not found for %s", model_id)
     except json.JSONDecodeError as e:
         logger.debug("Failed to parse tokenizer_config.json for %s: %s", model_id, e)

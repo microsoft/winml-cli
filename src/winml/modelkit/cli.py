@@ -250,7 +250,7 @@ def _parse_click_help(path: Path) -> str:
     """
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"))
-    except SyntaxError, OSError:
+    except (SyntaxError, OSError):
         return ""
 
     for node in ast.iter_child_nodes(tree):

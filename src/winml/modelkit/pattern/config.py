@@ -100,7 +100,7 @@ class PatternConfig:
             try:
                 mod = importlib.import_module(mod_name)
                 pattern_cls = getattr(mod, self.pattern_class)
-            except ImportError, AttributeError:
+            except (ImportError, AttributeError):
                 continue
             # Instantiation errors should propagate, not be silently caught
             return cast("Pattern", pattern_cls())
