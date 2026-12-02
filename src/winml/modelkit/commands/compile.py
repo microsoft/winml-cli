@@ -459,7 +459,7 @@ def compile(
 
         destination = output or (output_dir or model[0].parent) / f"{model[0].stem}_ctx.onnx"
         cli_utils.guard_output(destination, overwrite)
-        config: WinMLCompileConfig | None = WinMLCompileConfig(
+        offdevice_config = WinMLCompileConfig(
             ep_config=EPConfig(
                 provider=cast("EPAlias", ep_name),
                 provider_options=provider_options,
@@ -472,7 +472,7 @@ def compile(
             validate=validate,
             verbose=bool(verbose),
         )
-        _compile_and_report([model[0]], destination, config, overwrite=overwrite)
+        _compile_and_report([model[0]], destination, offdevice_config, overwrite=overwrite)
         return
 
     _device_arg = "auto" if (device is None or device.lower() == "auto") else device.lower()
