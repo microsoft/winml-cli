@@ -55,7 +55,7 @@ jobs:
       - name: Install ARM64 dependencies
         if: matrix.architecture == 'arm64'
         working-directory: _envs/arm64
-        run: uv sync
+        run: uv sync --locked
       - name: Verify interpreter architecture
         working-directory: ${{ matrix.project }}
         run: uv run --no-sync python -c "import sysconfig; assert sysconfig.get_platform() == '${{ matrix.platform }}', sysconfig.get_platform()"

@@ -37,7 +37,7 @@ On Windows on Arm, start from the repository root:
 
 ```powershell
 cd _envs/arm64
-uv sync
+uv sync --locked
 uv pip check --python .venv/Scripts/python.exe
 uv run --no-sync winml --help
 ```
@@ -58,8 +58,10 @@ Linux docs. Root setup and CI use `uv sync --locked`. For dependency changes,
 run `uv lock`, review the diff, and commit it with `pyproject.toml`. Record the
 source commit, `uv --version`, and `uv run --no-sync python --version` for diagnosis.
 
-ARM retains its existing ignored, generated lockfile; CI uploads it for diagnosis.
-ARM dependency resolution is not locked across fresh machines.
+ARM has a separate committed `_envs/arm64/uv.lock`, using PyPI and the official
+PyTorch CPU index. Run `uv lock` inside `_envs/arm64` when intentionally changing
+ARM dependencies, and commit its project metadata and lockfile together. CI
+enforces `--locked` on both architectures and retains the locks for diagnosis.
 
 ### Runtime check rules
 

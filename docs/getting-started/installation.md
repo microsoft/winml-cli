@@ -31,7 +31,7 @@ uv pip install winml-cli
     ```bash
     git clone https://github.com/microsoft/winml-cli.git
     cd winml-cli
-    uv sync
+    uv sync --locked
     ```
 
 ### Windows on Arm: choose an environment
@@ -51,10 +51,10 @@ install a Parquet reader.
 
 **From a checkout:** choose the directory, then use the same commands in either
 one. Stay at the repository root for x64, or run `cd _envs\arm64` for native
-ARM64. `uv sync` uses that project's interpreter pin to create its own `.venv`.
+ARM64. `uv sync --locked` uses that project's interpreter pin to create its own `.venv`.
 
 ```powershell
-uv sync
+uv sync --locked
 uv run --no-sync python -c "import sysconfig; print(sysconfig.get_platform())"
 uv run --no-sync winml sys --list-device
 ```
@@ -86,7 +86,7 @@ and dependencies. From the repository root:
 
 ```powershell
 cd _envs\arm64
-uv sync
+uv sync --locked
 ```
 
 One install includes CPU Torch/TorchVision, Transformers, Optimum ONNX,
@@ -120,7 +120,7 @@ remain separate validation work.
 From a source checkout, create or update the project environment:
 
 ```powershell
-uv sync --all-extras
+uv sync --locked --all-extras
 uv run --no-sync python -m winml.modelkit.cli --help
 ```
 
@@ -141,7 +141,7 @@ For source validation, install development dependencies and run the suite:
 
 ```powershell
 $env:WINML_CACHE_DIR = (Join-Path $PWD "temp\python314-cache")
-uv sync --all-extras --all-groups
+uv sync --locked --all-extras --all-groups
 uv run --no-sync python -m pytest tests skills\adding-model-support\tests skills\auto-optimize\tests
 uv run --no-sync python -m pytest tests\e2e -m "e2e or e2e_run or e2e_serve" --no-cov
 uv run --no-sync python -m pytest tests\e2e -m "not e2e and not e2e_run and not e2e_serve" --no-cov
