@@ -635,9 +635,7 @@ class WinMLEPRegistry:
             try:
                 winml_ep = self.register_ep(entry)
             except WinMLEPRegistrationFailed as e:
-                logger.warning(
-                    "Skipping EP candidate %s for %s: %s", entry.dll_path, target.ep, e
-                )
+                logger.warning("Skipping EP candidate %s for %s: %s", entry.dll_path, target.ep, e)
                 last_error = e
                 continue
             any_registered = True

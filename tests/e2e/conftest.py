@@ -108,7 +108,7 @@ def find_cache_dir(model_id: str, task: str | None = None) -> Path | None:
     try:
         _find_build_artifacts(cache_dir, task=task)
         return cache_dir
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError, json.JSONDecodeError:
         return None
 
 
@@ -249,6 +249,7 @@ def onnx_model_path(onnx_fixture_dir: Path) -> Path:
 @pytest.fixture(scope="module")
 def cgc_cli():
     """Run the actual CLI in a fresh process, before pytest's ORT DLLs can interfere."""
+
     def invoke(*args: str, expect_success: bool = True) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(  # noqa: S603 -- fixed Python entry point, no shell
             [sys.executable, "-m", "winml.modelkit.cli", *args],
@@ -343,7 +344,13 @@ def cgc_output_ir(cgc_cli, cgc_input_ir, cgc_artifact_dir: Path):
     source, _ = cgc_input_ir
     output = cgc_artifact_dir / "text-compiled" / "output.mlir"
     result = cgc_cli(
-        "compile", "-m", str(source), "--device", "gpu", "-o", str(output),
+        "compile",
+        "-m",
+        str(source),
+        "--device",
+        "gpu",
+        "-o",
+        str(output),
     )
     return output, result
 
@@ -352,7 +359,13 @@ def cgc_output_ir(cgc_cli, cgc_input_ir, cgc_artifact_dir: Path):
 def cgc_bytecode_output_ir(cgc_cli, cgc_bytecode_ir: Path, cgc_artifact_dir: Path):
     output = cgc_artifact_dir / "bytecode-compiled" / "output.mlir"
     result = cgc_cli(
-        "compile", "-m", str(cgc_bytecode_ir), "--device", "gpu", "-o", str(output),
+        "compile",
+        "-m",
+        str(cgc_bytecode_ir),
+        "--device",
+        "gpu",
+        "-o",
+        str(output),
     )
     return output, result
 

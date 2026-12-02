@@ -21,9 +21,7 @@ from winml.modelkit.utils.constants import RuntimeBackend
         ("ort", "nvtensorrtrtx"),
     ],
 )
-def test_non_cgc_target_preserves_build_stages(
-    backend: RuntimeBackend | None, ep: str
-) -> None:
+def test_non_cgc_target_preserves_build_stages(backend: RuntimeBackend | None, ep: str) -> None:
     config = WinMLBuildConfig()
     original_export = config.export
     original_optim = config.optim

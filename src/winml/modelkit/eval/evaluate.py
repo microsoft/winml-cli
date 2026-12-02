@@ -46,10 +46,7 @@ def _select_model_loader(config: WinMLEvaluationConfig) -> _ModelLoaderKind:
     """Select the model-loading path shared by loading and CLI diagnostics."""
     if config.runtime == "pytorch":
         return _ModelLoaderKind.PYTORCH
-    if (
-        isinstance(config.model_path, str)
-        and config.model_path.lower().endswith(".mlir")
-    ):
+    if isinstance(config.model_path, str) and config.model_path.lower().endswith(".mlir"):
         return _ModelLoaderKind.MLIR
     if config.task == "text-generation":
         return _ModelLoaderKind.GENAI
@@ -423,9 +420,7 @@ def load_model(
     # config carries an optional ep field; resolve_device deduces device/ep
     # when either is 'auto'.
     device = (config.device or "auto").lower()
-    runtime_backend = resolve_runtime_api_backend(
-        config.runtime, config.model_path, config.backend
-    )
+    runtime_backend = resolve_runtime_api_backend(config.runtime, config.model_path, config.backend)
     target = resolve_device(
         EPDeviceTarget(ep=config.ep or "auto", device=device),
         backend=runtime_backend,
@@ -880,9 +875,7 @@ def evaluate(
 def print_config(config: WinMLEvaluationConfig) -> None:
     """Print effective evaluation config to the console (quantize.py style)."""
     ds = config.dataset
-    backend = resolve_runtime_api_backend(
-        config.runtime, config.model_path, config.backend
-    )
+    backend = resolve_runtime_api_backend(config.runtime, config.model_path, config.backend)
     output_console = Console()
     if config.mode != "compare" and config.model_id is not None:
         output_console.print(f"[bold blue]Model:[/bold blue] {config.model_id}")

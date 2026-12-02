@@ -653,9 +653,7 @@ class QNNMonitor(WinMLEPMonitor):
                     op.get("_accel_execute_us", accel_us),
                     "accel_execute_us",
                 )
-                cycle_to_us = (
-                    op_accel_us / op_total_cycles if op_total_cycles > 0 else 0.0
-                )
+                cycle_to_us = op_accel_us / op_total_cycles if op_total_cycles > 0 else 0.0
                 entry["durations_us"].append(op["cycles"] * cycle_to_us)
                 entry["percentages"].append(
                     op["cycles"] / total_cycles * 100 if total_cycles > 0 else 0.0

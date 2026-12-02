@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from ..models.winml.base import WinMLPreTrainedModel
     from .config import DatasetConfig, WinMLEvaluationConfig
 
+
 class WinMLZeroShotImageClassificationEvaluator(WinMLEvaluator):
     """Evaluator for zero-shot image classification using top-k accuracy."""
 

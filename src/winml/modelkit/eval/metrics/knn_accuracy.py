@@ -60,7 +60,9 @@ class KNNAccuracyMetric:
 
         k = min(self.k, n - 1)
         top1_predictions, top5_predictions = self._predict_labels(
-            embeddings, labels, k,
+            embeddings,
+            labels,
+            k,
         )
         return self._compute_accuracy(top1_predictions, top5_predictions, labels)
 
@@ -144,9 +146,7 @@ class KNNAccuracyMetric:
         """
         n = len(labels)
         top1_correct = int(np.sum(top1_predictions == labels))
-        top5_correct = sum(
-            int(labels[i]) in top5_predictions[i] for i in range(n)
-        )
+        top5_correct = sum(int(labels[i]) in top5_predictions[i] for i in range(n))
 
         top1_acc = round(top1_correct / n * 100, 4)
         top5_acc = round(top5_correct / n * 100, 4)

@@ -84,7 +84,7 @@ def test_get_onnx_config_for_all_architectures(arch_key, arch_info):
     hf_config = None
     try:
         hf_config = AutoConfig.for_model(model_type)
-    except (KeyError, ValueError):
+    except KeyError, ValueError:
         pytest.skip(f"AutoConfig.for_model('{model_type}') not available")
 
     assert hf_config is not None

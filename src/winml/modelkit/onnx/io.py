@@ -114,8 +114,7 @@ class InputTensorSpec:
             lo, hi = self.value_range
             if torch_dtype.is_floating_point:
                 return (
-                    torch.rand(concrete_shape, dtype=torch_dtype, generator=generator)
-                    * (hi - lo)
+                    torch.rand(concrete_shape, dtype=torch_dtype, generator=generator) * (hi - lo)
                     + lo
                 )
             # bbox uses the HF convention: a [..., 4] tensor of box corners

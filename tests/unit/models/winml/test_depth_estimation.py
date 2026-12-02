@@ -29,10 +29,7 @@ from winml.modelkit.models.winml import (
 
 class TestRegistry:
     def test_task_mapped(self):
-        assert (
-            TASK_TO_WINML_CLASS["depth-estimation"]
-            == "WinMLModelForDepthEstimation"
-        )
+        assert TASK_TO_WINML_CLASS["depth-estimation"] == "WinMLModelForDepthEstimation"
 
     def test_get_winml_class_returns_depth_estimation(self):
         cls = get_winml_class(model_type="depth_anything", task="depth-estimation")

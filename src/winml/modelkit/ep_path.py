@@ -1195,8 +1195,7 @@ class WinMLCatalogSource(EPSource):
         ready_state = getattr(provider, "ready_state", None)
         if not self.auto_download and not self._is_ready(ready_state):
             logger.debug(
-                "WinMLCatalogSource(%s): provider in state %r; "
-                "skipping (auto_download=False)",
+                "WinMLCatalogSource(%s): provider in state %r; skipping (auto_download=False)",
                 self.catalog_name,
                 ready_state,
             )
@@ -1704,9 +1703,7 @@ def _parse_winmlcli_ep_path(ep_name: str | None = None) -> list[EPSource]:
             ep = EP_CATALOG.ep_for_dll(p.name)
             if ep is None:
                 if p.suffix.casefold() != ".dll":
-                    logger.warning(
-                        "WINMLCLI_EP_PATH entry %r is not a DLL file; skipping", entry
-                    )
+                    logger.warning("WINMLCLI_EP_PATH entry %r is not a DLL file; skipping", entry)
                     continue
                 if ep_name is None:
                     logger.debug(
@@ -1718,15 +1715,11 @@ def _parse_winmlcli_ep_path(ep_name: str | None = None) -> list[EPSource]:
                 ep = ep_name
             logger.debug("WINMLCLI_EP_PATH override: using %s for %s", entry, ep)
             sources.append(
-                DirectorySource(
-                    root=p.parent, dll_patterns={ep: p.name}, literal_filenames=True
-                )
+                DirectorySource(root=p.parent, dll_patterns={ep: p.name}, literal_filenames=True)
             )
             continue
         if not p.is_dir():
-            logger.warning(
-                "WINMLCLI_EP_PATH entry %r is not a directory or file; skipping", entry
-            )
+            logger.warning("WINMLCLI_EP_PATH entry %r is not a directory or file; skipping", entry)
             continue
         logger.debug("WINMLCLI_EP_PATH override: scanning %s", entry)
         for ep in EP_CATALOG.all_eps():

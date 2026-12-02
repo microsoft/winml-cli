@@ -825,10 +825,7 @@ class TestInformationEngineExtractActions:
         assert actions[0].status == SupportLevel.SUPPORTED
         assert actions[0].action_items
         assert actions[0].action_items[0].optimization_options == {"matmul_add_fusion": True}
-        assert (
-            actions[0].details
-            == "Keep optimization hint even when support level is unchanged."
-        )
+        assert actions[0].details == "Keep optimization hint even when support level is unchanged."
 
     def test_extract_actions_deduplicates_same_from_to_pair(
         self, simple_model: ONNXModel, test_device: str

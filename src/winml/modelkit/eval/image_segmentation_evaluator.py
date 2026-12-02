@@ -53,7 +53,8 @@ class WinMLImageSegmentationEvaluator(WinMLEvaluator):
         task = "image-segmentation"
         self._image_col = mapping.get("input_column", get_default(task, "input_column"))
         self._annotation_col = mapping.get(
-            "annotation_column", get_default(task, "annotation_column"),
+            "annotation_column",
+            get_default(task, "annotation_column"),
         )
         super().__init__(config, model)
 

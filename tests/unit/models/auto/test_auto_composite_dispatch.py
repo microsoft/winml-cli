@@ -10,6 +10,7 @@ referenced `device`/`ep` after the pre-bench refactor collapsed them into
 `ep_device`. Passing a dict `onnx_path` hit lines 141-157 and blew up
 with NameError.
 """
+
 from __future__ import annotations
 
 from unittest.mock import MagicMock, patch

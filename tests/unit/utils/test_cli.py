@@ -106,10 +106,13 @@ class TestParseOptions:
         ) == self.Options(enabled=True, count=4, ratio=1.5, label="fast")
 
     def test_false_is_case_insensitive(self) -> None:
-        assert parse_options(
-            ("enabled=FALSE",),
-            self.Options,
-        ) == self.Options()
+        assert (
+            parse_options(
+                ("enabled=FALSE",),
+                self.Options,
+            )
+            == self.Options()
+        )
 
     def test_duplicate_key_uses_last_value(self) -> None:
         assert parse_options(

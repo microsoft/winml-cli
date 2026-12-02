@@ -98,11 +98,11 @@ class Conv2DInplaceLinear4DPattern(Pattern):
         edges = [
             (-1, 0, 0, 0),  # A -> Transpose_data[0]
             (-2, 0, 1, 0),  # B -> Transpose_weight[0]
-            (1, 0, 2, 0),   # Transpose_weight -> Reshape_weight[0]
-            (0, 0, 3, 0),   # Transpose_data -> Conv[0]
-            (2, 0, 3, 1),   # Reshape_weight -> Conv[1]
+            (1, 0, 2, 0),  # Transpose_weight -> Reshape_weight[0]
+            (0, 0, 3, 0),  # Transpose_data -> Conv[0]
+            (2, 0, 3, 1),  # Reshape_weight -> Conv[1]
             (-3, 0, 3, 2),  # C -> Conv[2]
-            (3, 0, 4, 0),   # Conv -> Transpose_out[0]
+            (3, 0, 4, 0),  # Conv -> Transpose_out[0]
         ]
 
         return Skeleton(
@@ -139,10 +139,10 @@ class Conv2DInplaceLinear4DPattern(Pattern):
             internal_constants.append((2, 1, w_shape))
 
         internal_attributes: dict[tuple[int, str], Any] = {
-            (0, "perm"): [0, 3, 1, 2],   # NHWC -> NCHW
-            (1, "perm"): [1, 0],          # Transpose weight
+            (0, "perm"): [0, 3, 1, 2],  # NHWC -> NCHW
+            (1, "perm"): [1, 0],  # Transpose weight
             (3, "kernel_shape"): [1, 1],
-            (4, "perm"): [0, 2, 3, 1],   # NCHW -> NHWC
+            (4, "perm"): [0, 2, 3, 1],  # NCHW -> NHWC
         }
         return internal_constants, internal_attributes
 
@@ -151,7 +151,8 @@ class Conv2DInplaceLinear4DPattern(Pattern):
         return MATMUL_ADD_SCHEMA
 
     def check_skeleton_result(
-        self, skeleton_match_result: SkeletonMatchResult,
+        self,
+        skeleton_match_result: SkeletonMatchResult,
     ) -> PatternMatchResult | None:
         """Validate shape constraints."""
         return _check_bc_shapes(super().check_skeleton_result(skeleton_match_result))
@@ -172,23 +173,23 @@ class Conv2DInplaceLinear3DPattern(Pattern):
             "Transpose",  # 0: data (N,seq,in_f) -> (N,in_f,seq)
             "Unsqueeze",  # 1: add spatial dim
             "Transpose",  # 2: weight transpose
-            "Reshape",    # 3: weight reshape to 4D
-            "Conv",       # 4: 1x1 conv
-            "Squeeze",    # 5: remove spatial dim
+            "Reshape",  # 3: weight reshape to 4D
+            "Conv",  # 4: 1x1 conv
+            "Squeeze",  # 5: remove spatial dim
             "Transpose",  # 6: data back (N,out_f,seq) -> (N,seq,out_f)
         ]
         node_domains = [ONNXDomain.AI_ONNX] * len(node_op_types)
 
         edges = [
             (-1, 0, 0, 0),  # A -> Transpose_data[0]
-            (0, 0, 1, 0),   # Transpose_data -> Unsqueeze[0]
+            (0, 0, 1, 0),  # Transpose_data -> Unsqueeze[0]
             (-2, 0, 2, 0),  # B -> Transpose_weight[0]
-            (2, 0, 3, 0),   # Transpose_weight -> Reshape_weight[0]
-            (1, 0, 4, 0),   # Unsqueeze -> Conv[0]
-            (3, 0, 4, 1),   # Reshape_weight -> Conv[1]
+            (2, 0, 3, 0),  # Transpose_weight -> Reshape_weight[0]
+            (1, 0, 4, 0),  # Unsqueeze -> Conv[0]
+            (3, 0, 4, 1),  # Reshape_weight -> Conv[1]
             (-3, 0, 4, 2),  # C -> Conv[2]
-            (4, 0, 5, 0),   # Conv -> Squeeze[0]
-            (5, 0, 6, 0),   # Squeeze -> Transpose_out[0]
+            (4, 0, 5, 0),  # Conv -> Squeeze[0]
+            (5, 0, 6, 0),  # Squeeze -> Transpose_out[0]
         ]
 
         return Skeleton(
@@ -240,7 +241,8 @@ class Conv2DInplaceLinear3DPattern(Pattern):
         return MATMUL_ADD_SCHEMA
 
     def check_skeleton_result(
-        self, skeleton_match_result: SkeletonMatchResult,
+        self,
+        skeleton_match_result: SkeletonMatchResult,
     ) -> PatternMatchResult | None:
         """Validate shape constraints."""
         return _check_bc_shapes(super().check_skeleton_result(skeleton_match_result))
@@ -263,11 +265,11 @@ class Conv2DInplaceLinear2DPattern(Pattern):
         edges = [
             (-1, 0, 0, 0),  # A -> Reshape_data[0]
             (-2, 0, 1, 0),  # B -> Transpose_weight[0]
-            (1, 0, 2, 0),   # Transpose_weight -> Reshape_weight[0]
-            (0, 0, 3, 0),   # Reshape_data -> Conv[0]
-            (2, 0, 3, 1),   # Reshape_weight -> Conv[1]
+            (1, 0, 2, 0),  # Transpose_weight -> Reshape_weight[0]
+            (0, 0, 3, 0),  # Reshape_data -> Conv[0]
+            (2, 0, 3, 1),  # Reshape_weight -> Conv[1]
             (-3, 0, 3, 2),  # C -> Conv[2]
-            (3, 0, 4, 0),   # Conv -> Reshape_out[0]
+            (3, 0, 4, 0),  # Conv -> Reshape_out[0]
         ]
 
         return Skeleton(
@@ -317,7 +319,8 @@ class Conv2DInplaceLinear2DPattern(Pattern):
         return MATMUL_ADD_SCHEMA
 
     def check_skeleton_result(
-        self, skeleton_match_result: SkeletonMatchResult,
+        self,
+        skeleton_match_result: SkeletonMatchResult,
     ) -> PatternMatchResult | None:
         """Validate shape constraints."""
         return _check_bc_shapes(super().check_skeleton_result(skeleton_match_result))

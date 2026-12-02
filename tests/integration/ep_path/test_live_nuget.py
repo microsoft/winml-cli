@@ -38,8 +38,7 @@ def test_nuget_cache_root_reachable() -> None:
     root = _nuget_packages_root()
     if not root.is_dir():
         pytest.skip(
-            f"NuGet cache root {root} does not exist; run a dotnet restore "
-            "first to materialize it"
+            f"NuGet cache root {root} does not exist; run a dotnet restore first to materialize it"
         )
     # If it exists, it must be a directory we can list.
     assert any(True for _ in root.iterdir()) or True
@@ -50,16 +49,11 @@ def test_live_openvino_nuget_resolves_if_cached() -> None:
     root = _nuget_packages_root()
     pkg_root = root / "intel.ml.onnxruntime.ep.openvino"
     if not pkg_root.is_dir():
-        pytest.skip(
-            "Intel.ML.OnnxRuntime.EP.OpenVINO not in local NuGet cache; "
-            "skip live test"
-        )
+        pytest.skip("Intel.ML.OnnxRuntime.EP.OpenVINO not in local NuGet cache; skip live test")
 
     src = NuGetSource(
         distribution="Intel.ML.OnnxRuntime.EP.OpenVINO",
-        relative_dll=(
-            "runtimes/win-x64/native/onnxruntime_providers_openvino_plugin.dll"
-        ),
+        relative_dll=("runtimes/win-x64/native/onnxruntime_providers_openvino_plugin.dll"),
         eps=("OpenVINOExecutionProvider",),
     )
     results = list(src.resolve())
@@ -78,16 +72,11 @@ def test_live_qnn_nuget_resolves_if_cached() -> None:
     root = _nuget_packages_root()
     pkg_root = root / "qualcomm.ml.onnxruntime.qnn"
     if not pkg_root.is_dir():
-        pytest.skip(
-            "Qualcomm.ML.OnnxRuntime.QNN not in local NuGet cache; "
-            "skip live test"
-        )
+        pytest.skip("Qualcomm.ML.OnnxRuntime.QNN not in local NuGet cache; skip live test")
 
     src = NuGetSource(
         distribution="Qualcomm.ML.OnnxRuntime.QNN",
-        relative_dll=(
-            "runtimes/win-arm64/native/onnxruntime_providers_qnn.dll"
-        ),
+        relative_dll=("runtimes/win-arm64/native/onnxruntime_providers_qnn.dll"),
         eps=("QNNExecutionProvider",),
     )
     results = list(src.resolve())

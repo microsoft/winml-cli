@@ -815,7 +815,8 @@ class TestStaticPassQuantizationRegionHints:
         checker.check_model(str(output_path), full_check=True)
         quantized = load(output_path)
         qdq_nodes = [
-            node for node in quantized.graph.node
+            node
+            for node in quantized.graph.node
             if node.op_type in {"QuantizeLinear", "DequantizeLinear"}
         ]
         assert qdq_nodes
@@ -838,21 +839,28 @@ class TestStaticPassQuantizationRegionHints:
             )
             nodes = [
                 helper.make_node(
-                    "MatMul", ["input", "weight"],
+                    "MatMul",
+                    ["input", "weight"],
                     ["product" if level > 1 else "branch_output"],
                 )
             ]
             if level > 1:
-                nodes.extend([
-                    helper.make_node(
-                        "If", ["condition"], ["nested_output"],
-                        then_branch=make_branch(level - 1),
-                        else_branch=make_branch(level - 1),
-                    ),
-                    helper.make_node("Add", ["product", "nested_output"], ["branch_output"]),
-                ])
+                nodes.extend(
+                    [
+                        helper.make_node(
+                            "If",
+                            ["condition"],
+                            ["nested_output"],
+                            then_branch=make_branch(level - 1),
+                            else_branch=make_branch(level - 1),
+                        ),
+                        helper.make_node("Add", ["product", "nested_output"], ["branch_output"]),
+                    ]
+                )
             return helper.make_graph(
-                nodes, "branch", [],
+                nodes,
+                "branch",
+                [],
                 [helper.make_tensor_value_info("branch_output", TensorProto.FLOAT, [1, 2])],
                 [weights],
             )
@@ -861,8 +869,11 @@ class TestStaticPassQuantizationRegionHints:
             [
                 helper.make_node("MatMul", ["input", "weight"], ["aux_output"]),
                 helper.make_node(
-                    "If", ["condition"], ["output"],
-                    then_branch=make_branch(depth), else_branch=make_branch(depth),
+                    "If",
+                    ["condition"],
+                    ["output"],
+                    then_branch=make_branch(depth),
+                    else_branch=make_branch(depth),
                 ),
             ],
             "external_subgraphs",
@@ -880,8 +891,12 @@ class TestStaticPassQuantizationRegionHints:
         model_path = tmp_path / "input.onnx"
         output_path = tmp_path / "quantized.onnx"
         save(
-            model, model_path, save_as_external_data=True,
-            all_tensors_to_one_file=True, location="input.onnx.data", size_threshold=0,
+            model,
+            model_path,
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location="input.onnx.data",
+            size_threshold=0,
         )
         checker.check_model(str(model_path), full_check=True)
         samples = [
@@ -898,8 +913,11 @@ class TestStaticPassQuantizationRegionHints:
 
         result = StaticPass(
             WinMLQuantizationConfig(
-                mode="static", calibration_data=Reader(),
-                activation_type="uint16", weight_type="uint8", per_channel=False,
+                mode="static",
+                calibration_data=Reader(),
+                activation_type="uint16",
+                weight_type="uint8",
+                per_channel=False,
             )
         ).run(model_path, output_path)
 

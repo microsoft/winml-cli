@@ -15,10 +15,23 @@ from winml.modelkit.eval import KeypointAPMetric
 def _coco_person_keypoints(cx: float, cy: float) -> list[float]:
     """Build a plausible 17-keypoint COCO layout around a center, all visible."""
     offsets = [
-        (0, -40), (-5, -45), (5, -45), (-10, -42), (10, -42),
-        (-20, -20), (20, -20), (-25, 0), (25, 0),
-        (-28, 20), (28, 20), (-15, 25), (15, 25),
-        (-15, 55), (15, 55), (-15, 85), (15, 85),
+        (0, -40),
+        (-5, -45),
+        (5, -45),
+        (-10, -42),
+        (10, -42),
+        (-20, -20),
+        (20, -20),
+        (-25, 0),
+        (25, 0),
+        (-28, 20),
+        (28, 20),
+        (-15, 25),
+        (15, 25),
+        (-15, 55),
+        (15, 55),
+        (-15, 85),
+        (15, 85),
     ]
     flat: list[float] = []
     for dx, dy in offsets:
@@ -173,4 +186,3 @@ class TestKeypointAPMetricCustomLayout:
 
         assert result["map"] == pytest.approx(1.0, abs=0.01)
         assert result["num_ground_truths"] == 1
-

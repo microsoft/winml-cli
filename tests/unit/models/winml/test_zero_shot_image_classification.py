@@ -58,12 +58,16 @@ def _make_sub_model(
 
 class TestRegistry:
     def test_clip_registered(self):
-        assert COMPOSITE_MODEL_REGISTRY[("clip", "zero-shot-image-classification")] is \
-            WinMLModelForZeroShotImageClassification
+        assert (
+            COMPOSITE_MODEL_REGISTRY[("clip", "zero-shot-image-classification")]
+            is WinMLModelForZeroShotImageClassification
+        )
 
     def test_siglip_registered(self):
-        assert COMPOSITE_MODEL_REGISTRY[("siglip", "zero-shot-image-classification")] is \
-            WinMLModelForZeroShotImageClassification
+        assert (
+            COMPOSITE_MODEL_REGISTRY[("siglip", "zero-shot-image-classification")]
+            is WinMLModelForZeroShotImageClassification
+        )
 
     def test_sub_model_config(self):
         config = WinMLModelForZeroShotImageClassification._SUB_MODEL_CONFIG
@@ -174,8 +178,9 @@ class TestForward:
     def test_text_seq_noop_when_matching(self):
         """No padding when pipeline already provides the expected seq_len."""
         model, _, text = self._make_model(text_seq_len=8)
-        input_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]],
-                                dtype=torch.int64)
+        input_ids = torch.tensor(
+            [[1, 2, 3, 4, 5, 6, 7, 8], [9, 10, 11, 12, 13, 14, 15, 16]], dtype=torch.int64
+        )
         pixel_values = torch.zeros(1, 3, 224, 224)
 
         model(pixel_values=pixel_values, input_ids=input_ids, attention_mask=None)

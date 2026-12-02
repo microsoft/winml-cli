@@ -276,9 +276,7 @@ class TestSplitDerivedProperties:
         generator_class = get_runtime_checker_op("Split")
         return generator_class(schema)
 
-    def test_split_axis_flags_are_derived(
-        self, split_generator_opset18, split_generator_opset12
-    ):
+    def test_split_axis_flags_are_derived(self, split_generator_opset18, split_generator_opset12):
         """Split should expose finite axis-sign and axis-zero flags for rule matching."""
         common = {
             "input_shape": (6, 3, 4),
@@ -698,9 +696,7 @@ class TestEinsumDeriveProperties:
                 f"equation={equation!r}: expected {key}={value}, got {result[key]}"
             )
 
-    def test_same_rank_different_equations_produce_different_properties(
-        self, einsum_generator
-    ):
+    def test_same_rank_different_equations_produce_different_properties(self, einsum_generator):
         """Equations with same arity and rank but different semantics must differ.
 
         This is the core regression test for the reviewer's concern: 'bij,bjk->bik'
@@ -767,9 +763,7 @@ class TestEinsumEquationExecution:
             ("ik,jk->ij", [(3, 4), (5, 4)], (3, 5)),
         ],
     )
-    def test_einsum_equation_output_shape(
-        self, equation, input_shapes, expected_output_shape
-    ):
+    def test_einsum_equation_output_shape(self, equation, input_shapes, expected_output_shape):
         """Execute each equation via ORT and verify output shape independently."""
         import onnxruntime as ort
         from onnx import TensorProto, helper
@@ -802,6 +796,5 @@ class TestEinsumEquationExecution:
         result = sess.run(None, feed)
 
         assert result[0].shape == expected_output_shape, (
-            f"equation={equation!r}: expected shape {expected_output_shape}, "
-            f"got {result[0].shape}"
+            f"equation={equation!r}: expected shape {expected_output_shape}, got {result[0].shape}"
         )

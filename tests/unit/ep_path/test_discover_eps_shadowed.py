@@ -82,9 +82,7 @@ class TestDiscoverAllEpsFormerReturnShadowed:
         assert isinstance(entries[0], EPEntry)
         assert entries[0].status == "primary"
 
-    def test_two_sources_one_ep_yields_primary_plus_shadowed(
-        self, tmp_path: Path
-    ) -> None:
+    def test_two_sources_one_ep_yields_primary_plus_shadowed(self, tmp_path: Path) -> None:
         # Both sources resolve QNN; first wins (primary), second is shadowed.
         dll_a = _touch(tmp_path / "a" / "qnn.dll")
         dll_b = _touch(tmp_path / "b" / "qnn.dll")
@@ -136,12 +134,8 @@ class TestDiscoverAllEpsFormerReturnShadowed:
     ) -> None:
         _touch(tmp_path / "extra" / "qnn.dll")
         _touch(tmp_path / "default" / "qnn.dll")
-        extra = _filesystem_source_for(
-            tmp_path / "extra", "QNNExecutionProvider", "qnn.dll"
-        )
-        default = _filesystem_source_for(
-            tmp_path / "default", "QNNExecutionProvider", "qnn.dll"
-        )
+        extra = _filesystem_source_for(tmp_path / "extra", "QNNExecutionProvider", "qnn.dll")
+        default = _filesystem_source_for(tmp_path / "default", "QNNExecutionProvider", "qnn.dll")
         monkeypatch.setattr(_ep, "_default_ep_sources", lambda: [default])
 
         result = discover_all_eps(extra_sources=[extra])
@@ -164,12 +158,8 @@ class TestDiscoverAllEpsFormerReturnShadowed:
     ) -> None:
         _touch(tmp_path / "default" / "qnn.dll")
         _touch(tmp_path / "after" / "qnn.dll")
-        default = _filesystem_source_for(
-            tmp_path / "default", "QNNExecutionProvider", "qnn.dll"
-        )
-        after = _filesystem_source_for(
-            tmp_path / "after", "QNNExecutionProvider", "qnn.dll"
-        )
+        default = _filesystem_source_for(tmp_path / "default", "QNNExecutionProvider", "qnn.dll")
+        after = _filesystem_source_for(tmp_path / "after", "QNNExecutionProvider", "qnn.dll")
         monkeypatch.setattr(_ep, "_default_ep_sources", lambda: [default])
 
         result = discover_all_eps(extra_sources_after=[after])
@@ -192,15 +182,9 @@ class TestDiscoverAllEpsFormerReturnShadowed:
         _touch(tmp_path / "before" / "qnn.dll")
         _touch(tmp_path / "default" / "qnn.dll")
         _touch(tmp_path / "after" / "qnn.dll")
-        before = _filesystem_source_for(
-            tmp_path / "before", "QNNExecutionProvider", "qnn.dll"
-        )
-        default = _filesystem_source_for(
-            tmp_path / "default", "QNNExecutionProvider", "qnn.dll"
-        )
-        after = _filesystem_source_for(
-            tmp_path / "after", "QNNExecutionProvider", "qnn.dll"
-        )
+        before = _filesystem_source_for(tmp_path / "before", "QNNExecutionProvider", "qnn.dll")
+        default = _filesystem_source_for(tmp_path / "default", "QNNExecutionProvider", "qnn.dll")
+        after = _filesystem_source_for(tmp_path / "after", "QNNExecutionProvider", "qnn.dll")
         monkeypatch.setattr(_ep, "_default_ep_sources", lambda: [default])
 
         result = discover_all_eps(

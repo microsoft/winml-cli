@@ -146,9 +146,7 @@ class TestPatternExtractorSummary:
         result = extractor.summary(ep="QNNExecutionProvider")
 
         # Since no patterns are matched, the selected EP has an empty count mapping.
-        assert result["summary"].detected_pattern_count == {
-            "QNNExecutionProvider": {}
-        }
+        assert result["summary"].detected_pattern_count == {"QNNExecutionProvider": {}}
 
     def test_summary_reports_pattern_check_supported_with_local_fallback(
         self,
@@ -189,9 +187,7 @@ class TestPatternExtractorModelSummary:
     def test_model_summary_with_pattern_count(self, simple_onnx_model: ONNXModel) -> None:
         """Test model_summary includes detected_pattern_count."""
         extractor = PatternExtractor(simple_onnx_model)
-        pattern_count_dict = {
-            "QNNExecutionProvider": {"SUBGRAPH/GELU_Erf": 5}
-        }
+        pattern_count_dict = {"QNNExecutionProvider": {"SUBGRAPH/GELU_Erf": 5}}
         metadata = extractor.model_summary(detected_pattern_count=pattern_count_dict)
 
         assert metadata.detected_pattern_count == pattern_count_dict
@@ -432,9 +428,7 @@ class TestPatternExtractorAlternativeSelection:
             )
         ]
         mock_config_cls.return_value = mock_config
-        local_checker = MagicMock(
-            return_value=RuntimeTestResult(compile=True, run=True)
-        )
+        local_checker = MagicMock(return_value=RuntimeTestResult(compile=True, run=True))
 
         with (
             patch.object(
@@ -454,9 +448,7 @@ class TestPatternExtractorAlternativeSelection:
             ),
         ):
             entries = extractor._build_merge_prep_metadata(
-                subgraph_patterns_by_source={
-                    "default": {"BasePattern": [pattern_match]}
-                },
+                subgraph_patterns_by_source={"default": {"BasePattern": [pattern_match]}},
                 model_signature="sig_local",
                 ep="QNNExecutionProvider",
                 device="NPU",
@@ -684,9 +676,7 @@ class TestPatternExtractorAlternativeSelection:
                 "optimization_options": {"matmul_add_fusion": True},
             }
         ]
-        assert entries[0]["alternatives"][0]["details"] == (
-            "Use the selected graph optimization."
-        )
+        assert entries[0]["alternatives"][0]["details"] == ("Use the selected graph optimization.")
         PatternExtractor._MERGE_PREP_CACHE.clear()
 
 

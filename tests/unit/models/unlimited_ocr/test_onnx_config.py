@@ -79,9 +79,7 @@ class TestUnlimitedOCRVisionIOConfig:
 
     def test_dummy_inputs_pinned_geometry(self):
         """generate_dummy_inputs emits a fixed [1, 3, 1024, 1024] tensor."""
-        inputs = generate_dummy_inputs(
-            "unlimited-ocr", "feature-extraction", PretrainedConfig()
-        )
+        inputs = generate_dummy_inputs("unlimited-ocr", "feature-extraction", PretrainedConfig())
         assert set(inputs.keys()) == {"pixel_values"}
         pv = inputs["pixel_values"]
         assert tuple(pv.shape) == (1, VISION_NUM_CHANNELS, VISION_IMAGE_SIZE, VISION_IMAGE_SIZE)

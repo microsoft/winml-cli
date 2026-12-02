@@ -48,9 +48,7 @@ class EPChecker:
     # EP/device combinations that are known to leak resources/state across many
     # sequential checks inside a single worker process. Running each case in an
     # isolated process avoids "first case passes, later cases fail" behavior.
-    EPS_REQUIRING_CASE_ISOLATION_BY_DEVICE: ClassVar[
-        dict[str, set[ort.OrtHardwareDeviceType]]
-    ] = {
+    EPS_REQUIRING_CASE_ISOLATION_BY_DEVICE: ClassVar[dict[str, set[ort.OrtHardwareDeviceType]]] = {
         "OpenVINOExecutionProvider": {ort.OrtHardwareDeviceType.NPU},
     }
 

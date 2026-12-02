@@ -2072,8 +2072,7 @@ def test_support_tables_use_text_status_without_truncating_names(width, table_bu
     assert "S/P/U/Unk" in output
     assert "Done" in output
     assert not any(
-        0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF
-        for char in output
+        0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF for char in output
     )
 
 
@@ -2099,8 +2098,7 @@ class TestAnalyzeSummaryRendering:
         ep_name, device = SIMULATED_LOCAL_EP_DEVICE_PAIRS[0]
         names = {level: f"item_{index}" for index, level in enumerate(SupportLevel)}
         counts = {
-            name: {level.value: index}
-            for index, (level, name) in enumerate(names.items(), start=1)
+            name: {level.value: index} for index, (level, name) in enumerate(names.items(), start=1)
         }
         ep_support = SimpleNamespace(
             ep_type=ep_name,
@@ -2130,8 +2128,7 @@ class TestAnalyzeSummaryRendering:
             assert level.value in output.lower()
             assert names[level] in output
         assert not any(
-            0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF
-            for char in output
+            0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF for char in output
         )
 
     def test_summary_heading_includes_per_ep_analyze_elapsed(self) -> None:

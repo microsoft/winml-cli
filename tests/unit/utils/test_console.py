@@ -77,8 +77,7 @@ def test_shared_markup_status_labels_and_setup_are_plain_text(width):
     for label in ("Setup", "Model:", "Config:", "Output:", "Stages", "Summary", "Artifact:"):
         assert label in output
     assert not any(
-        0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF
-        for char in output
+        0x1F000 <= ord(char) <= 0x1FAFF or 0x2600 <= ord(char) <= 0x27BF for char in output
     )
 
 

@@ -61,10 +61,9 @@ class KeypointDetectionDataset(ImageDataset):
             boxes = [[[0.0, 0.0, float(width), float(height)]]]
             return dict(processor(image, boxes=boxes, return_tensors="pt"))
 
-        self._dataset = (
-            dataset.map(preprocess_single_sample, remove_columns=[self._image_col])
-            .with_format("torch", output_all_columns=True)
-        )
+        self._dataset = dataset.map(
+            preprocess_single_sample, remove_columns=[self._image_col]
+        ).with_format("torch", output_all_columns=True)
 
         logger.info("Dataset initialized with %d samples", len(self._dataset))
 

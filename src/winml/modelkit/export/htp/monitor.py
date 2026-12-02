@@ -286,9 +286,7 @@ class HTPExportMonitor:
         )
 
         # Strategy info
-        console.print(
-            "Strategy: [bold cyan]HTP[/bold cyan] (Hierarchical Tracing and Projection)"
-        )
+        console.print("Strategy: [bold cyan]HTP[/bold cyan] (Hierarchical Tracing and Projection)")
 
         # Hierarchy embedding status
         if self.embed_hierarchy:

@@ -31,9 +31,7 @@ def _create_gelu_model(pattern, dtype=np.float32):
     inputs = {"X": np.random.randn(2, 4).astype(dtype)}
     is_constant_map = {"X": False}
     output_dtypes = ["tensor(float)" if dtype == np.float32 else "tensor(float16)"]
-    return pattern.get_onnx_model(
-        inputs, {}, is_constant_map, output_dtypes, TEST_DOMAIN_VERSIONS
-    )
+    return pattern.get_onnx_model(inputs, {}, is_constant_map, output_dtypes, TEST_DOMAIN_VERSIONS)
 
 
 @pytest.mark.parametrize("pattern_class", _ALL_GELU_CLASSES)

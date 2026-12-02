@@ -256,9 +256,7 @@ class TestONNXReferenceWithInputData:
             mode="compare",
             input_data=str(npz),
         )
-        candidate = _FakeCandidateModel(
-            {"input_names": ["input"], "input_types": ["float32"]}
-        )
+        candidate = _FakeCandidateModel({"input_names": ["input"], "input_types": ["float32"]})
         reference = _FakeCandidateModel(
             {"input_names": ["input"], "input_types": ["float32"]},
             path="ref.onnx",

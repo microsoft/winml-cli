@@ -93,7 +93,9 @@ class TestNonZeroExit:
     def test_nonzero_exit_carries_stderr_tail(self) -> None:
         stderr = "some ORT native error\n<traceback>\nOSError: something bad"
         proc = _fake_completed_process(
-            stdout="", stderr=stderr, returncode=1,
+            stdout="",
+            stderr=stderr,
+            returncode=1,
         )
         with (
             patch(
@@ -215,8 +217,10 @@ class TestTimeout:
     def test_timeout_with_string_stderr_also_survives(self) -> None:
         """TimeoutExpired.stderr can be str when subprocess.run(text=True)."""
         exc = subprocess.TimeoutExpired(
-            cmd=["python"], timeout=1.0,
-            output="", stderr="text-mode stderr content",
+            cmd=["python"],
+            timeout=1.0,
+            output="",
+            stderr="text-mode stderr content",
         )
         with (
             patch(
@@ -233,7 +237,10 @@ class TestTimeout:
     def test_timeout_without_stderr_still_reports_timeout(self) -> None:
         """No stderr captured — the timeout itself is still surfaced."""
         exc = subprocess.TimeoutExpired(
-            cmd=["python"], timeout=1.0, output=None, stderr=None,
+            cmd=["python"],
+            timeout=1.0,
+            output=None,
+            stderr=None,
         )
         with (
             patch(
@@ -325,7 +332,8 @@ class TestCallerErrorPassthrough:
         # A JSONDecodeError raised inside the ``with`` body must propagate
         # as-is, NOT be misattributed as "subprocess produced invalid JSON".
         proc = _fake_completed_process(
-            stdout='{"plugin_version": "1.0", "devices": []}', returncode=0,
+            stdout='{"plugin_version": "1.0", "devices": []}',
+            returncode=0,
         )
         with (
             patch("subprocess.run", return_value=proc),

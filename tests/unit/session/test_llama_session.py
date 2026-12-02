@@ -356,9 +356,7 @@ class _Tasks(_Closable):
         self, tokenizer: _Tokenizer, eos_token_ids: Any = None, **kwargs: Any
     ) -> _GenerationTask:
         self.api.eos_arguments.append(eos_token_ids)
-        task = _GenerationTask(
-            self, tokenizer, kwargs.get("default_configuration"), eos_token_ids
-        )
+        task = _GenerationTask(self, tokenizer, kwargs.get("default_configuration"), eos_token_ids)
         self.api.generation_tasks.append(task)
         return task
 

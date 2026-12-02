@@ -102,8 +102,7 @@ class TensorSimilarityMetric:
         """Accumulate one pair, reusing its cosine when the caller already measured it."""
         if prediction.shape != reference.shape:
             raise ValueError(
-                f"shape mismatch: prediction {prediction.shape} vs "
-                f"reference {reference.shape}",
+                f"shape mismatch: prediction {prediction.shape} vs reference {reference.shape}",
             )
         ref = reference.astype(np.float64).ravel()
         test = prediction.astype(np.float64).ravel()

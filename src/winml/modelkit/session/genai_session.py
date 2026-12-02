@@ -1561,9 +1561,7 @@ class GenaiSession:
                 return False
             for location in locations:
                 source = (src.parent / location).resolve()
-                destination = (
-                    self._bundle_dir / self._COMPILED_SUBDIR / location
-                ).resolve()
+                destination = (self._bundle_dir / self._COMPILED_SUBDIR / location).resolve()
                 previous = external_sources.get(destination)
                 if previous is not None and not self._files_identical(previous, source):
                     logger.info(
@@ -1688,8 +1686,7 @@ class GenaiSession:
         stage_keys = [stage[0] for stage in group]
         srcs = [self._bundle_dir / onnx_filename for _sk, onnx_filename, _ea, _eo in group]
         ctx_outs = [
-            compiled_dir / f"{stage_key}_{ep_alias}_ctx.onnx"
-            for stage_key, _fn, _ea, _eo in group
+            compiled_dir / f"{stage_key}_{ep_alias}_ctx.onnx" for stage_key, _fn, _ea, _eo in group
         ]
 
         # Reuse only when every stage's cached EPContext is fresh; weight sharing
@@ -1699,9 +1696,7 @@ class GenaiSession:
             for src, ctx in zip(srcs, ctx_outs, strict=True)
         ):
             logger.info("Stages %s: reusing cached shared EPContext", stage_keys)
-            for (stage_key, onnx_filename, _ea, _eo), ctx in zip(
-                group, ctx_outs, strict=True
-            ):
+            for (stage_key, onnx_filename, _ea, _eo), ctx in zip(group, ctx_outs, strict=True):
                 self._patch_stage_filename(modified_cfg, stage_key, ctx.name)
                 compiled_stage_filenames.add(onnx_filename)
             self._link_shared_weight_sources(group, compiled_dir, modified_cfg)

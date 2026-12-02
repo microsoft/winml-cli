@@ -64,13 +64,16 @@ def _assert_input_ir(artifact, reference: Path) -> None:
     metadata = _metadata(path)
     assert metadata["format"] == "cgc-input-ir"
     for key, names in zip(("inputs", "outputs"), _io_names(reference), strict=True):
-        assert metadata[key] == [
-            {"name": name, "index": index} for index, name in enumerate(names)
-        ]
+        assert metadata[key] == [{"name": name, "index": index} for index, name in enumerate(names)]
 
 
 def _assert_perf(
-    report: Path, model: Path, reference_onnx: Path, *, runtime: str, ep: str | None = None,
+    report: Path,
+    model: Path,
+    reference_onnx: Path,
+    *,
+    runtime: str,
+    ep: str | None = None,
 ) -> None:
     data = json.loads(report.read_text(encoding="utf-8"))
     info = data["benchmark_info"]
@@ -94,8 +97,19 @@ def _assert_perf(
 
 def _perf(cgc_cli, model: Path, output: Path, *options: str) -> None:
     cgc_cli(
-        "perf", "-m", str(model), "--device", "gpu", "--warmup", "1",
-        "--iterations", "5", "--no-memory", "-o", str(output), *options,
+        "perf",
+        "-m",
+        str(model),
+        "--device",
+        "gpu",
+        "--warmup",
+        "1",
+        "--iterations",
+        "5",
+        "--no-memory",
+        "-o",
+        str(output),
+        *options,
     )
 
 
@@ -114,7 +128,10 @@ def test_export_hf_to_input_ir(cgc_hf_input_ir, cgc_source_onnx: Path) -> None:
 # Command: winml perf -m <input.mlir> --device gpu.
 # Verify automatic Runtime CGC selection and a one-warmup, five-iteration report.
 def test_perf_input_ir_auto_runtime(
-    cgc_cli, cgc_input_ir, cgc_source_onnx: Path, tmp_path: Path,
+    cgc_cli,
+    cgc_input_ir,
+    cgc_source_onnx: Path,
+    tmp_path: Path,
 ) -> None:
     output = tmp_path / "input-perf.json"
     _perf(cgc_cli, cgc_input_ir[0], output)
@@ -134,17 +151,34 @@ def test_perf_onnx_runtime(cgc_cli, cgc_source_onnx: Path, tmp_path: Path) -> No
 # Compare both IR forms against real ONNX outputs using each command's default GPU selection.
 @pytest.mark.parametrize("ir_fixture", ["cgc_input_ir", "cgc_output_ir"], ids=["input", "output"])
 def test_eval_ir_against_onnx_dml(
-    request: pytest.FixtureRequest, ir_fixture: str, cgc_cli,
-    cgc_source_onnx: Path, tmp_path: Path,
+    request: pytest.FixtureRequest,
+    ir_fixture: str,
+    cgc_cli,
+    cgc_source_onnx: Path,
+    tmp_path: Path,
 ) -> None:
     artifact, _ = request.getfixturevalue(ir_fixture)
     output = tmp_path / "compare.json"
     cgc_cli(
-        "eval", "-m", str(artifact), "--runtime", "winml-runtime",
-        "--device", "gpu",
-        "--mode", "compare", "--reference", str(cgc_source_onnx),
-        "--reference-device", "gpu",
-        "--reference-ep", "dml", "--samples", "5", "-o", str(output),
+        "eval",
+        "-m",
+        str(artifact),
+        "--runtime",
+        "winml-runtime",
+        "--device",
+        "gpu",
+        "--mode",
+        "compare",
+        "--reference",
+        str(cgc_source_onnx),
+        "--reference-device",
+        "gpu",
+        "--reference-ep",
+        "dml",
+        "--samples",
+        "5",
+        "-o",
+        str(output),
     )
     data = json.loads(output.read_text(encoding="utf-8"))
     assert Path(data["model_path"]).samefile(artifact)
@@ -175,8 +209,11 @@ def test_perf_onnx_winmlcg(cgc_cli, cgc_source_onnx: Path, tmp_path: Path) -> No
     output = tmp_path / "winmlcg-perf.json"
     _perf(cgc_cli, cgc_source_onnx, output, "--ep", "winmlcg")
     _assert_perf(
-        output, cgc_source_onnx, cgc_source_onnx,
-        runtime="winml-ort", ep="WinMLCGExecutionProvider",
+        output,
+        cgc_source_onnx,
+        cgc_source_onnx,
+        runtime="winml-ort",
+        ep="WinMLCGExecutionProvider",
     )
 
 
@@ -184,12 +221,21 @@ def test_perf_onnx_winmlcg(cgc_cli, cgc_source_onnx: Path, tmp_path: Path) -> No
 # then winml perf -m <context.onnx> --ep winmlcg --device gpu.
 # Inspect the EPContext and reload that exact file in a fresh CLI process.
 def test_compile_onnx_winmlcg_and_reload(
-    cgc_cli, cgc_source_onnx: Path, tmp_path: Path,
+    cgc_cli,
+    cgc_source_onnx: Path,
+    tmp_path: Path,
 ) -> None:
     compiled = tmp_path / "context.onnx"
     cgc_cli(
-        "compile", "-m", str(cgc_source_onnx), "--device", "gpu", "--ep", "winmlcg",
-        "-o", str(compiled),
+        "compile",
+        "-m",
+        str(cgc_source_onnx),
+        "--device",
+        "gpu",
+        "--ep",
+        "winmlcg",
+        "-o",
+        str(compiled),
     )
     assert is_compiled_onnx(compiled)
     model = onnx.load(str(compiled), load_external_data=False)
@@ -205,7 +251,11 @@ def test_compile_onnx_winmlcg_and_reload(
     output = tmp_path / "reloaded-perf.json"
     _perf(cgc_cli, compiled, output, "--ep", "winmlcg")
     _assert_perf(
-        output, compiled, cgc_source_onnx, runtime="winml-ort", ep="WinMLCGExecutionProvider",
+        output,
+        compiled,
+        cgc_source_onnx,
+        runtime="winml-ort",
+        ep="WinMLCGExecutionProvider",
     )
 
 
@@ -214,7 +264,10 @@ def test_compile_onnx_winmlcg_and_reload(
 # Check shared compilation results, resource integrity and overwrite/invalid-input rejection.
 @pytest.mark.parametrize("encoding", _INPUT_ENCODINGS)
 def test_compile_input_ir_to_output_ir(
-    request: pytest.FixtureRequest, encoding: str, cgc_cli, tmp_path: Path,
+    request: pytest.FixtureRequest,
+    encoding: str,
+    cgc_cli,
+    tmp_path: Path,
 ) -> None:
     if encoding == "caller":
         source = Path(os.environ["WINML_TEST_CGC_INPUT_IR"]).resolve(strict=True)
@@ -222,12 +275,19 @@ def test_compile_input_ir_to_output_ir(
         output = tmp_path / "caller-output.mlir"
         original_hash = _sha256(source)
         result = cgc_cli(
-            "compile", "-m", str(source), "--device", "gpu", "-o", str(output),
+            "compile",
+            "-m",
+            str(source),
+            "--device",
+            "gpu",
+            "-o",
+            str(output),
         )
     else:
         source = (
             request.getfixturevalue("cgc_input_ir")[0]
-            if encoding == "text" else request.getfixturevalue("cgc_bytecode_ir")
+            if encoding == "text"
+            else request.getfixturevalue("cgc_bytecode_ir")
         )
         original_hash = _sha256(source)
         output, result = request.getfixturevalue(
@@ -254,7 +314,13 @@ def test_compile_input_ir_to_output_ir(
         assert metadata == {**_metadata(source), "format": "cg-output-ir"}
     assert _sha256(source) == original_hash
     args = [
-        "compile", "-m", str(source), "--device", "gpu", "-o", str(output),
+        "compile",
+        "-m",
+        str(source),
+        "--device",
+        "gpu",
+        "-o",
+        str(output),
     ]
     retry = cgc_cli(*args, expect_success=False)
     assert retry.returncode != 0 and "--overwrite" in retry.stdout + retry.stderr
@@ -264,8 +330,14 @@ def test_compile_input_ir_to_output_ir(
         invalid.write_bytes(cgc_source_onnx.read_bytes())
         invalid_output = tmp_path / "invalid-output.mlir"
         wrong = cgc_cli(
-            "compile", "-m", str(invalid), "--device", "gpu",
-            "-o", str(invalid_output), expect_success=False,
+            "compile",
+            "-m",
+            str(invalid),
+            "--device",
+            "gpu",
+            "-o",
+            str(invalid_output),
+            expect_success=False,
         )
         assert wrong.returncode != 0
         assert not invalid_output.exists()
@@ -274,7 +346,10 @@ def test_compile_input_ir_to_output_ir(
 # Command: winml perf -m <text-compiled/output.mlir> --device gpu.
 # Run the persisted Output IR in a fresh process, beyond compile's schema-only validation.
 def test_perf_output_ir(
-    cgc_cli, cgc_output_ir, cgc_source_onnx: Path, tmp_path: Path,
+    cgc_cli,
+    cgc_output_ir,
+    cgc_source_onnx: Path,
+    tmp_path: Path,
 ) -> None:
     output = tmp_path / "output-perf.json"
     _perf(cgc_cli, cgc_output_ir[0], output)

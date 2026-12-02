@@ -649,8 +649,7 @@ class ORTGraphPipe(BasePipe[ORTGraphPipeConfig]):
                 )
                 if spec is None:
                     logger.debug(
-                        "No device specification found for %s on %s; "
-                        "using empty provider options",
+                        "No device specification found for %s on %s; using empty provider options",
                         config.ep_device.device.ep_name,
                         config.ep_device.device.device_type,
                     )

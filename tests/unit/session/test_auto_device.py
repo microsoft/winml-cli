@@ -475,14 +475,10 @@ class TestAutoDevice:
         self, fresh_registry: WinMLEPRegistry
     ) -> None:
         with (
-            patch(
-                "winml.modelkit.ep_path._resolve_requested_winml_catalog_ep"
-            ) as mock_resolve,
+            patch("winml.modelkit.ep_path._resolve_requested_winml_catalog_ep") as mock_resolve,
             pytest.raises(WinMLEPNotDiscovered),
         ):
-            fresh_registry.auto_device(
-                EPDeviceTarget(ep="qnn", device="npu", source="pypi")
-            )
+            fresh_registry.auto_device(EPDeviceTarget(ep="qnn", device="npu", source="pypi"))
 
         mock_resolve.assert_not_called()
 

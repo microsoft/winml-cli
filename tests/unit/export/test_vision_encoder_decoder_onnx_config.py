@@ -96,8 +96,12 @@ class TestVEDDecoderIO:
     def test_inputs_include_kv_per_layer(self, ved_config) -> None:
         specs = resolve_io_specs("vision-encoder-decoder", "text2text-generation", ved_config)
         names = specs["input_names"]
-        for required in ("decoder_input_ids", "encoder_hidden_states",
-                         "decoder_attention_mask", "cache_position"):
+        for required in (
+            "decoder_input_ids",
+            "encoder_hidden_states",
+            "decoder_attention_mask",
+            "cache_position",
+        ):
             assert required in names
         n_layers = ved_config.decoder.num_hidden_layers
         for i in range(n_layers):
@@ -142,19 +146,19 @@ def swin_mbart_ved_config():
     from transformers.models.donut.configuration_donut_swin import DonutSwinConfig
 
     encoder = DonutSwinConfig(
-        image_size=[64, 32],          # rectangular HxW
+        image_size=[64, 32],  # rectangular HxW
         patch_size=4,
         num_channels=3,
         embed_dim=16,
-        depths=[2, 2, 2, 2],          # 4 stages → shrink = 2**3 = 8
+        depths=[2, 2, 2, 2],  # 4 stages → shrink = 2**3 = 8
         num_heads=[1, 2, 4, 8],
         window_size=4,
     )
     decoder = MBartConfig(
         vocab_size=100,
         d_model=64,
-        encoder_layers=12,            # mbart's encoder side (irrelevant for VED)
-        decoder_layers=4,             # the authoritative decoder count
+        encoder_layers=12,  # mbart's encoder side (irrelevant for VED)
+        decoder_layers=4,  # the authoritative decoder count
         encoder_attention_heads=2,
         decoder_attention_heads=2,
         max_position_embeddings=32,
@@ -194,13 +198,21 @@ class TestVedDecoderNormalizedConfig:
         from winml.modelkit.models.hf.vision_encoder_decoder import _VedDecoderNormalizedConfig
 
         encoder = ViTConfig(
-            image_size=32, patch_size=8, num_channels=3,
-            hidden_size=64, num_hidden_layers=2, num_attention_heads=2,
+            image_size=32,
+            patch_size=8,
+            num_channels=3,
+            hidden_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=2,
         )
         decoder = BertConfig(
-            vocab_size=100, hidden_size=64, num_hidden_layers=3,
-            num_attention_heads=2, intermediate_size=128,
-            max_position_embeddings=32, is_decoder=True,
+            vocab_size=100,
+            hidden_size=64,
+            num_hidden_layers=3,
+            num_attention_heads=2,
+            intermediate_size=128,
+            max_position_embeddings=32,
+            is_decoder=True,
         )
         cfg = VisionEncoderDecoderConfig.from_encoder_decoder_configs(encoder, decoder)
         # Sanity: BertConfig has no ``decoder_layers`` attribute.

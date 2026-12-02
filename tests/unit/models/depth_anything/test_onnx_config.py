@@ -68,9 +68,7 @@ def normalized_config(depth_anything_config):
 class TestDepthAnythingVisionInputGenerator:
     """Tests for ``_DepthAnythingVisionInputGenerator`` override priority."""
 
-    def test_explicit_height_width_overrides_backbone_image_size(
-        self, normalized_config
-    ):
+    def test_explicit_height_width_overrides_backbone_image_size(self, normalized_config):
         """User-provided height/width override backbone_config.image_size."""
         gen = _DepthAnythingVisionInputGenerator(
             task="depth-estimation",

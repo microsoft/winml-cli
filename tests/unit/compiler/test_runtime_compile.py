@@ -218,9 +218,7 @@ def test_gpu_selection_uses_shared_selector_and_releases_handle(monkeypatch, dev
 
 def test_gpu_selection_reports_selector_error(monkeypatch):
     error = DXCoreAdapterError("Windows cannot rank the GPUs")
-    monkeypatch.setattr(
-        "winml.modelkit.compiler.runtime.open_gpu_adapter", Mock(side_effect=error)
-    )
+    monkeypatch.setattr("winml.modelkit.compiler.runtime.open_gpu_adapter", Mock(side_effect=error))
     with pytest.raises(click.ClickException, match=str(error)) as caught:
         _select_gpu(None)
     assert caught.value.__cause__ is error

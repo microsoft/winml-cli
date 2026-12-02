@@ -155,9 +155,7 @@ class EinsumInputGenerator(OpInputGenerator):
         if inputs_shape is not None and len(inputs_shape) > 0:
             item["num_inputs"] = len(inputs_shape)
             # Max rank across all inputs
-            item["Inputs_dim"] = max(
-                (len(s) for s in inputs_shape if s is not None), default=0
-            )
+            item["Inputs_dim"] = max((len(s) for s in inputs_shape if s is not None), default=0)
         else:
             item["num_inputs"] = 0
             item["Inputs_dim"] = 0
@@ -171,22 +169,17 @@ class EinsumInputGenerator(OpInputGenerator):
             # Parse output portion
             output_part = equation.split("->")[1] if "->" in equation else ""
             output_labels = set(output_part.replace("...", ""))
-            item["is_full_reduction"] = (
-                "->" in equation and len(output_labels) == 0
-            )
+            item["is_full_reduction"] = "->" in equation and len(output_labels) == 0
 
             # Check for repeated labels in any single input term (e.g. "ii->i")
             inputs_part = equation.split("->")[0]
             input_terms = inputs_part.split(",")
             item["has_repeated_labels"] = any(
-                len(t.replace("...", "")) != len(set(t.replace("...", "")))
-                for t in input_terms
+                len(t.replace("...", "")) != len(set(t.replace("...", ""))) for t in input_terms
             )
 
             # Check for contraction (input labels absent from output)
-            all_input_labels = set(
-                "".join(t.replace("...", "") for t in input_terms)
-            )
+            all_input_labels = set("".join(t.replace("...", "") for t in input_terms))
             item["has_contraction"] = len(all_input_labels - output_labels) > 0
 
             # Output rank (number of explicit output labels, excluding ellipsis)
@@ -195,9 +188,7 @@ class EinsumInputGenerator(OpInputGenerator):
 
             # Whether all inputs share the same set of labels (broadcast/element-wise)
             # vs having disjoint/partially-overlapping labels (contraction/outer product)
-            input_label_sets = [
-                set(t.replace("...", "")) for t in input_terms
-            ]
+            input_label_sets = [set(t.replace("...", "")) for t in input_terms]
             if len(input_label_sets) >= 2:
                 item["inputs_share_all_labels"] = all(
                     s == input_label_sets[0] for s in input_label_sets[1:]
