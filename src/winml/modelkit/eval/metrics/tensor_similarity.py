@@ -37,7 +37,8 @@ def _sqnr_db(ref: np.ndarray, test: np.ndarray) -> float:
         return math.inf
     if signal == 0.0:
         return -math.inf
-    return 10.0 * math.log10(signal / noise)
+    ratio = signal / noise
+    return 10.0 * math.log10(ratio) if ratio else -math.inf
 
 
 def _mse(ref: np.ndarray, test: np.ndarray) -> float:
@@ -55,7 +56,8 @@ def _psnr_db(ref: np.ndarray, mse_val: float) -> float:
     peak = float(np.max(np.abs(ref)))
     if peak == 0.0:
         return -math.inf
-    return 10.0 * math.log10((peak * peak) / mse_val)
+    ratio = (peak * peak) / mse_val
+    return 10.0 * math.log10(ratio) if ratio else -math.inf
 
 
 def _cosine_similarity(ref: np.ndarray, test: np.ndarray) -> float:
@@ -90,8 +92,14 @@ class TensorSimilarityMetric:
     def __init__(self) -> None:
         self._per_sample: dict[str, list[float]] = {m: [] for m in _SCALAR_METRICS}
 
-    def update(self, prediction: np.ndarray, reference: np.ndarray) -> None:
-        """Compute all scalar metrics on one pair and append to per-metric lists."""
+    def update(
+        self,
+        prediction: np.ndarray,
+        reference: np.ndarray,
+        *,
+        cosine_similarity: float | None = None,
+    ) -> None:
+        """Accumulate one pair, reusing its cosine when the caller already measured it."""
         if prediction.shape != reference.shape:
             raise ValueError(
                 f"shape mismatch: prediction {prediction.shape} vs "
@@ -103,7 +111,9 @@ class TensorSimilarityMetric:
         mse_val = _mse(ref, test)
         self._per_sample["sqnr_db"].append(_sqnr_db(ref, test))
         self._per_sample["psnr_db"].append(_psnr_db(ref, mse_val))
-        self._per_sample["cosine_similarity"].append(_cosine_similarity(ref, test))
+        if cosine_similarity is None:
+            cosine_similarity = _cosine_similarity(ref, test)
+        self._per_sample["cosine_similarity"].append(cosine_similarity)
         self._per_sample["mse"].append(mse_val)
         self._per_sample["max_abs_diff"].append(_max_abs_diff(ref, test))
 
@@ -135,3 +145,14 @@ class TensorSimilarityMetric:
         """Clear all accumulated per-sample values."""
         for k in self._per_sample:
             self._per_sample[k] = []
+
+
+def per_output_statistics(
+    metrics: dict[str, TensorSimilarityMetric],
+) -> dict[str, dict[str, float]]:
+    """Arrange each output's measured statistics in the compare report layout."""
+    result: dict[str, dict[str, float]] = {}
+    for output_name, metric in metrics.items():
+        for statistic, value in metric.compute().items():
+            result.setdefault(statistic, {})[output_name] = value
+    return result

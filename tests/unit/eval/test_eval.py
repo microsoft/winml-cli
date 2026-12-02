@@ -61,6 +61,58 @@ class TestPreparePipeline:
 class TestEvaluationConfig:
     """Tests for config and result dataclasses."""
 
+    def test_python_compare_rejects_unknown_input_mode(self):
+        from winml.modelkit.eval import evaluate
+
+        with pytest.raises(ValueError, match=r"input[-_]mode"):
+            evaluate(WinMLEvaluationConfig.from_dict({"mode": "compare", "input_mode": "batch"}))
+
+    @pytest.mark.parametrize(
+        ("field", "value"), [("whole_feed", True), ("cgc_lowering_target", "dml")]
+    )
+    def test_retired_option_is_rejected_in_serialized_config(self, field: str, value: object):
+        with pytest.raises(ValueError, match=field):
+            WinMLEvaluationConfig.from_dict({"mode": "compare", field: value})
+
+    def test_python_whole_input_uses_the_same_report_as_the_cli(self, tmp_path):
+        from winml.modelkit.eval import evaluate
+
+        model = tmp_path / "model.onnx"
+        model.touch()
+        cfg = WinMLEvaluationConfig(
+            mode="compare",
+            input_mode="whole",
+            model_path=str(model),
+            input_data="feed.npz",
+            reference_path=str(model),
+        )
+        receipt = {
+            "mode": "compare",
+            "input_mode": "whole",
+            "dataset": {"samples": 1},
+            "metrics": {"cosine_similarity_min": {"logits": 1.0}},
+            "comparison": {"whole_model": {"cosine_similarity": 1.0}},
+        }
+        with patch("winml.modelkit._tensor_capture.capture_outputs", return_value=receipt) as run:
+            result = evaluate(cfg)
+
+        run.assert_called_once()
+        assert result.num_samples == 1
+        assert result.to_dict() == receipt
+        assert result.metrics == receipt["metrics"]
+        assert cfg.device == "auto"
+
+    def test_python_whole_input_rejects_dataset_before_running(self):
+        from winml.modelkit.eval import evaluate
+
+        cfg = WinMLEvaluationConfig(
+            mode="compare",
+            input_mode="whole",
+            dataset=DatasetConfig(samples=3),
+        )
+        with pytest.raises(ValueError, match="dataset"):
+            evaluate(cfg)
+
     def test_config_roundtrip(self):
         config = WinMLEvaluationConfig(
             model_id="test/model",
@@ -1379,20 +1431,14 @@ class TestEvalCli:
         """When --ep is omitted, ep is read from raw build-config JSON."""
         from winml.modelkit.commands.eval import eval as eval_cmd
 
-        config_file = tmp_path / "build.yaml"
-        config_file.touch()
-
-        raw_cfg = {"compile": {"execution_provider": "dml"}}
+        config_file = tmp_path / "build.json"
+        config_file.write_text('{"compile": {"execution_provider": "dml"}}')
 
         runner = CliRunner()
         with (
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="auto", device="gpu"),
-            ),
-            patch(
-                "winml.modelkit.utils.cli.load_build_config",
-                return_value=(MagicMock(), raw_cfg),
             ),
             patch("winml.modelkit.eval.evaluate") as mock_evaluate,
         ):
@@ -1421,20 +1467,14 @@ class TestEvalCli:
         """Explicit --ep on the CLI must take precedence over build config value."""
         from winml.modelkit.commands.eval import eval as eval_cmd
 
-        config_file = tmp_path / "build.yaml"
-        config_file.touch()
-
-        raw_cfg = {"compile": {"execution_provider": "dml"}}
+        config_file = tmp_path / "build.json"
+        config_file.write_text('{"compile": {"execution_provider": "dml"}}')
 
         runner = CliRunner()
         with (
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="auto", device="npu"),
-            ),
-            patch(
-                "winml.modelkit.utils.cli.load_build_config",
-                return_value=(MagicMock(), raw_cfg),
             ),
             patch("winml.modelkit.eval.evaluate") as mock_evaluate,
         ):

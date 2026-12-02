@@ -35,7 +35,7 @@ measure speed and accuracy.
 | [`compile`](compile.md) | Build | Compile an ONNX model to an EP-specific format for fast runtime loading. |
 | [`build`](build.md) | Build | Run the entire winml-cli pipeline (export → optimize → quantize → compile) in one command. |
 | [`perf`](perf.md) | Measure | Benchmark an ONNX model's latency and throughput on a target device. |
-| [`eval`](eval.md) | Measure | Evaluate ONNX model accuracy on a standard dataset. |
+| [`eval`](eval.md) | Measure | Evaluate task accuracy, compare model outputs, or save the output tensors from a single inference. |
 
 ## Choosing a command
 
@@ -49,6 +49,7 @@ measure speed and accuracy.
 - **I want to run the whole pipeline in one go** → `winml build`
 - **I want to benchmark latency and throughput** → `winml perf`
 - **I want to measure model accuracy** → `winml eval`
+- **I want to compare or save tensors from an exact CPU or GPU inference** → [`winml eval --mode compare --input-mode whole`](eval.md#compare-a-whole-input-archive)
 
 ## Global flags
 

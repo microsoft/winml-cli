@@ -141,7 +141,7 @@ class TensorSimilarityEvaluator:
         import torch
         from tqdm import tqdm
 
-        from .metrics.tensor_similarity import TensorSimilarityMetric
+        from .metrics.tensor_similarity import TensorSimilarityMetric, per_output_statistics
 
         input_names = list(self.model.io_config["input_names"])
         metrics: dict[str, TensorSimilarityMetric] = {}
@@ -183,12 +183,7 @@ class TensorSimilarityEvaluator:
                 sorted(hf_keys),
             )
 
-        # Pivot per-output flat dicts -> {stat_key: {output: value}}.
-        pivoted: dict[str, dict[str, float]] = {}
-        for output_name, metric in metrics.items():
-            for stat_key, value in metric.compute().items():
-                pivoted.setdefault(stat_key, {})[output_name] = value
-        return pivoted
+        return per_output_statistics(metrics)
 
     @staticmethod
     def _inference_model(model: Any, sample: dict[str, Any]) -> dict[str, Any]:
