@@ -21,7 +21,7 @@ $ winml eval [options]
 | `--task` | | `TEXT` | auto-detected | Task name (e.g., `image-classification`). Auto-detected from `--model-id` when not provided. Required when `-m` is an ONNX file and the task cannot be inferred. |
 | `--precision` | | `TEXT` | `auto` | Precision used when building the model from a HuggingFace ID. One of `auto`, `fp32`, `fp16`, `int8`, `int16`, or a mixed `w{x}a{y}` spec (e.g., `w8a16`). `fp16`/`fp32` skip quantization. **Ignored** when `-m` is a pre-built `.onnx` file — the precision is already baked in. |
 | `--device` | | choice | `auto` | Target device. Choices: `auto`, `npu`, `gpu`, `cpu`. `auto` selects the best available device. Combined with `--precision`, this drives the build when `-m` is a HuggingFace ID. |
-| `--device-luid` | | `TEXT` | — | Select a physical adapter within the resolved EP/device pair using its LUID from `winml sys` (`0xHHHHHHHH_0xLLLLLLLL`, case-insensitive). Supported by the `winml-ort` runtime. |
+| `--device-luid` | | `TEXT` | — | Select a physical GPU for `--input-mode whole` or an adapter for `winml-ort` evaluation. Use the `0xHHHHHHHH_0xLLLLLLLL` value from `winml sys`. |
 | `--ep` / `--execution-provider` | | `TEXT` | — | Target ONNX Runtime execution provider when finer control than `--device` is needed. Full names (e.g., `QNNExecutionProvider`, `OpenVINOExecutionProvider`, `VitisAIExecutionProvider`) and aliases (`qnn`, `ov`/`openvino`, `vitis`/`vitisai`) are accepted. |
 | `--shape-config` | | `PATH` | — | JSON shape overrides used while auto-generating a Hugging Face export config, for example `{"height": 480, "width": 480}`. Applies only when `-m` is a HuggingFace ID that eval builds; **ignored for pre-built `.onnx` inputs**. |
 | `--input-specs` | | `PATH` | — | JSON input tensor specs to merge into the Hugging Face export config. Symbolic string dimensions infer dynamic axes. **Ignored for pre-built `.onnx` inputs**. |
@@ -40,18 +40,59 @@ $ winml eval [options]
 | `--streaming / --no-streaming` | | flag | `false` | Stream the dataset from the Hub instead of downloading the full split. Useful for large datasets. |
 | `--column` | | `TEXT` (multiple) | — | Column mapping as `key=value` pairs (e.g., `--column input_column=image`). Can be specified multiple times. |
 | `--label-mapping` | | `PATH` | — | Path to a JSON file mapping dataset label names to the integer class IDs the model emits: `{"label_name": id}`. |
-| `--output` | `-o` | `PATH` | — | Output JSON file path for the evaluation results. |
+| `--output` | `-o` | `PATH` | — | Write the evaluation result to a JSON file. |
 | `--schema` | | flag | `false` | Print the expected dataset schema for the given `--task` and exit. Does not run evaluation. |
-| `--mode` | | `onnx\|compare` | `onnx` | Evaluation mode. `onnx` evaluates the candidate model on a dataset. `compare` runs the candidate and a reference on identical random inputs and reports per-tensor similarity metrics — no dataset required. The reference is the HuggingFace model from `--model-id` by default, or an ONNX file when `--reference` is given. |
-| `--input-data` | | `PATH` | — | Path to a `.npz` file of real input tensors to compare with instead of randomly generated ones (used with `--mode compare`). Keys must match the candidate model's input names. The **leading axis of each array is the sample axis**, so an archive shaped `(N, ...)` yields `N` samples (mean/std/min/max are computed across them); all inputs must share the same `N`. Each run is shaped to the candidate's batch size — a dynamic batch runs one row per sample, a static batch `B` chunks the axis into `N // B` batches (trailing rows are dropped with a warning). Note this differs from `winml perf --input-data`, which runs the **whole archive as a single batch**. |
-| `--reference` | | `TEXT` | — | Reference `.onnx` file to compare against (used with `--mode compare`). `--model-id` and `--task` are not required in this mode. |
-| `--reference-device` | | `cpu\|gpu\|npu\|auto` | `cpu` | Device used for the reference ONNX model. Only valid with `--reference`. |
+| `--mode` | | `onnx` / `compare` | `onnx` | Evaluate a task dataset or compare model output tensors. |
+| `--input-data` | | `PATH` | — | Named NPZ inputs for `compare`. |
+| `--input-mode` | | `samples` / `whole` | `samples` | How `compare` interprets `--input-data`. `samples` splits the leading axis using the model's batch size. `whole` submits the complete NPZ once per model with its original shapes and dtypes. |
+| `--output-data` | | `PATH` | — | Save all named candidate outputs to an NPZ archive. Requires `--input-mode whole`. |
+| `--allow-cpu-fallback` / `--no-allow-cpu-fallback` | | flag | ORT default | With `--input-mode whole`, set the candidate's WinMLCG session fallback policy. |
+| `--reference` | | `TEXT` | — | Compare with a reference ONNX model. With `--input-mode whole`, supply a local ONNX file. ORT runs the reference on CPU by default. |
+| `--reference-device` | | `cpu\|gpu\|npu\|auto` | `cpu` | Device for the reference ONNX model. With `--input-mode whole`, choose an ORT CPU or GPU device. Only valid with `--reference`. |
 | `--reference-device-luid` | | `TEXT` | — | Select a physical adapter for the reference ONNX model using its LUID from `winml sys`. Only valid with `--reference`. |
 | `--reference-ep` | | `TEXT` | — | Explicit execution provider used for the reference ONNX model, for example `dml`. Only valid with `--reference`. |
 
+## Compare a whole input archive
+
+Use `--mode compare --input-mode whole` when the NPZ represents the exact inputs to one inference. Each array must match its graph input's name, dtype and shape. A scalar stays scalar, and a dynamic batch is passed intact. The local candidate runs once. An optional local ONNX reference runs once on the same tensors. Python configuration uses `input_mode="whole"`. A JSON config accepts `"input_mode": "whole"` in its `eval` section.
+
+Supply `--reference` to compute similarity, `--output-data` to save every named candidate output to an NPZ, or both. The JSON receipt goes to stdout and optionally to `-o`. It records output names, the selected backend and, when an NPZ is written, its SHA-256. Use `--overwrite` to replace existing artifacts.
+
+| Candidate | Options following `winml eval --mode compare --input-mode whole` | Model passed with `-m` |
+| --- | --- | --- |
+| ORT CPU | `--runtime winml-ort --device cpu --ep cpu` | Source ONNX and its external weights |
+| ORT DirectML | `--runtime winml-ort --device gpu --ep dml --device-luid <luid>` | Source ONNX |
+| ORT WinMLCG | `--runtime winml-ort --device gpu --ep winmlcg --device-luid <luid>` | Source ONNX |
+| WinML Runtime CGC, online | `--runtime winml-runtime --device gpu --backend cgc --device-luid <luid>` | Source ONNX with concrete shapes supplied by the input archive |
+| WinML Runtime CGC, offline / Importer | Same Runtime options | Precompiled CGC Output IR, matching `<stem>_metadata.json` and referenced weights |
+
+For WinMLCG, `--allow-cpu-fallback` or `--no-allow-cpu-fallback` selects an explicit ORT session policy. ORT receipts record the providers bound to the session. GPU receipts identify the physical adapter. Online Runtime CGC uses the compiler's default target selection. Precompiled Output IR retains the target chosen at compilation.
+
+For CLI-compiled Output IR, retain its original I/O sidecar and `<stem>_compile.json`. The receipt binds the IR and sidecar hashes. For an independently compiled Output IR, the ordered I/O sidecar must bind that IR through `model_sha256`. These bindings map native output slots to logical tensor names.
+
+To save reusable CPU reference tensors, run the following command.
+
+```powershell
+winml eval --mode compare --input-mode whole -m model.onnx --device cpu --ep cpu --input-data inputs.npz --output-data cpu.npz
+```
+
+To compare a GPU candidate with a CPU reference, supply the original ONNX file. This command writes just the comparison report.
+
+```powershell
+winml eval --mode compare --input-mode whole -m model.onnx --device gpu --ep dml --input-data inputs.npz --reference model.onnx -o comparison.json
+```
+
+Add `--output-data dml.npz` to save the GPU tensors from that same inference. To run the reference on a GPU, pass `--reference-device gpu` and an ORT provider such as `--reference-ep dml`. Use `--reference-device-luid` to select its physical GPU independently of the candidate.
+
+With `--input-mode whole`, comparison requires matching output names, shapes and dtypes. A missing output or a non-finite tensor value fails comparison. The JSON report records `"input_mode": "whole"` and `dataset.samples` equals `1`. With a reference, `metrics` uses the usual per-output compare keys for that one invocation, including `cosine_similarity_min` and `mse_mean`. A non-finite metric, such as infinite PSNR for an exact match, is written as JSON `null`. Without a reference, `metrics` is empty.
+
+For benchmarking, `comparison.outputs` contains the cosine for each output and `comparison.whole_model` contains the cosine over all concatenated outputs. If either vector has zero norm, its cosine with the other vector is undefined. The corresponding entry records `cosine_similarity` as `null` and sets `zero_norm` to `reference`, `candidate`, or `both`.
+
+For compatibility with sample-based `compare`, the per-output cosine scores in `metrics` use `1` when both vectors are all zeros and `0` when exactly one vector is all zeros. With one whole input, `cosine_similarity_mean`, `cosine_similarity_min`, and `cosine_similarity_max` each equal that score, and `cosine_similarity_std` is `0`.
+
 ## How it works
 
-`winml eval` loads the model and runs the evaluation pipeline via the internal `evaluate` function, then pulls the requested number of samples from a HuggingFace dataset. By default, Hugging Face model IDs and local checkpoints use the `winml-ort` runtime: they are exported to ONNX and evaluated through WinML. Pre-built CGC MLIR artifacts use `winml-runtime`. With `--runtime pytorch`, the task-resolved PyTorch model and stored dtype are preserved and the same dataset preprocessing, evaluator, and metrics run directly against that model. PyTorch `auto` selects CUDA when available and otherwise CPU; `gpu` requires CUDA. The JSON report identifies the effective runtime as `winml-ort`, `winml-runtime`, or `pytorch`.
+For dataset evaluation, `winml eval` loads the model and runs the evaluation pipeline via the internal `evaluate` function, then pulls the requested number of samples from a HuggingFace dataset. By default, Hugging Face model IDs and local checkpoints use the `winml-ort` runtime: they are exported to ONNX and evaluated through WinML. Pre-built CGC MLIR artifacts use `winml-runtime`. With `--runtime pytorch`, the task-resolved PyTorch model and stored dtype are preserved and the same dataset preprocessing, evaluator, and metrics run directly against that model. PyTorch `auto` selects CUDA when available and otherwise CPU; `gpu` requires CUDA. The JSON report identifies the effective runtime as `winml-ort`, `winml-runtime`, or `pytorch`.
 
 Python callers can pass an existing model directly with `evaluate(config, pytorch_model=model)`. An explicit `config.model_id` selects the tokenizer or processor; otherwise evaluation infers it from `model.config._name_or_path` and reports an error if neither source is available.
 
@@ -93,10 +134,10 @@ Evaluate a BERT model on the MRPC paraphrase task with column remapping:
 $ winml eval -m Intel/bert-base-uncased-mrpc --dataset nyu-mll/glue --dataset-name mrpc --column input_column=sentence1 --column second_input_column=sentence2 --samples 500
 ```
 
-Compare an ONNX candidate against its HuggingFace reference on real input tensors instead of random ones by passing a `.npz` archive whose keys match the candidate's input names. The leading axis of each array is the sample axis, so an archive shaped `(N, ...)` runs `N` samples:
+Compare an ONNX candidate against its Hugging Face reference using an NPZ archive whose keys match the candidate's input names. `--input-mode samples` is the default. A model with a dynamic batch runs one row at a time. A fixed batch groups rows by the model's batch size and drops an incomplete final batch with a warning.
 
 ```bash
-$ winml eval --mode compare -m model.onnx --model-id microsoft/resnet-50 --input-data inputs.npz
+$ winml eval --mode compare --input-mode samples -m model.onnx --model-id microsoft/resnet-50 --input-data inputs.npz
 ```
 
 Compare two ONNX files directly (e.g. an fp32 baseline vs a quantized build), reporting per-output tensor-similarity metrics on identical random inputs — no `--model-id` or dataset needed:
@@ -200,7 +241,7 @@ model-build pipeline from the runtime compilation cache.
 
 ## Common pitfalls
 
-- **ONNX file without `--model-id` fails.** When `-m` is a `.onnx` path, `--model-id` is mandatory. Without it the command cannot resolve the preprocessor or label vocabulary and will exit with a usage error.
+- **Dataset evaluation requires a model ID for a local ONNX.** Supply `--model-id` for preprocessing and label vocabulary. Runs with `--input-mode whole` and direct two-ONNX comparisons use the model's tensor inputs and outputs directly.
 - **The task-default dataset may not match every model.** A default dataset cannot fit every model. Classification and detection models in particular need a dataset whose label space and domain match what the model was trained on — using the default may produce misleadingly low scores, missing-label errors, or a dataset-schema error. Always pass `--dataset` (and `--label-mapping` if needed) when evaluating a model whose label space or domain differs from the task default.
 - **Some dataset requires Hub credentials for gated datasets.** Some datasets (e.g., `imagenet-1k`) require a HuggingFace account with accepted terms of use. Log in with `huggingface-cli login` before running eval on gated data.
 - **`--shuffle` is on by default.** The random 100-sample slice changes between runs unless you pass `--no-shuffle`. Use `--no-shuffle` when comparing two model variants to ensure they see identical samples.
