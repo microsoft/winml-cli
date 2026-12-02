@@ -41,7 +41,7 @@ Then replace the ARM editable install with the wheel built from the same checkou
 
 ```powershell
 cd _envs\arm64
-uv sync
+uv sync --locked
 uv build --wheel --out-dir dist
 $wheel = Get-Item dist\winml_cli-*-win_arm64.whl
 uv pip install --python .venv\Scripts\python.exe --no-index --only-binary :all: --reinstall-package winml-cli $wheel.FullName
@@ -56,5 +56,5 @@ Face model ID for offline export and build, `WINML_LOCAL_GGUF` to a GGUF file
 for generation, and `WINMLCLI_RULES_DIR` to a directory containing
 `OpenVINOExecutionProvider_CPU\*.parquet` for rule-backed analysis. QNN may
 provision its provider on first use. A passing smoke baseline does not mean
-every optional workload passed; inspect the report. Run `uv sync`
+every optional workload passed; inspect the report. Run `uv sync --locked`
 again to restore the editable ARM install.
