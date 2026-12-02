@@ -85,6 +85,8 @@ dependencies = [
   "transformers>=4.57",
   "uvicorn[standard]>=0.42.0",
   "windowsml==2.0.300 ; sys_platform == 'win32'",
+  "winrt-Windows.ApplicationModel ; sys_platform == 'win32'",
+  "winrt-Windows.Management.Deployment ; sys_platform == 'win32'",
 ]
 
 optional-dependencies.audio = [ "soundfile>=0.13" ]

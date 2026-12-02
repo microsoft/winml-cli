@@ -17,8 +17,10 @@ import onnxruntime as ort
 from onnx import helper
 
 from ..ep_path import (
+    _get_catalog,
     _parse_winmlcli_ep_path,
     _resolve_requested_winml_catalog_ep,
+    _winml_warn_once,
     discover_all_eps,
 )
 from ..onnx import get_external_data_files, load_onnx
@@ -52,10 +54,30 @@ def _compilation_entries(
     ]
 
 
+def _compilation_catalog_states() -> dict[str, str] | None:
+    catalog = _get_catalog()
+    if catalog is None:
+        return None
+    try:
+        states: dict[str, str] = {}
+        for provider in catalog.find_all_providers():
+            state = provider.ready_state
+            states[str(provider.name)] = str(getattr(state, "name", state))
+        return states
+    except Exception as error:
+        _winml_warn_once(
+            "compilation-catalog-states",
+            "Could not read compilation EP Catalog states: %s",
+            error,
+        )
+        return None
+
+
 def list_compilation_eps(
     ep_name: str | None = None, *, source: str | None = None
 ) -> list[dict[str, object]]:
     """List implemented compilation EPs and payloads without loading their DLLs."""
+    catalog_states = _compilation_catalog_states()
     rows = []
     for provider in [ep_name] if ep_name is not None else _COMPILATION_EPS:
         entries = _compilation_entries(provider, source, explicit_ep=ep_name is not None)
@@ -63,6 +85,11 @@ def list_compilation_eps(
         row = {
             "provider_name": canonical,
             "device_type": "npu",
+            "catalog_state": (
+                catalog_states.get(canonical, "NotAdvertised")
+                if catalog_states is not None
+                else "Unavailable"
+            ),
             "payload_available": bool(entries),
             "payloads": [
                 {
@@ -90,7 +117,7 @@ def list_compilation_eps(
 
 
 def install_compilation_eps(ep_name: str, *, source: str | None = None) -> list[dict[str, object]]:
-    """Prepare one or all compiler EP payloads without registering or compiling."""
+    """Reuse local compiler payloads or acquire them only through Windows ML Catalog."""
     all_eps = ep_name.casefold() == "all"
     providers = _COMPILATION_EPS if all_eps else (normalize_ep_name(ep_name),)
     if any(provider not in _COMPILATION_EPS for provider in providers):
@@ -123,9 +150,10 @@ def install_compilation_eps(ep_name: str, *, source: str | None = None) -> list[
             result["payload_available"] = bool(entries)
             if not entries:
                 result["error"] = (
-                    "No payload could be prepared for the selected source. "
-                    "Check Catalog availability or provide a compatible payload "
-                    "through WINMLCLI_EP_PATH."
+                    "No compiler payload is available for the selected source. "
+                    "Supply a compatible local payload through WINMLCLI_EP_PATH "
+                    "(select @directory or omit the source pin), or install on a "
+                    "supported host/runtime. Only Windows ML Catalog acquisition is supported."
                 )
         except Exception as error:
             result["status"] = "failed"

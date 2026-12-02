@@ -345,14 +345,18 @@ class TestListMsixEps:
         assert entry.ep_name == "QNNExecutionProvider"
         assert entry.dll_path.is_file()
 
+    @pytest.mark.parametrize(
+        "prefix", ["MicrosoftCorporationII.WinML.", "Microsoft.WinML."]
+    )
     def test_auto_detects_ep_name_from_dll_filename(
         self,
         reset_pkg_manager_cache: None,
         monkeypatch: pytest.MonkeyPatch,
         tmp_path: Path,
+        prefix: str,
     ) -> None:
         # Synthesize an OpenVINO MSIX with the openvino plugin DLL name.
-        family = "MicrosoftCorporationII.WinML.Intel.OpenVINO.EP.1.8_8wekyb3d8bbwe"
+        family = f"{prefix}Intel.OpenVINO.EP.1.8_8wekyb3d8bbwe"
         install_root = tmp_path / family
         ep_dir = install_root / "ExecutionProvider"
         ep_dir.mkdir(parents=True)
@@ -363,6 +367,38 @@ class TestListMsixEps:
         results = _list_msix_eps()
         assert len(results) == 1
         assert results[0].eps == ("OpenVINOExecutionProvider",)
+
+    @pytest.mark.parametrize(
+        "preferred_folder", ["ExecutionProvider", "runtimes\\native", None]
+    )
+    def test_prefers_current_plugin_with_legacy_fallback(
+        self,
+        reset_pkg_manager_cache: None,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        preferred_folder: str | None,
+    ) -> None:
+        family = "WindowsWorkload.EP.AMD.VitisAI.Framework.1.8_8wekyb3d8bbwe"
+        root = tmp_path / family
+        legacy = root / "ExecutionProvider" / "onnxruntime_providers_vitisai.dll"
+        legacy.parent.mkdir(parents=True)
+        legacy.touch()
+        (legacy.parent / "onnxruntime_providers_shared.dll").touch()
+        expected = legacy
+        if preferred_folder is not None:
+            expected = root / preferred_folder / "onnxruntime_vitisai_ep.dll"
+            expected.parent.mkdir(parents=True, exist_ok=True)
+            expected.touch()
+        package = _FakePackage(family, (2, 1000, 81, 0), root)
+        monkeypatch.setattr(_ep, "_get_pkg_manager", lambda: _FakeManager([package]))
+
+        sources = _list_msix_eps()
+
+        assert len(sources) == 1
+        entries = list(sources[0].resolve())
+        assert len(entries) == 1
+        assert entries[0].ep_name == "VitisAIExecutionProvider"
+        assert entries[0].dll_path == expected.resolve()
 
     def test_skips_packages_with_no_recognizable_dll(
         self,

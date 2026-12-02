@@ -75,6 +75,7 @@ def _compile_model(
 @pytest.fixture
 def payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """Supply one discovered payload and mocked native registration operations."""
+    monkeypatch.setattr(offdevice, "_get_catalog", lambda: None)
     provider = "OpenVINOExecutionProvider"
     dll = tmp_path / "onnxruntime_providers_openvino_plugin.dll"
     dll.touch()
@@ -118,8 +119,14 @@ def payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ("scenario", "source", "expected"),
     [
         ("existing", None, "already_available"),
+        ("existing", "directory", "already_available"),
+        ("existing", "pypi", "unavailable"),
+        ("existing", "nuget", "unavailable"),
+        ("existing", "msix", "unavailable"),
+        ("existing", "winml-catalog", "unavailable"),
         ("acquired", None, "acquired"),
         ("unavailable", None, "unavailable"),
+        ("unavailable", "winml-catalog", "unavailable"),
         ("failed", None, "failed"),
         ("stale", None, "unavailable"),
         ("acquired", "directory", "unavailable"),
@@ -149,12 +156,16 @@ def test_installation_prepares_payload_without_registration(
     assert rows[0]["provider_name"] == payload.entry.ep_name
     assert rows[0]["status"] == expected
     assert rows[0]["payload_available"] == (expected in {"already_available", "acquired"})
-    if scenario == "existing" or source in {"directory", "pypi"}:
+    if expected == "already_available" or source not in {None, "winml-catalog"}:
         acquisition.assert_not_called()
     else:
         acquisition.assert_called_once_with(payload.entry.ep_name)
     if scenario == "failed":
         assert "Catalog acquisition failed" in rows[0]["error"]
+    elif expected == "unavailable":
+        assert "No compiler payload is available" in rows[0]["error"]
+        assert "WINMLCLI_EP_PATH" in rows[0]["error"]
+        assert "supported host/runtime" in rows[0]["error"]
     payload.register.assert_not_called()
     payload.unregister.assert_not_called()
     payload.get_devices.assert_not_called()
@@ -538,6 +549,36 @@ def test_inventory_does_not_register_or_probe_devices(payload: SimpleNamespace) 
     assert rows[1]["payload_available"] is False
     assert rows[0]["payloads"][0]["library_path"] == str(payload.entry.dll_path)
     payload.register.assert_not_called()
+    payload.get_devices.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state", ["Ready", "NotReady", "NotAdvertised", "Unavailable", "error"]
+)
+def test_catalog_state_does_not_determine_payload_availability(
+    state: str,
+    payload: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = Mock(spec=["find_all_providers"])
+    catalog.find_all_providers.return_value = []
+    if state in {"Ready", "NotReady"}:
+        provider = Mock(spec=["name", "ready_state"])
+        provider.name = payload.entry.ep_name
+        provider.ready_state = SimpleNamespace(name=state)
+        catalog.find_all_providers.return_value = [provider]
+    elif state == "error":
+        catalog.find_all_providers.side_effect = RuntimeError("Catalog unavailable")
+    monkeypatch.setattr(
+        offdevice, "_get_catalog", lambda: None if state == "Unavailable" else catalog
+    )
+
+    row = list_compilation_eps("openvino")[0]
+
+    assert row["catalog_state"] == ("Unavailable" if state == "error" else state)
+    assert row["payload_available"] is True
+    payload.register.assert_not_called()
+    payload.unregister.assert_not_called()
     payload.get_devices.assert_not_called()
 
 

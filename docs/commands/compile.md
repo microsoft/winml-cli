@@ -110,12 +110,20 @@ for each requested provider. `all` attempts OpenVINO, QNN, and VitisAI even if
 an individual provider cannot be prepared, and exits nonzero if any requested
 payload remains unavailable or fails. Inspect the JSON results for details.
 
-Missing payloads are acquired through Windows ML Catalog only when no source
-is pinned or `@winml-catalog` is selected. External source pins such as
-`@directory` and `@pypi` only reuse matching existing payloads; they never fall
-back to Catalog. Catalog availability depends on the host and runtime. If a
-payload cannot be acquired, provide a compatible vendor payload through
-`WINMLCLI_EP_PATH`.
+Installation first reuses a discovered local payload, including directory
+overrides and installed PyPI, NuGet, MSIX, or Catalog payloads. Missing payloads
+are acquired only through Windows ML Catalog when no source is pinned or
+`@winml-catalog` is selected. Other source pins, including `@directory` and
+`@pypi`, only reuse matching existing payloads; they never fall back to Catalog.
+`@winml-catalog` is Catalog-only and does not reuse payloads from other sources.
+There are no fallback package downloads or CLI-managed compiler caches.
+
+Catalog availability depends on the host and runtime. If neither local reuse
+nor permitted Catalog acquisition yields a payload, installation reports
+`unavailable` and exits nonzero. Supply a compatible local payload through
+`WINMLCLI_EP_PATH` (select `@directory` or omit the source pin), or install on a
+supported host/runtime. Unexpected discovery or Catalog errors report `failed`
+and retain their diagnostics.
 
 Installation does not register EP libraries, resolve physical devices, or
 compile a model. Availability means that a payload DLL exists, not that its
@@ -134,7 +142,12 @@ winml compile --compiler offdevice --ep vitisai --ep-options target=X2 -m quanti
 ```
 
 `--list-eps` reports supported providers and discovered payloads; a supported
-provider may still have no installed payload.
+provider may still have no installed payload. `catalog_state` reports the
+Windows ML Catalog preparation state independently of `payload_available`.
+An installed MSIX payload can be available even when Catalog reports
+`NotReady`; this does not mean that ORT registration is missing.
+`NotAdvertised` means Catalog did not return that provider, and `Unavailable`
+means its state could not be read. Listing does not prepare or register EPs.
 
 | EP | Selector | Expected value |
 |---|---|---|
