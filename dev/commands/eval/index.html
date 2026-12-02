@@ -2130,6 +2130,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#compare-a-whole-input-archive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compare a whole input archive
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-it-works" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2918,6 +2929,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#compare-a-whole-input-archive" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compare a whole input archive
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#how-it-works" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3058,7 +3080,7 @@
 <td></td>
 <td><code>TEXT</code></td>
 <td>—</td>
-<td>Select a physical adapter within the resolved EP/device pair using its LUID from <code>winml sys</code> (<code>0xHHHHHHHH_0xLLLLLLLL</code>, case-insensitive). Supported by the <code>winml-ort</code> runtime.</td>
+<td>Select a physical GPU for <code>--input-mode whole</code> or an adapter for <code>winml-ort</code> evaluation. Use the <code>0xHHHHHHHH_0xLLLLLLLL</code> value from <code>winml sys</code>.</td>
 </tr>
 <tr>
 <td><code>--ep</code> / <code>--execution-provider</code></td>
@@ -3191,7 +3213,7 @@
 <td><code>-o</code></td>
 <td><code>PATH</code></td>
 <td>—</td>
-<td>Output JSON file path for the evaluation results.</td>
+<td>Write the evaluation result to a JSON file.</td>
 </tr>
 <tr>
 <td><code>--schema</code></td>
@@ -3203,30 +3225,51 @@
 <tr>
 <td><code>--mode</code></td>
 <td></td>
-<td><code>onnx\|compare</code></td>
+<td><code>onnx</code> / <code>compare</code></td>
 <td><code>onnx</code></td>
-<td>Evaluation mode. <code>onnx</code> evaluates the candidate model on a dataset. <code>compare</code> runs the candidate and a reference on identical random inputs and reports per-tensor similarity metrics — no dataset required. The reference is the HuggingFace model from <code>--model-id</code> by default, or an ONNX file when <code>--reference</code> is given.</td>
+<td>Evaluate a task dataset or compare model output tensors.</td>
 </tr>
 <tr>
 <td><code>--input-data</code></td>
 <td></td>
 <td><code>PATH</code></td>
 <td>—</td>
-<td>Path to a <code>.npz</code> file of real input tensors to compare with instead of randomly generated ones (used with <code>--mode compare</code>). Keys must match the candidate model's input names. The <strong>leading axis of each array is the sample axis</strong>, so an archive shaped <code>(N, ...)</code> yields <code>N</code> samples (mean/std/min/max are computed across them); all inputs must share the same <code>N</code>. Each run is shaped to the candidate's batch size — a dynamic batch runs one row per sample, a static batch <code>B</code> chunks the axis into <code>N // B</code> batches (trailing rows are dropped with a warning). Note this differs from <code>winml perf --input-data</code>, which runs the <strong>whole archive as a single batch</strong>.</td>
+<td>Named NPZ inputs for <code>compare</code>.</td>
+</tr>
+<tr>
+<td><code>--input-mode</code></td>
+<td></td>
+<td><code>samples</code> / <code>whole</code></td>
+<td><code>samples</code></td>
+<td>How <code>compare</code> interprets <code>--input-data</code>. <code>samples</code> splits the leading axis using the model's batch size. <code>whole</code> submits the complete NPZ once per model with its original shapes and dtypes.</td>
+</tr>
+<tr>
+<td><code>--output-data</code></td>
+<td></td>
+<td><code>PATH</code></td>
+<td>—</td>
+<td>Save all named candidate outputs to an NPZ archive. Requires <code>--input-mode whole</code>.</td>
+</tr>
+<tr>
+<td><code>--allow-cpu-fallback</code> / <code>--no-allow-cpu-fallback</code></td>
+<td></td>
+<td>flag</td>
+<td>ORT default</td>
+<td>With <code>--input-mode whole</code>, set the candidate's WinMLCG session fallback policy.</td>
 </tr>
 <tr>
 <td><code>--reference</code></td>
 <td></td>
 <td><code>TEXT</code></td>
 <td>—</td>
-<td>Reference <code>.onnx</code> file to compare against (used with <code>--mode compare</code>). <code>--model-id</code> and <code>--task</code> are not required in this mode.</td>
+<td>Compare with a reference ONNX model. With <code>--input-mode whole</code>, supply a local ONNX file. ORT runs the reference on CPU by default.</td>
 </tr>
 <tr>
 <td><code>--reference-device</code></td>
 <td></td>
 <td><code>cpu\|gpu\|npu\|auto</code></td>
 <td><code>cpu</code></td>
-<td>Device used for the reference ONNX model. Only valid with <code>--reference</code>.</td>
+<td>Device for the reference ONNX model. With <code>--input-mode whole</code>, choose an ORT CPU or GPU device. Only valid with <code>--reference</code>.</td>
 </tr>
 <tr>
 <td><code>--reference-device-luid</code></td>
@@ -3244,89 +3287,140 @@
 </tr>
 </tbody>
 </table>
+<h2 id="compare-a-whole-input-archive">Compare a whole input archive<a class="headerlink" href="#compare-a-whole-input-archive" title="Permanent link">&para;</a></h2>
+<p>Use <code>--mode compare --input-mode whole</code> when the NPZ represents the exact inputs to one inference. Each array must match its graph input's name, dtype and shape. A scalar stays scalar, and a dynamic batch is passed intact. The local candidate runs once. An optional local ONNX reference runs once on the same tensors. Python configuration uses <code>input_mode="whole"</code>. A JSON config accepts <code>"input_mode": "whole"</code> in its <code>eval</code> section.</p>
+<p>Supply <code>--reference</code> to compute similarity, <code>--output-data</code> to save every named candidate output to an NPZ, or both. The JSON receipt goes to stdout and optionally to <code>-o</code>. It records output names, the selected backend and, when an NPZ is written, its SHA-256. Use <code>--overwrite</code> to replace existing artifacts.</p>
+<table>
+<thead>
+<tr>
+<th>Candidate</th>
+<th>Options following <code>winml eval --mode compare --input-mode whole</code></th>
+<th>Model passed with <code>-m</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ORT CPU</td>
+<td><code>--runtime winml-ort --device cpu --ep cpu</code></td>
+<td>Source ONNX and its external weights</td>
+</tr>
+<tr>
+<td>ORT DirectML</td>
+<td><code>--runtime winml-ort --device gpu --ep dml --device-luid &lt;luid&gt;</code></td>
+<td>Source ONNX</td>
+</tr>
+<tr>
+<td>ORT WinMLCG</td>
+<td><code>--runtime winml-ort --device gpu --ep winmlcg --device-luid &lt;luid&gt;</code></td>
+<td>Source ONNX</td>
+</tr>
+<tr>
+<td>WinML Runtime CGC, online</td>
+<td><code>--runtime winml-runtime --device gpu --backend cgc --device-luid &lt;luid&gt;</code></td>
+<td>Source ONNX with concrete shapes supplied by the input archive</td>
+</tr>
+<tr>
+<td>WinML Runtime CGC, offline / Importer</td>
+<td>Same Runtime options</td>
+<td>Precompiled CGC Output IR, matching <code>&lt;stem&gt;_metadata.json</code> and referenced weights</td>
+</tr>
+</tbody>
+</table>
+<p>For WinMLCG, <code>--allow-cpu-fallback</code> or <code>--no-allow-cpu-fallback</code> selects an explicit ORT session policy. ORT receipts record the providers bound to the session. GPU receipts identify the physical adapter. Online Runtime CGC uses the compiler's default target selection. Precompiled Output IR retains the target chosen at compilation.</p>
+<p>For CLI-compiled Output IR, retain its original I/O sidecar and <code>&lt;stem&gt;_compile.json</code>. The receipt binds the IR and sidecar hashes. For an independently compiled Output IR, the ordered I/O sidecar must bind that IR through <code>model_sha256</code>. These bindings map native output slots to logical tensor names.</p>
+<p>To save reusable CPU reference tensors, run the following command.</p>
+<div class="language-powershell highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">winml</span> <span class="n">eval</span> <span class="p">-</span><span class="n">-mode</span> <span class="nb">compare </span><span class="p">-</span><span class="n">-input-mode</span> <span class="n">whole</span> <span class="n">-m</span> <span class="n">model</span><span class="p">.</span><span class="n">onnx</span> <span class="p">-</span><span class="n">-device</span> <span class="n">cpu</span> <span class="p">-</span><span class="n">-ep</span> <span class="n">cpu</span> <span class="p">-</span><span class="n">-input-data</span> <span class="n">inputs</span><span class="p">.</span><span class="n">npz</span> <span class="p">-</span><span class="n">-output-data</span> <span class="n">cpu</span><span class="p">.</span><span class="n">npz</span>
+</span></code></pre></div>
+<p>To compare a GPU candidate with a CPU reference, supply the original ONNX file. This command writes just the comparison report.</p>
+<div class="language-powershell highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">winml</span> <span class="n">eval</span> <span class="p">-</span><span class="n">-mode</span> <span class="nb">compare </span><span class="p">-</span><span class="n">-input-mode</span> <span class="n">whole</span> <span class="n">-m</span> <span class="n">model</span><span class="p">.</span><span class="n">onnx</span> <span class="p">-</span><span class="n">-device</span> <span class="n">gpu</span> <span class="p">-</span><span class="n">-ep</span> <span class="n">dml</span> <span class="p">-</span><span class="n">-input-data</span> <span class="n">inputs</span><span class="p">.</span><span class="n">npz</span> <span class="p">-</span><span class="n">-reference</span> <span class="n">model</span><span class="p">.</span><span class="n">onnx</span> <span class="n">-o</span> <span class="n">comparison</span><span class="p">.</span><span class="n">json</span>
+</span></code></pre></div>
+<p>Add <code>--output-data dml.npz</code> to save the GPU tensors from that same inference. To run the reference on a GPU, pass <code>--reference-device gpu</code> and an ORT provider such as <code>--reference-ep dml</code>. Use <code>--reference-device-luid</code> to select its physical GPU independently of the candidate.</p>
+<p>With <code>--input-mode whole</code>, comparison requires matching output names, shapes and dtypes. A missing output or a non-finite tensor value fails comparison. The JSON report records <code>"input_mode": "whole"</code> and <code>dataset.samples</code> equals <code>1</code>. With a reference, <code>metrics</code> uses the usual per-output compare keys for that one invocation, including <code>cosine_similarity_min</code> and <code>mse_mean</code>. A non-finite metric, such as infinite PSNR for an exact match, is written as JSON <code>null</code>. Without a reference, <code>metrics</code> is empty.</p>
+<p>For benchmarking, <code>comparison.outputs</code> contains the cosine for each output and <code>comparison.whole_model</code> contains the cosine over all concatenated outputs. If either vector has zero norm, its cosine with the other vector is undefined. The corresponding entry records <code>cosine_similarity</code> as <code>null</code> and sets <code>zero_norm</code> to <code>reference</code>, <code>candidate</code>, or <code>both</code>.</p>
+<p>For compatibility with sample-based <code>compare</code>, the per-output cosine scores in <code>metrics</code> use <code>1</code> when both vectors are all zeros and <code>0</code> when exactly one vector is all zeros. With one whole input, <code>cosine_similarity_mean</code>, <code>cosine_similarity_min</code>, and <code>cosine_similarity_max</code> each equal that score, and <code>cosine_similarity_std</code> is <code>0</code>.</p>
 <h2 id="how-it-works">How it works<a class="headerlink" href="#how-it-works" title="Permanent link">&para;</a></h2>
-<p><code>winml eval</code> loads the model and runs the evaluation pipeline via the internal <code>evaluate</code> function, then pulls the requested number of samples from a HuggingFace dataset. By default, Hugging Face model IDs and local checkpoints use the <code>winml-ort</code> runtime: they are exported to ONNX and evaluated through WinML. Pre-built CGC MLIR artifacts use <code>winml-runtime</code>. With <code>--runtime pytorch</code>, the task-resolved PyTorch model and stored dtype are preserved and the same dataset preprocessing, evaluator, and metrics run directly against that model. PyTorch <code>auto</code> selects CUDA when available and otherwise CPU; <code>gpu</code> requires CUDA. The JSON report identifies the effective runtime as <code>winml-ort</code>, <code>winml-runtime</code>, or <code>pytorch</code>.</p>
+<p>For dataset evaluation, <code>winml eval</code> loads the model and runs the evaluation pipeline via the internal <code>evaluate</code> function, then pulls the requested number of samples from a HuggingFace dataset. By default, Hugging Face model IDs and local checkpoints use the <code>winml-ort</code> runtime: they are exported to ONNX and evaluated through WinML. Pre-built CGC MLIR artifacts use <code>winml-runtime</code>. With <code>--runtime pytorch</code>, the task-resolved PyTorch model and stored dtype are preserved and the same dataset preprocessing, evaluator, and metrics run directly against that model. PyTorch <code>auto</code> selects CUDA when available and otherwise CPU; <code>gpu</code> requires CUDA. The JSON report identifies the effective runtime as <code>winml-ort</code>, <code>winml-runtime</code>, or <code>pytorch</code>.</p>
 <p>Python callers can pass an existing model directly with <code>evaluate(config, pytorch_model=model)</code>. An explicit <code>config.model_id</code> selects the tokenizer or processor; otherwise evaluation infers it from <code>model.config._name_or_path</code> and reports an error if neither source is available.</p>
 <p>PyTorch text-generation evaluation adapts the checkpoint to the existing causal-LM evaluator contract and reports perplexity without ONNX export. Pre-built ONNX files, composite <code>role=path</code> models, GenAI bundles, compare mode, references, and tensor input archives remain on their existing WinML paths. <code>--runtime pytorch</code> rejects those forms, along with ONNX build, export, EP, precision, quantization, optimization, analysis, and cache-related options.</p>
 <h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">&para;</a></h2>
 <p>Evaluate a HuggingFace model using the task-default dataset:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50
 </span></code></pre></div>
 <p>Evaluate the original Hugging Face PyTorch checkpoint on CPU without ONNX export:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--runtime<span class="w"> </span>pytorch<span class="w"> </span>--device<span class="w"> </span>cpu
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--runtime<span class="w"> </span>pytorch<span class="w"> </span>--device<span class="w"> </span>cpu
 </span></code></pre></div>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>Task:     image-classification
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>Dataset:  timm/mini-imagenet (test, 100 samples)
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>Device:   auto
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>Accuracy: 76.00%
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>Results saved to: microsoft_resnet-50_eval.json
+<div class="language-text highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>Task:     image-classification
+</span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>Dataset:  timm/mini-imagenet (test, 100 samples)
+</span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>Device:   auto
+</span><span id="__span-5-4"><a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>
+</span><span id="__span-5-5"><a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>Accuracy: 76.00%
+</span><span id="__span-5-6"><a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a>
+</span><span id="__span-5-7"><a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>Results saved to: microsoft_resnet-50_eval.json
 </span></code></pre></div>
 <p>Evaluate a pre-exported ONNX file, providing the source model ID for preprocessing:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>model.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--dataset<span class="w"> </span>timm/mini-imagenet
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>model.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--dataset<span class="w"> </span>timm/mini-imagenet
 </span></code></pre></div>
 <p>Evaluate a BERT model on the MRPC paraphrase task with column remapping:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>Intel/bert-base-uncased-mrpc<span class="w"> </span>--dataset<span class="w"> </span>nyu-mll/glue<span class="w"> </span>--dataset-name<span class="w"> </span>mrpc<span class="w"> </span>--column<span class="w"> </span><span class="nv">input_column</span><span class="o">=</span>sentence1<span class="w"> </span>--column<span class="w"> </span><span class="nv">second_input_column</span><span class="o">=</span>sentence2<span class="w"> </span>--samples<span class="w"> </span><span class="m">500</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>Intel/bert-base-uncased-mrpc<span class="w"> </span>--dataset<span class="w"> </span>nyu-mll/glue<span class="w"> </span>--dataset-name<span class="w"> </span>mrpc<span class="w"> </span>--column<span class="w"> </span><span class="nv">input_column</span><span class="o">=</span>sentence1<span class="w"> </span>--column<span class="w"> </span><span class="nv">second_input_column</span><span class="o">=</span>sentence2<span class="w"> </span>--samples<span class="w"> </span><span class="m">500</span>
 </span></code></pre></div>
-<p>Compare an ONNX candidate against its HuggingFace reference on real input tensors instead of random ones by passing a <code>.npz</code> archive whose keys match the candidate's input names. The leading axis of each array is the sample axis, so an archive shaped <code>(N, ...)</code> runs <code>N</code> samples:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>model.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--input-data<span class="w"> </span>inputs.npz
+<p>Compare an ONNX candidate against its Hugging Face reference using an NPZ archive whose keys match the candidate's input names. <code>--input-mode samples</code> is the default. A model with a dynamic batch runs one row at a time. A fixed batch groups rows by the model's batch size and drops an incomplete final batch with a warning.</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>--input-mode<span class="w"> </span>samples<span class="w"> </span>-m<span class="w"> </span>model.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--input-data<span class="w"> </span>inputs.npz
 </span></code></pre></div>
 <p>Compare two ONNX files directly (e.g. an fp32 baseline vs a quantized build), reporting per-output tensor-similarity metrics on identical random inputs — no <code>--model-id</code> or dataset needed:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>quantized.onnx<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>quantized.onnx<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
 </span></code></pre></div>
 <p>Compare a candidate running on DML with an ONNX reference running on CPU:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
 </span></code></pre></div>
 <p>Select a specific DML GPU for the candidate using its LUID from <code>winml sys</code>:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="w">    </span>--device-luid<span class="w"> </span>0x00000000_0x00012C8B<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">    </span>--device-luid<span class="w"> </span>0x00000000_0x00012C8B<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx
 </span></code></pre></div>
 <p>The LUID pins only the candidate model. The reference continues to use
 <code>--reference-device</code>, <code>--reference-device-luid</code>, and <code>--reference-ep</code>. If a
 selected adapter cannot initialize, eval fails instead of silently retrying
 that model on CPU.</p>
 <p>Pin the candidate and reference to different physical GPUs:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="w">    </span>--device-luid<span class="w"> </span>0x00000000_0x00012C8B<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="w">    </span>--reference-device<span class="w"> </span>gpu<span class="w"> </span>--reference-ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="w">    </span>--reference-device-luid<span class="w"> </span>0x00000000_0x00015A31
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--mode<span class="w"> </span>compare<span class="w"> </span>-m<span class="w"> </span>candidate.onnx<span class="w"> </span>--device<span class="w"> </span>gpu<span class="w"> </span>--ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="w">    </span>--device-luid<span class="w"> </span>0x00000000_0x00012C8B<span class="w"> </span>--reference<span class="w"> </span>baseline.onnx<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">    </span>--reference-device<span class="w"> </span>gpu<span class="w"> </span>--reference-ep<span class="w"> </span>dml<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="w">    </span>--reference-device-luid<span class="w"> </span>0x00000000_0x00015A31
 </span></code></pre></div>
 <p>Check what dataset columns are expected before running, then remap them to match your dataset:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--schema<span class="w"> </span>--task<span class="w"> </span>text-classification
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>--schema<span class="w"> </span>--task<span class="w"> </span>text-classification
 </span></code></pre></div>
-<div class="language-text highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a>Input schema for text-classification models
-</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>==================================================
-</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>
-</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>--column option schema
-</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>
-</span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>Evaluating needs a dataset with the following columns:
-</span><span id="__span-12-7"><a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>  input_column
-</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>      input text (default: text)
-</span><span id="__span-12-9"><a id="__codelineno-12-9" name="__codelineno-12-9" href="#__codelineno-12-9"></a>  label_column
-</span><span id="__span-12-10"><a id="__codelineno-12-10" name="__codelineno-12-10" href="#__codelineno-12-10"></a>      class label (ClassLabel or integer) (default: label)
-</span><span id="__span-12-11"><a id="__codelineno-12-11" name="__codelineno-12-11" href="#__codelineno-12-11"></a>  second_input_column
-</span><span id="__span-12-12"><a id="__codelineno-12-12" name="__codelineno-12-12" href="#__codelineno-12-12"></a>      second text for sentence-pair tasks (optional) (default: None)
-</span><span id="__span-12-13"><a id="__codelineno-12-13" name="__codelineno-12-13" href="#__codelineno-12-13"></a>
-</span><span id="__span-12-14"><a id="__codelineno-12-14" name="__codelineno-12-14" href="#__codelineno-12-14"></a>Override any default with --column:
-</span><span id="__span-12-15"><a id="__codelineno-12-15" name="__codelineno-12-15" href="#__codelineno-12-15"></a>  --column input_column=&lt;your_text_column&gt;
-</span><span id="__span-12-16"><a id="__codelineno-12-16" name="__codelineno-12-16" href="#__codelineno-12-16"></a>  --column label_column=&lt;your_label_column&gt;
-</span><span id="__span-12-17"><a id="__codelineno-12-17" name="__codelineno-12-17" href="#__codelineno-12-17"></a>  --column second_input_column=&lt;your_pair_column&gt;
+<div class="language-text highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>Input schema for text-classification models
+</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>==================================================
+</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>
+</span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a>--column option schema
+</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a>
+</span><span id="__span-14-6"><a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a>Evaluating needs a dataset with the following columns:
+</span><span id="__span-14-7"><a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a>  input_column
+</span><span id="__span-14-8"><a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a>      input text (default: text)
+</span><span id="__span-14-9"><a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a>  label_column
+</span><span id="__span-14-10"><a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a>      class label (ClassLabel or integer) (default: label)
+</span><span id="__span-14-11"><a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a>  second_input_column
+</span><span id="__span-14-12"><a id="__codelineno-14-12" name="__codelineno-14-12" href="#__codelineno-14-12"></a>      second text for sentence-pair tasks (optional) (default: None)
+</span><span id="__span-14-13"><a id="__codelineno-14-13" name="__codelineno-14-13" href="#__codelineno-14-13"></a>
+</span><span id="__span-14-14"><a id="__codelineno-14-14" name="__codelineno-14-14" href="#__codelineno-14-14"></a>Override any default with --column:
+</span><span id="__span-14-15"><a id="__codelineno-14-15" name="__codelineno-14-15" href="#__codelineno-14-15"></a>  --column input_column=&lt;your_text_column&gt;
+</span><span id="__span-14-16"><a id="__codelineno-14-16" name="__codelineno-14-16" href="#__codelineno-14-16"></a>  --column label_column=&lt;your_label_column&gt;
+</span><span id="__span-14-17"><a id="__codelineno-14-17" name="__codelineno-14-17" href="#__codelineno-14-17"></a>  --column second_input_column=&lt;your_pair_column&gt;
 </span></code></pre></div>
 <p>The GLUE SST-2 dataset uses <code>sentence</code> instead of the default <code>text</code> column, so remap it with a single <code>--column</code> override:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>distilbert/distilbert-base-uncased-finetuned-sst-2-english<span class="w"> </span>--dataset<span class="w"> </span>nyu-mll/glue<span class="w"> </span>--dataset-name<span class="w"> </span>sst2<span class="w"> </span>--column<span class="w"> </span><span class="nv">input_column</span><span class="o">=</span>sentence<span class="w"> </span>--samples<span class="w"> </span><span class="m">500</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>distilbert/distilbert-base-uncased-finetuned-sst-2-english<span class="w"> </span>--dataset<span class="w"> </span>nyu-mll/glue<span class="w"> </span>--dataset-name<span class="w"> </span>sst2<span class="w"> </span>--column<span class="w"> </span><span class="nv">input_column</span><span class="o">=</span>sentence<span class="w"> </span>--samples<span class="w"> </span><span class="m">500</span>
 </span></code></pre></div>
 <p>Evaluate against a custom dataset whose label names differ from the model's class IDs. The <code>--label-mapping</code> flag points to a JSON file whose <strong>keys are the label name strings as they appear in the dataset</strong> and whose <strong>values are the integer class IDs the model emits</strong>. For example, ResNet-50 outputs ImageNet-1k class IDs (<code>0</code>–<code>999</code>), so if your custom dataset uses readable strings like <code>"tabby cat"</code> or <code>"golden retriever"</code>, <code>labels.json</code> translates each dataset label to the corresponding ImageNet ID the model predicts:</p>
-<div class="language-json highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="p">{</span>
-</span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a><span class="w">  </span><span class="nt">"tabby cat"</span><span class="p">:</span><span class="w"> </span><span class="mi">281</span><span class="p">,</span>
-</span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="w">  </span><span class="nt">"Egyptian cat"</span><span class="p">:</span><span class="w"> </span><span class="mi">285</span><span class="p">,</span>
-</span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a><span class="w">  </span><span class="nt">"golden retriever"</span><span class="p">:</span><span class="w"> </span><span class="mi">207</span>
-</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a><span class="p">}</span>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="p">{</span>
+</span><span id="__span-16-2"><a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="w">  </span><span class="nt">"tabby cat"</span><span class="p">:</span><span class="w"> </span><span class="mi">281</span><span class="p">,</span>
+</span><span id="__span-16-3"><a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="w">  </span><span class="nt">"Egyptian cat"</span><span class="p">:</span><span class="w"> </span><span class="mi">285</span><span class="p">,</span>
+</span><span id="__span-16-4"><a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="w">  </span><span class="nt">"golden retriever"</span><span class="p">:</span><span class="w"> </span><span class="mi">207</span>
+</span><span id="__span-16-5"><a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a><span class="p">}</span>
 </span></code></pre></div>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--dataset<span class="w"> </span>my-org/my-pets-dataset<span class="w"> </span>--label-mapping<span class="w"> </span>labels.json<span class="w"> </span>-o<span class="w"> </span>results/resnet_eval.json
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--dataset<span class="w"> </span>my-org/my-pets-dataset<span class="w"> </span>--label-mapping<span class="w"> </span>labels.json<span class="w"> </span>-o<span class="w"> </span>results/resnet_eval.json
 </span></code></pre></div>
 <p>Evaluate a composite model from pre-exported ONNX files. Some tasks (e.g., <code>image-to-text</code>, encoder-decoder, dual-encoder) split the model across multiple ONNX files, one per role. Pass <code>-m</code> once per role as <code>&lt;role&gt;=&lt;path&gt;.onnx</code> and supply <code>--model-id</code> so the preprocessor and tokenizer can be resolved. Run <code>winml eval --schema --task image-to-text</code> to see the expected roles for a task:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span><span class="nv">encoder</span><span class="o">=</span>encoder.onnx<span class="w"> </span>-m<span class="w"> </span><span class="nv">decoder</span><span class="o">=</span>decoder.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/trocr-base-printed
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">eval</span><span class="w"> </span>-m<span class="w"> </span><span class="nv">encoder</span><span class="o">=</span>encoder.onnx<span class="w"> </span>-m<span class="w"> </span><span class="nv">decoder</span><span class="o">=</span>decoder.onnx<span class="w"> </span>--model-id<span class="w"> </span>microsoft/trocr-base-printed
 </span></code></pre></div>
 <h2 id="model-build-cache">Model build cache<a class="headerlink" href="#model-build-cache" title="Permanent link">&para;</a></h2>
 <p>Evaluation reuses persistent model build artifacts by default. Pass
@@ -3341,7 +3435,7 @@ or cache controls on a GenAI bundle produce a warning that distinguishes the
 model-build pipeline from the runtime compilation cache.</p>
 <h2 id="common-pitfalls">Common pitfalls<a class="headerlink" href="#common-pitfalls" title="Permanent link">&para;</a></h2>
 <ul>
-<li><strong>ONNX file without <code>--model-id</code> fails.</strong> When <code>-m</code> is a <code>.onnx</code> path, <code>--model-id</code> is mandatory. Without it the command cannot resolve the preprocessor or label vocabulary and will exit with a usage error.</li>
+<li><strong>Dataset evaluation requires a model ID for a local ONNX.</strong> Supply <code>--model-id</code> for preprocessing and label vocabulary. Runs with <code>--input-mode whole</code> and direct two-ONNX comparisons use the model's tensor inputs and outputs directly.</li>
 <li><strong>The task-default dataset may not match every model.</strong> A default dataset cannot fit every model. Classification and detection models in particular need a dataset whose label space and domain match what the model was trained on — using the default may produce misleadingly low scores, missing-label errors, or a dataset-schema error. Always pass <code>--dataset</code> (and <code>--label-mapping</code> if needed) when evaluating a model whose label space or domain differs from the task default.</li>
 <li><strong>Some dataset requires Hub credentials for gated datasets.</strong> Some datasets (e.g., <code>imagenet-1k</code>) require a HuggingFace account with accepted terms of use. Log in with <code>huggingface-cli login</code> before running eval on gated data.</li>
 <li><strong><code>--shuffle</code> is on by default.</strong> The random 100-sample slice changes between runs unless you pass <code>--no-shuffle</code>. Use <code>--no-shuffle</code> when comparing two model variants to ensure they see identical samples.</li>

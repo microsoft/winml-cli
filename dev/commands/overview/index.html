@@ -3019,7 +3019,7 @@ measure speed and accuracy.</p>
 <tr>
 <td><a href="../eval/"><code>eval</code></a></td>
 <td>Measure</td>
-<td>Evaluate ONNX model accuracy on a standard dataset.</td>
+<td>Evaluate task accuracy, compare model outputs, or save the output tensors from a single inference.</td>
 </tr>
 </tbody>
 </table>
@@ -3035,6 +3035,7 @@ measure speed and accuracy.</p>
 <li><strong>I want to run the whole pipeline in one go</strong> → <code>winml build</code></li>
 <li><strong>I want to benchmark latency and throughput</strong> → <code>winml perf</code></li>
 <li><strong>I want to measure model accuracy</strong> → <code>winml eval</code></li>
+<li><strong>I want to compare or save tensors from an exact CPU or GPU inference</strong> → <a href="../eval/#compare-a-whole-input-archive"><code>winml eval --mode compare --input-mode whole</code></a></li>
 </ul>
 <h2 id="global-flags">Global flags<a class="headerlink" href="#global-flags" title="Permanent link">&para;</a></h2>
 <p><code>-v</code> / <code>--verbose</code>, <code>-q</code> / <code>--quiet</code>, <code>--version</code>, and <code>-h</code> /
