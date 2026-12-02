@@ -27,6 +27,7 @@ from winml.modelkit.compiler import (
     EPConfig,
     WinMLCompileConfig,
     compile_onnx,
+    install_compilation_eps,
     list_compilation_eps,
     list_compilation_targets,
     offdevice,
@@ -111,6 +112,75 @@ def payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         unregister=unregister,
         get_devices=get_devices,
     )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "source", "expected"),
+    [
+        ("existing", None, "already_available"),
+        ("acquired", None, "acquired"),
+        ("unavailable", None, "unavailable"),
+        ("failed", None, "failed"),
+        ("stale", None, "unavailable"),
+        ("acquired", "directory", "unavailable"),
+        ("acquired", "pypi", "unavailable"),
+        ("acquired", "winml-catalog", "acquired"),
+    ],
+)
+def test_installation_prepares_payload_without_registration(
+    scenario: str,
+    source: str | None,
+    expected: str,
+    payload: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if scenario not in {"existing", "stale"}:
+        payload.discovery.return_value = []
+    acquisition = Mock(return_value=[payload.entry] if scenario in {"acquired", "stale"} else [])
+    if scenario == "failed":
+        acquisition.side_effect = RuntimeError("Catalog acquisition failed")
+    if scenario == "stale":
+        payload.entry.dll_path.unlink()
+    monkeypatch.setattr(offdevice, "_resolve_requested_winml_catalog_ep", acquisition)
+
+    rows = install_compilation_eps("openvino", source=source)
+
+    assert len(rows) == 1
+    assert rows[0]["provider_name"] == payload.entry.ep_name
+    assert rows[0]["status"] == expected
+    assert rows[0]["payload_available"] == (expected in {"already_available", "acquired"})
+    if scenario == "existing" or source in {"directory", "pypi"}:
+        acquisition.assert_not_called()
+    else:
+        acquisition.assert_called_once_with(payload.entry.ep_name)
+    if scenario == "failed":
+        assert "Catalog acquisition failed" in rows[0]["error"]
+    payload.register.assert_not_called()
+    payload.unregister.assert_not_called()
+    payload.get_devices.assert_not_called()
+
+
+def test_install_all_continues_after_provider_failure(
+    payload: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    providers = [row["provider_name"] for row in list_compilation_eps()]
+    payload.discovery.return_value = []
+    acquisition = Mock(
+        side_effect=[
+            [payload.entry],
+            RuntimeError("Catalog acquisition failed"),
+            [],
+        ]
+    )
+    monkeypatch.setattr(offdevice, "_resolve_requested_winml_catalog_ep", acquisition)
+
+    rows = install_compilation_eps("all")
+
+    assert [row["provider_name"] for row in rows] == providers
+    assert [row["status"] for row in rows] == ["acquired", "failed", "unavailable"]
+    assert [call.args[0] for call in acquisition.call_args_list] == providers
+    payload.register.assert_not_called()
+    payload.get_devices.assert_not_called()
 
 
 @pytest.mark.parametrize(

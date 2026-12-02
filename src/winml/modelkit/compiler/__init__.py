@@ -47,7 +47,11 @@ from .utils import (
 # triggering the heavy imports at runtime.
 if TYPE_CHECKING:
     from .compiler import Compiler, compile_multiple_onnx, compile_onnx, list_compilers
-    from .offdevice import list_compilation_eps, list_compilation_targets
+    from .offdevice import (
+        install_compilation_eps,
+        list_compilation_eps,
+        list_compilation_targets,
+    )
     from .runtime import compile_cgc_ir
     from .stages.compile import CompileStage
     from .stages.optimize import OptimizeStage
@@ -56,10 +60,15 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str) -> Any:
     """Lazy-load heavy symbols that pull in session/torch to speed up import."""
-    if name in {"list_compilation_eps", "list_compilation_targets"}:
-        from .offdevice import list_compilation_eps, list_compilation_targets
+    if name in {"install_compilation_eps", "list_compilation_eps", "list_compilation_targets"}:
+        from .offdevice import (
+            install_compilation_eps,
+            list_compilation_eps,
+            list_compilation_targets,
+        )
 
         globals().update(
+            install_compilation_eps=install_compilation_eps,
             list_compilation_eps=list_compilation_eps,
             list_compilation_targets=list_compilation_targets,
         )
@@ -118,6 +127,7 @@ __all__ = [
     "compile_multiple_onnx",
     "compile_onnx",
     "get_transforms_for_ep",
+    "install_compilation_eps",
     "list_compilation_eps",
     "list_compilation_targets",
     "list_compilers",

@@ -161,6 +161,89 @@ def compile_backend(monkeypatch: pytest.MonkeyPatch) -> Mock:
     return backend
 
 
+@pytest.mark.parametrize(
+    ("selector", "availability"),
+    [
+        ("openvino", (True,)),
+        ("openvino@directory", (True,)),
+        ("all", (True, True, True)),
+        ("all", (True, False, True)),
+    ],
+)
+def test_installation_reports_results_without_compiling(
+    selector: str,
+    availability: tuple[bool, ...],
+    compile_backend: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    providers = ["openvino", "qnn", "vitisai"] if selector == "all" else ["openvino"]
+    rows = [
+        {
+            "provider_name": normalize_ep_name(provider),
+            "status": "acquired" if available else "unavailable",
+            "payload_available": available,
+        }
+        for provider, available in zip(providers, availability, strict=True)
+    ]
+    installation = Mock(return_value=rows)
+    monkeypatch.setattr(compiler, "install_compilation_eps", installation)
+
+    result = CliRunner().invoke(
+        compile, ["--compiler", "offdevice", "--install-eps", "--ep", selector]
+    )
+
+    assert result.exit_code == (0 if all(availability) else 1), result.output
+    assert json.loads(result.stdout) == rows
+    ep_name, _, source = selector.partition("@")
+    installation.assert_called_once_with(ep_name, source=source or None)
+    compile_backend.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--install-eps"],
+        ["--compiler", "offdevice", "--install-eps"],
+        ["--compiler", "offdevice", "--install-eps", "--ep", "auto"],
+        ["--compiler", "offdevice", "--list-eps", "--ep", "all"],
+    ],
+)
+def test_installation_requires_explicit_mode_and_provider(arguments: list[str]) -> None:
+    result = CliRunner().invoke(compile, arguments)
+    assert result.exit_code == 2, result.output
+    assert "--install-eps" in result.output
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--list-eps"],
+        ["--list-targets"],
+        ["--list"],
+        ["--target-platform", "4000"],
+        ["--ep-options", "device_type=NPU"],
+        ["--overwrite"],
+    ],
+)
+def test_installation_rejects_compilation_and_listing_options(arguments: list[str]) -> None:
+    result = CliRunner().invoke(
+        compile,
+        ["--compiler", "offdevice", "--install-eps", "--ep", "openvino", *arguments],
+    )
+    assert result.exit_code == 2, result.output
+
+
+@pytest.mark.parametrize("option", ["--model", "--output", "--output-dir"])
+def test_installation_rejects_artifact_options(option: str, model_path: Path) -> None:
+    value = model_path.parent if option == "--output-dir" else model_path
+    result = CliRunner().invoke(
+        compile,
+        ["--compiler", "offdevice", "--install-eps", "--ep", "openvino", option, str(value)],
+    )
+    assert result.exit_code == 2, result.output
+    assert option in result.output
+
+
 @pytest.mark.parametrize("output_mode", ["default", "file", "directory"])
 def test_compilation_forwards_virtual_target_source_and_output(
     output_mode: str,

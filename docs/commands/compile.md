@@ -18,12 +18,12 @@ $ winml compile [options]
 
 | Flag | Short | Type | Default | Description |
 |---|---|---|---|---|
-| `--model` | `-m` | path | *(required unless listing)* | Input model. Not required with `--list`, `--list-eps`, or `--list-targets`. |
+| `--model` | `-m` | path | *(required unless listing or installing EPs)* | Input model. Not required with `--list`, `--list-eps`, `--list-targets`, or `--install-eps`. |
 | `--output` | `-o` | path | — | Output file path (e.g., `model_compiled.onnx`). Takes precedence over `--output-dir`. |
 | `--output-dir` | | path | same dir as input | Directory to write compiled output artifacts. |
 | `--device` | `-d` | choice | `auto` | Target device: `auto`, `npu`, `gpu`, or `cpu`. |
 | `--device-luid` | | string | — | Explicit CGC IR mode only: GPU adapter LUID from `winml sys`, in `0xHHHHHHHH_0xLLLLLLLL` form. |
-| `--ep` | | `TEXT` | — | Force a specific execution provider, overriding device-to-provider mapping. Accepts full names (e.g., `QNNExecutionProvider`) or aliases (`qnn`, `dml`, `openvino`, `vitisai`, `migraphx`, `cpu`, `nvtensorrtrtx`). |
+| `--ep` | | `TEXT` | — | Force a specific execution provider, overriding device-to-provider mapping. Accepts full names (e.g., `QNNExecutionProvider`) or aliases (`qnn`, `dml`, `openvino`, `vitisai`, `migraphx`, `cpu`, `nvtensorrtrtx`). `all` is accepted only with `--install-eps`. |
 | `--ep-options` | | `KEY=VALUE` | — | Execution-provider option for the compilation session. Repeat for multiple options; later duplicate keys win. Explicit CLI values override matching `compile.provider_options` keys from `--config`. |
 | `--validate` / `--no-validate` | | flag | `--validate` | Request post-compilation validation. Offdevice always checks artifact integrity and skips target-device inference. |
 | `--compiler` | | choice | `ort` | Backends: `ort`, `ort_session`, `qairt`, `offdevice`, `cgc`. The initial `offdevice` strategy uses ORT ModelCompiler without matching target hardware. `cgc` is inferred for a single `.mlir` input. |
@@ -31,6 +31,7 @@ $ winml compile [options]
 | `--qnn-sdk-root` | | path | `None` | Path to the QNN SDK root directory. |
 | `--embed/--no-embed` | | flag | `false` | Embed the EP context blob inside the ONNX file instead of writing a separate `.bin` file. |
 | `--list` | | flag | `false` | List available compiler backends for the selected device and exit without compiling. |
+| `--install-eps` | | flag | `false` | With `--compiler offdevice --ep <provider\|all>`: prepare compilation EP payloads without compiling. Reuses existing payloads or attempts Windows ML Catalog acquisition. Reports per-provider results as JSON. |
 | `--list-eps` | | flag | `false` | With `--compiler offdevice`: list supported EPs and discovered compiler payloads as JSON. |
 | `--list-targets` | | flag | `false` | With `--compiler offdevice --ep ...`: list advertised deployment platforms as JSON, or report guidance when enumeration is unavailable. |
 | `--help` | `-h` | flag | | Show this message and exit. |
@@ -81,6 +82,48 @@ when serialized with `to_dict()`. Invalid artifacts are never published.
 
 The former `--off-device` and `--target` flags have been replaced by
 `--compiler offdevice` and `--target-platform`, respectively.
+
+### Install, list, and compile
+
+Prepare compiler payloads once, inspect availability, then compile a model later:
+
+```powershell
+# Prepare all supported compilation EP payloads, without compiling.
+winml compile --compiler offdevice --install-eps --ep all
+
+# Inspect which payloads are now available.
+winml compile --compiler offdevice --list-eps
+
+# Inspect OpenVINO's advertised compilation targets.
+winml compile --compiler offdevice --ep openvino --list-targets
+
+# Compile later, replacing <target-id> with an advertised target.
+winml compile --compiler offdevice --ep openvino --target-platform "<target-id>" --model model.onnx
+```
+
+For a single provider, use `--install-eps --ep openvino`, `--ep qnn`, or
+`--ep vitisai` instead of `--ep all`. An explicit selection is required;
+omitting `--ep` does not install every provider.
+
+Installation reports `already_available`, `acquired`, `unavailable`, or `failed`
+for each requested provider. `all` attempts OpenVINO, QNN, and VitisAI even if
+an individual provider cannot be prepared, and exits nonzero if any requested
+payload remains unavailable or fails. Inspect the JSON results for details.
+
+Missing payloads are acquired through Windows ML Catalog only when no source
+is pinned or `@winml-catalog` is selected. External source pins such as
+`@directory` and `@pypi` only reuse matching existing payloads; they never fall
+back to Catalog. Catalog availability depends on the host and runtime. If a
+payload cannot be acquired, provide a compatible vendor payload through
+`WINMLCLI_EP_PATH`.
+
+Installation does not register EP libraries, resolve physical devices, or
+compile a model. Availability means that a payload DLL exists, not that its
+compiler capability has been validated. Actual compilation still verifies
+the virtual NPU or CPU compilation host and manages temporary registration.
+Listing and compilation do not download missing payloads automatically.
+Keep `--install-eps` separate from listing flags, model/output options, and
+deployment-target options.
 
 ```powershell
 winml compile --compiler offdevice --list-eps

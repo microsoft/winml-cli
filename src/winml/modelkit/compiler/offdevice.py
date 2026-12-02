@@ -16,7 +16,11 @@ from uuid import uuid4
 import onnxruntime as ort
 from onnx import helper
 
-from ..ep_path import _parse_winmlcli_ep_path, discover_all_eps
+from ..ep_path import (
+    _parse_winmlcli_ep_path,
+    _resolve_requested_winml_catalog_ep,
+    discover_all_eps,
+)
 from ..onnx import get_external_data_files, load_onnx
 from ..session.ep_registry import _entry_source_tag, _suppress_dll_load_dialogs
 from ..utils.constants import normalize_ep_name
@@ -31,13 +35,14 @@ if TYPE_CHECKING:
 _OPENVINO_EP = "OpenVINOExecutionProvider"
 _QNN_EP = "QNNExecutionProvider"
 _VITISAI_EP = "VitisAIExecutionProvider"
+_COMPILATION_EPS = (_OPENVINO_EP, _QNN_EP, _VITISAI_EP)
 
 
 def _compilation_entries(
     ep_name: str | None, source: str | None, *, explicit_ep: bool = True
 ) -> list[EPEntry]:
     provider = normalize_ep_name(ep_name or _OPENVINO_EP)
-    if provider not in {_OPENVINO_EP, _QNN_EP, _VITISAI_EP}:
+    if provider not in _COMPILATION_EPS:
         raise ValueError("Off-device mode currently supports only OpenVINO, QNN and VitisAI NPU.")
     overrides = _parse_winmlcli_ep_path(provider if explicit_ep else None)
     return [
@@ -52,7 +57,7 @@ def list_compilation_eps(
 ) -> list[dict[str, object]]:
     """List implemented compilation EPs and payloads without loading their DLLs."""
     rows = []
-    for provider in [ep_name] if ep_name is not None else [_OPENVINO_EP, _QNN_EP, _VITISAI_EP]:
+    for provider in [ep_name] if ep_name is not None else _COMPILATION_EPS:
         entries = _compilation_entries(provider, source, explicit_ep=ep_name is not None)
         canonical = normalize_ep_name(provider)
         row = {
@@ -82,6 +87,51 @@ def list_compilation_eps(
             )
         rows.append(row)
     return rows
+
+
+def install_compilation_eps(ep_name: str, *, source: str | None = None) -> list[dict[str, object]]:
+    """Prepare one or all compiler EP payloads without registering or compiling."""
+    all_eps = ep_name.casefold() == "all"
+    providers = _COMPILATION_EPS if all_eps else (normalize_ep_name(ep_name),)
+    if any(provider not in _COMPILATION_EPS for provider in providers):
+        raise ValueError("Off-device mode currently supports only OpenVINO, QNN and VitisAI NPU.")
+
+    results: list[dict[str, object]] = []
+    for provider in providers:
+        result: dict[str, object] = {
+            "provider_name": provider,
+            "status": "unavailable",
+            "payload_available": False,
+        }
+        try:
+            entries = [
+                entry
+                for entry in _compilation_entries(provider, source, explicit_ep=not all_eps)
+                if entry.dll_path.is_file()
+            ]
+            if entries:
+                result["status"] = "already_available"
+            elif source in (None, "winml-catalog"):
+                entries = [
+                    entry
+                    for entry in _resolve_requested_winml_catalog_ep(provider)
+                    if entry.dll_path.is_file()
+                ]
+                if entries:
+                    result["status"] = "acquired"
+
+            result["payload_available"] = bool(entries)
+            if not entries:
+                result["error"] = (
+                    "No payload could be prepared for the selected source. "
+                    "Check Catalog availability or provide a compatible payload "
+                    "through WINMLCLI_EP_PATH."
+                )
+        except Exception as error:
+            result["status"] = "failed"
+            result["error"] = str(error)
+        results.append(result)
+    return results
 
 
 @contextmanager

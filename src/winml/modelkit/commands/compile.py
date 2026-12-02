@@ -62,7 +62,8 @@ def _is_epcontext_compiler(value: str) -> TypeGuard[CompilerName]:
     multiple=True,
     help_text="Input model file. "
     "Repeat -m to compile multiple ONNX models with a shared "
-    "EP context (weight sharing). Required unless listing compilers, EPs, or targets.",
+    "EP context (weight sharing). Required unless listing compilers, EPs, or targets, "
+    "or installing compilation EP payloads.",
 )
 @cli_utils.output_option("Output file path (e.g., model_compiled.onnx)")
 @cli_utils.overwrite_option()
@@ -87,7 +88,7 @@ def _is_epcontext_compiler(value: str) -> TypeGuard[CompilerName]:
     type=EpAtSourceParamType(),
     default=None,
     help="Force specific EP, optionally pinned to a source (e.g. 'openvino@pypi'). "
-    "Overrides device-to-provider mapping.",
+    "Overrides device-to-provider mapping. Use 'all' only with --install-eps.",
 )
 @cli_utils.ep_options_option(
     optional_message="Applied to the compilation session; overrides matching "
@@ -139,6 +140,12 @@ def _is_epcontext_compiler(value: str) -> TypeGuard[CompilerName]:
     "soc_model ID from QAIRT. Requires --compiler offdevice.",
 )
 @click.option(
+    "--install-eps",
+    is_flag=True,
+    help="With --compiler offdevice: prepare the --ep payload, or --ep all, "
+    "without compiling. Missing payloads are acquired through Windows ML Catalog.",
+)
+@click.option(
     "--list-eps",
     is_flag=True,
     help="List implemented off-device compilation EPs and payload availability as JSON.",
@@ -171,6 +178,7 @@ def compile(
     embed: bool,
     list_compilers_flag: bool,
     target: str | None,
+    install_eps: bool,
     list_eps: bool,
     list_targets: bool,
     config_file: Path | None,
@@ -218,6 +226,7 @@ def compile(
             "--embed/--no-embed": cli_utils.is_cli_provided(ctx, "embed"),
             "--list": list_compilers_flag,
             "--target-platform": target is not None,
+            "--install-eps": install_eps,
             "--list-eps": list_eps,
             "--list-targets": list_targets,
             "--config": config_file is not None,
@@ -319,10 +328,14 @@ def compile(
             verbose = int(cc["verbose"])
 
     off_device = compiler == "offdevice"
-    if (list_eps or list_targets) and not off_device:
+    if install_eps and not off_device:
+        raise click.UsageError("--install-eps requires --compiler offdevice.")
+    if install_eps and (list_eps or list_targets):
         raise click.UsageError(
-            "--list-eps and --list-targets require --compiler offdevice."
+            "--install-eps cannot be combined with --list-eps or --list-targets."
         )
+    if (list_eps or list_targets) and not off_device:
+        raise click.UsageError("--list-eps and --list-targets require --compiler offdevice.")
     if list_eps and list_targets:
         raise click.UsageError("--list-eps and --list-targets are mutually exclusive.")
     if target is not None and not off_device:
@@ -346,6 +359,8 @@ def compile(
         raise click.UsageError(
             f"compile.execution_provider must be a string, got {type(ep_name).__name__}"
         )
+    if ep_name is not None and ep_name.casefold() == "all" and not install_eps:
+        raise click.UsageError("--ep all requires --install-eps.")
     if off_device:
         if list_compilers_flag:
             raise click.UsageError("Off-device mode cannot be combined with --list.")
@@ -353,8 +368,7 @@ def compile(
             raise click.UsageError("Off-device mode requires --device npu.")
         if qnn_sdk_root is not None:
             raise click.UsageError(
-                "Off-device mode uses ORT ModelCompiler and does not accept "
-                "--qnn-sdk-root."
+                "Off-device mode uses ORT ModelCompiler and does not accept --qnn-sdk-root."
             )
         is_vitisai = normalize_ep_name(ep_name) == "VitisAIExecutionProvider"
         provider_options = {**config_provider_options, **(cli_provider_options or {})}
@@ -363,18 +377,43 @@ def compile(
             and (
                 list_eps
                 or list_targets
+                or install_eps
                 or not is_vitisai
                 or set(provider_options) - {"target"}
             )
         ):
             raise click.UsageError("Off-device mode does not accept provider options.")
+        if install_eps:
+            incompatible = {
+                "--model": bool(model),
+                "--output": output is not None,
+                "--output-dir": output_dir is not None,
+                "--overwrite": overwrite,
+                "--target-platform": target is not None,
+            }
+            rejected = [name for name, present in incompatible.items() if present]
+            if rejected:
+                raise click.UsageError(f"EP installation does not accept: {', '.join(rejected)}.")
+            if not ep_name or ep_name.casefold() == "auto":
+                raise click.UsageError("--install-eps requires --ep <provider> or --ep all.")
+            from ..compiler import install_compilation_eps
+
+            try:
+                installation = install_compilation_eps(ep_name, source=source_part)
+            except Exception as e:
+                logger.exception("Off-device EP installation failed")
+                raise click.ClickException(f"Off-device EP installation failed: {e}") from e
+            click.echo(json.dumps(installation, indent=2))
+            if any(not row["payload_available"] for row in installation):
+                raise click.ClickException(
+                    "Some requested compilation EP payloads could not be prepared."
+                )
+            return
         if list_eps or list_targets:
             if model:
                 raise click.UsageError("Off-device enumeration does not accept --model.")
             if target is not None:
-                raise click.UsageError(
-                    "Off-device enumeration does not accept --target-platform."
-                )
+                raise click.UsageError("Off-device enumeration does not accept --target-platform.")
             if list_targets and ep_name in {None, "auto"}:
                 raise click.UsageError("--list-targets requires --ep.")
             from ..compiler import list_compilation_eps, list_compilation_targets
