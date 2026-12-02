@@ -17,49 +17,49 @@ Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
 The full development environment uses x64 Python even on Windows on Arm.
 The separate native ARM64 runtime preview uses Python 3.13 and its own dependencies.
 
-From a fresh Windows checkout with Git and uv available, run
-`./scripts/bootstrap.ps1` in PowerShell. It installs the supported x64 interpreter,
-syncs all development dependencies, installs hooks, and checks `winml --help`.
-It stops at the first failed command; rerun it after resolving the reported
-failure. The equivalent individual commands are:
+From a fresh Windows checkout with Git and uv available, run:
 
-```bash
+```powershell
 git clone https://github.com/microsoft/winml-cli.git
 cd winml-cli
-uv python install cpython-3.14-windows-x86_64-none
-uv sync --locked --python cpython-3.14-windows-x86_64-none --all-extras --all-groups
-uv run pre-commit install
+uv sync --locked --all-extras --all-groups
+uv run --no-sync pre-commit install
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
 ```
 
-This installs all dependencies and enables [pre-commit hooks](https://pre-commit.com/) that automatically check license headers, formatting (Ruff), trailing whitespace, and YAML syntax on every commit.
+The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
+uv manages the interpreter and environment; no setup wrapper is required.
 
-The bootstrap checks CLI startup, not model execution or hardware readiness.
-Install the runtime check rules below before tasks that require them, then run
-the pytest scope relevant to your change.
+### Native Windows ARM64 preview
+
+On Windows on Arm, start from the repository root:
+
+```powershell
+cd _envs/arm64
+uv sync
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+The ARM project pin selects native Python 3.13 and its own `.venv`. Run ARM
+commands in `_envs/arm64`; return to the root for x64 development and hooks.
+Both environments coexist. ARM does not include datasets or PyArrow. See the
+[ARM installation guide](docs/getting-started/installation.md#native-windows-arm64-runtime-preview).
+
+CI runs these commands on x64 and ARM64 Windows runners, checks architecture,
+and validates Linux docs dependencies. Startup checks do not certify GPU/NPU
+execution. Install runtime check rules below for tasks that need them.
 
 ### Dependency reproducibility
 
-For native Windows ARM64, run `./scripts/bootstrap.ps1 -Architecture arm64`
-from the repository root. This sets up `_envs/arm64/.venv`, checks the interpreter
-architecture and dependency consistency, and verifies CLI startup. It does not
-install the x64-only development hooks; use the default x64 setup for those.
-The ARM preview has a smaller dependency set and does not include datasets or
-PyArrow. See the [ARM installation guide](docs/getting-started/installation.md#native-windows-arm64-runtime-preview).
-Both environments can coexist. Run subsequent ARM commands from `_envs/arm64`.
+The committed root `uv.lock` records dependencies for Windows development and
+Linux docs. Root setup and CI use `uv sync --locked`. For dependency changes,
+run `uv lock`, review the diff, and commit it with `pyproject.toml`. Record the
+source commit, `uv --version`, and `uv run --no-sync python --version` for diagnosis.
 
-The bootstrap workflow runs on both x64 and native ARM64 Windows runners.
-ARM currently generates its own ignored lockfile, following the ARM project
-policy; CI retains it as an artifact for diagnosis. ARM dependency resolution
-is not yet locked across fresh machines. Startup checks do not certify GPU/NPU
-execution or the full wheel-comparison workloads.
-
-The committed `uv.lock` records dependency versions for Windows development
-and Linux documentation builds. Bootstrap and GitHub CI use `uv sync --locked`
-so stale dependency metadata fails instead of silently changing the lockfile.
-For an intentional dependency change, run `uv lock`, review the diff, and commit
-`pyproject.toml` and `uv.lock` together. Record the source commit, `uv --version`,
-and `uv run --no-sync python --version` when reproducing an issue. Hardware and
-externally acquired runtime check rules remain separate prerequisites.
+ARM retains its existing ignored, generated lockfile; CI uploads it for diagnosis.
+ARM dependency resolution is not locked across fresh machines.
 
 ### Runtime check rules
 

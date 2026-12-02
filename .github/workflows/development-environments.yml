@@ -1,15 +1,15 @@
-name: Development bootstrap
+name: Development environments
 
 on:
   pull_request:
     branches: [main]
     paths:
-      - scripts/bootstrap.ps1
+      - CONTRIBUTING.md
       - pyproject.toml
       - uv.lock
       - .python-version
       - _envs/arm64/**
-      - .github/workflows/bootstrap.yml
+      - .github/workflows/development-environments.yml
   workflow_dispatch:
 
 permissions:
@@ -33,18 +33,38 @@ jobs:
           - architecture: x64
             runner: windows-latest
             lockfile: uv.lock
+            project: .
+            platform: win-amd64
           - architecture: arm64
             runner: windows-11-arm
             lockfile: _envs/arm64/uv.lock
+            project: _envs/arm64
+            platform: win-arm64
     name: bootstrap (${{ matrix.architecture }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Bootstrap a fresh checkout
-        shell: pwsh
-        run: ./scripts/bootstrap.ps1 -Architecture ${{ matrix.architecture }}
+      - name: Install x64 dependencies and hooks
+        if: matrix.architecture == 'x64'
+        run: |
+          uv sync --locked --all-extras --all-groups
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --no-sync pre-commit install
+      - name: Install ARM64 dependencies
+        if: matrix.architecture == 'arm64'
+        working-directory: _envs/arm64
+        run: uv sync
+      - name: Verify interpreter architecture
+        working-directory: ${{ matrix.project }}
+        run: uv run --no-sync python -c "import sysconfig; assert sysconfig.get_platform() == '${{ matrix.platform }}', sysconfig.get_platform()"
+      - name: Check dependency consistency
+        working-directory: ${{ matrix.project }}
+        run: uv pip check --python .venv/Scripts/python.exe
+      - name: Verify CLI startup
+        working-directory: ${{ matrix.project }}
+        run: uv run --no-sync winml --help
       - name: Verify resolved dependencies
         if: matrix.architecture == 'x64'
         run: uv run --no-sync python -m pytest tests/unit/test_uv_lock.py --no-cov -q
