@@ -35,6 +35,27 @@ uv run --no-sync winml --help
 The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
 uv manages the interpreter and environment; no setup wrapper is required.
 
+### Visual Studio Code
+
+Open the repository root after installing the dependencies above. Install the
+recommended Python and Python Debugger extensions. The shared settings default
+to the root `.venv`; if VS Code previously selected another interpreter, use
+**Python: Select Interpreter** and select `.venv/Scripts/python.exe` explicitly.
+
+The Testing panel discovers `tests/cli` by default, avoiding a full-suite scan
+on every save. Refresh tests manually. To work on another module, change the
+local `python.testing.pytestArgs` selection to its exact test directory. Select
+`tests/unit/build` on its own: pytest recursion exclusions hide it when collecting
+an ancestor directory. This default is a focused developer view, not full CI
+coverage. Use **Debug Test** to debug a selected pytest case.
+
+The Run and Debug panel has explicit x64 and native ARM64 CLI entries. Both
+default to subcommand help; edit `args` locally for the workload being debugged.
+The ARM entry requires the separate ARM environment described below and uses
+that project as its working directory. Root test discovery continues to use
+the full x64 development environment. Do not commit machine-specific paths
+or local argument changes to the shared configuration.
+
 ### Native Windows ARM64 preview
 
 On Windows on Arm, start from the repository root:
