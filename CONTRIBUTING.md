@@ -14,18 +14,54 @@ We're always looking for your help to improve the product (bug fixes, new featur
 See the [README](./README.md#getting-started) for prerequisites and installation instructions. Then set up your development environment:
 
 Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
-The CLI no longer supports older Python runtimes. On Windows on Arm, explicitly
-install the x64 interpreter rather than a native Arm64 build.
+The full development environment uses x64 Python even on Windows on Arm.
+The separate native ARM64 runtime preview uses Python 3.13 and its own dependencies.
 
-```bash
+From a fresh Windows checkout with Git and uv available, run:
+
+```powershell
 git clone https://github.com/microsoft/winml-cli.git
 cd winml-cli
-uv python install cpython-3.14-windows-x86_64-none
-uv sync --python cpython-3.14-windows-x86_64-none --all-extras --all-groups
-uv run pre-commit install
+uv sync --locked --all-extras --all-groups
+uv run --no-sync pre-commit install
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
 ```
 
-This installs all dependencies and enables [pre-commit hooks](https://pre-commit.com/) that automatically check license headers, formatting (Ruff), trailing whitespace, and YAML syntax on every commit.
+The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
+uv manages the interpreter and environment; no setup wrapper is required.
+
+### Native Windows ARM64 preview
+
+On Windows on Arm, start from the repository root:
+
+```powershell
+cd _envs/arm64
+uv sync --locked
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+The ARM project pin selects native Python 3.13 and its own `.venv`. Run ARM
+commands in `_envs/arm64`; return to the root for x64 development and hooks.
+Both environments coexist. ARM does not include datasets or PyArrow. See the
+[ARM installation guide](docs/getting-started/installation.md#native-windows-arm64-runtime-preview).
+
+CI runs these commands on x64 and ARM64 Windows runners, checks architecture,
+and validates Linux docs dependencies. Startup checks do not certify GPU/NPU
+execution. Install runtime check rules below for tasks that need them.
+
+### Dependency reproducibility
+
+The committed root `uv.lock` records dependencies for Windows development and
+Linux docs. Root setup and CI use `uv sync --locked`. For dependency changes,
+run `uv lock`, review the diff, and commit it with `pyproject.toml`. Record the
+source commit, `uv --version`, and `uv run --no-sync python --version` for diagnosis.
+
+ARM has a separate committed `_envs/arm64/uv.lock`, using PyPI and the official
+PyTorch CPU index. Run `uv lock` inside `_envs/arm64` when intentionally changing
+ARM dependencies, and commit its project metadata and lockfile together. CI
+enforces `--locked` on both architectures and retains the locks for diagnosis.
 
 ### Runtime check rules
 

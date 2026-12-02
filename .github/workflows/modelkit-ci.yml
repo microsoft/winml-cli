@@ -51,7 +51,7 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
-          cache-dependency-glob: pyproject.toml
+          cache-dependency-glob: uv.lock
 
       - name: Set up Python
         run: uv python install 3.14
@@ -63,7 +63,7 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: uv sync --python 3.14 --all-extras
+        run: uv sync --locked --python 3.14 --all-extras
 
       - name: Run tests (${{ matrix.group }})
         shell: pwsh
