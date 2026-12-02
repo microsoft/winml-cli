@@ -35,6 +35,34 @@ uv run --no-sync winml --help
 The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
 uv manages the interpreter and environment; no setup wrapper is required.
 
+### Package sources on Microsoft-managed machines
+
+External contributors use the default public package sources. Microsoft-managed
+machines that require the internal package proxy should set the override in the
+current PowerShell session before installing packages:
+
+```powershell
+$env:UV_DEFAULT_INDEX = "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+To persist it for new terminals, also run:
+
+```powershell
+setx UV_DEFAULT_INDEX "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+`setx` does not update an already-running terminal or VS Code process. Do not
+override this setting with a command-line public `--default-index` on an internal
+machine. Keep machine-specific sources out of committed project metadata.
+
+The public lockfiles include registry identities and artifact URLs. Changing
+the default index is not a transparent mirror rewrite: `uv sync --locked` may
+reject the changed resolution, and `--frozen` may still download public URLs.
+Do not regenerate or relax the shared lock merely to bypass this restriction.
+If the proxy lacks a locked package/version, request that it be mirrored before
+continuing. The native ARM project also requires the official PyTorch CPU source
+documented in the installation guide.
+
 ### Visual Studio Code
 
 Open the repository root after installing the dependencies above. Install the
