@@ -236,6 +236,8 @@ ONNX_ELEM_TYPE_TO_NUMPY: dict[int, np.dtype] = {
 
 def get_io_config(
     model_path: str | Any,
+    *,
+    include_initializer_inputs: bool = True,
 ) -> dict[str, Any]:
     """Extract I/O configuration from an ONNX model, including value ranges.
 
@@ -244,6 +246,7 @@ def get_io_config(
 
     Args:
         model_path: Path to ONNX model file.
+        include_initializer_inputs: Include graph inputs with initializer defaults.
 
     Returns:
         Dict with:
@@ -273,6 +276,11 @@ def get_io_config(
 
     model = load_onnx(model_path, load_weights=False, validate=False)
 
+    defaults: set[str] = set()
+    if not include_initializer_inputs:
+        defaults.update(value.name for value in model.graph.initializer)
+        defaults.update(value.values.name for value in model.graph.sparse_initializer)
+
     io_config: dict[str, Any] = {
         "input_names": [],
         "input_shapes": [],
@@ -289,6 +297,8 @@ def get_io_config(
         ("output", model.graph.output),
     ]:
         for io in ios:
+            if prefix == "input" and io.name in defaults:
+                continue
             tensor_type = io.type.tensor_type
 
             # Handle sequence types (fallback)

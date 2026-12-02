@@ -178,7 +178,7 @@ def _apply_io_metadata(io_config: dict[str, Any], model_path: Path) -> None:
     metadata_path = cgc_metadata_path(model_path)
     if not metadata_path.is_file():
         return
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
     input_names = [item["name"] for item in metadata.get("inputs", [])]
     output_names = [item["name"] for item in metadata.get("outputs", [])]
     if len(input_names) != len(io_config["input_names"]):
@@ -778,7 +778,12 @@ class WinMLRuntimeSession:
         self._perf_stats: PerfStats | None = None
 
     # -- lifecycle ----------------------------------------------------------
-    def set_input_shapes(self, input_shapes: Mapping[str, Any]) -> None:
+    def set_input_shapes(
+        self,
+        input_shapes: Mapping[str, Any],
+        *,
+        use_initializer_defaults: bool = False,
+    ) -> None:
         """Set validated ONNX dimensions before compiling; never rewrite the model."""
         from ..onnx import get_io_config
 
@@ -787,9 +792,11 @@ class WinMLRuntimeSession:
                 raise ValueError("Input shapes must be configured before Runtime compilation.")
             if self._is_mlir or self._backend != "cgc":
                 raise ValueError("Concrete compilation shapes require source ONNX and backend=cgc.")
-            self._symbolic_dimensions = _symbolic_dimensions_for_inputs(
-                get_io_config(self._model_path), input_shapes
-            )
+            if use_initializer_defaults:
+                io = get_io_config(self._model_path, include_initializer_inputs=False)
+            else:
+                io = get_io_config(self._model_path)
+            self._symbolic_dimensions = _symbolic_dimensions_for_inputs(io, input_shapes)
 
     def _ensure_built(self) -> None:
         """Import the runtime, resolve the target, load and build the pipeline.

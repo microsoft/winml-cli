@@ -302,9 +302,13 @@ class EvalResult:
     # it from the archive). ``None`` means "use ``config.dataset.samples``".
     num_samples: int | None = None
     onnx_path: str | dict[str, str] | None = None
+    # Results for a whole input carry the actual provider binding and any artifact digest.
+    receipt: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
+        if self.receipt is not None:
+            return dict(self.receipt)
         result = {
             **self.config.to_dict(),
             "metrics": self.metrics,
@@ -698,13 +702,58 @@ def _prepare_supplied_pytorch_model(
     )
 
 
+def _evaluate_whole_input(config: WinMLEvaluationConfig, overwrite: bool) -> EvalResult:
+    from .._tensor_capture import capture_outputs
+
+    if not isinstance(config.model_path, str) or not Path(config.model_path).is_file():
+        raise ValueError("--input-mode whole requires a single local model file (-m/--model).")
+    if not config.input_data:
+        raise ValueError("--input-mode whole requires --input-data.")
+    if config.allow_cpu_fallback is not None and not isinstance(config.allow_cpu_fallback, bool):
+        raise ValueError("eval.allow_cpu_fallback must be a boolean.")
+    device = config.device
+    if device == "auto":
+        cpu = config.runtime == "winml-ort" and (config.ep or "cpu").lower() in (
+            "cpu",
+            "cpuexecutionprovider",
+        )
+        device = "cpu" if cpu else "gpu"
+    receipt = capture_outputs(
+        Path(config.model_path),
+        Path(config.input_data),
+        Path(config.output_data) if config.output_data else None,
+        runtime=config.runtime,
+        device=device,
+        ep=config.ep,
+        device_luid=config.device_luid,
+        backend=config.backend,
+        allow_cpu_fallback=config.allow_cpu_fallback,
+        overwrite=overwrite,
+        reference=Path(config.reference_path) if config.reference_path else None,
+        reference_device=config.reference_device,
+        reference_device_luid=config.reference_device_luid,
+        reference_ep=config.reference_ep,
+        report_path=Path(config.output_path) if config.output_path else None,
+    )
+    return EvalResult(
+        config=config,
+        onnx_path=config.model_path,
+        num_samples=1,
+        receipt=receipt,
+        metrics=receipt["metrics"],
+    )
+
+
 def evaluate(
     config: WinMLEvaluationConfig,
     *,
     pytorch_model: nn.Module | None = None,
+    overwrite: bool = False,
 ) -> EvalResult:
     """Run model evaluation.
 
+    Compare with ``input_mode="whole"`` runs each local model once. ``overwrite`` controls whether
+    its NPZ and JSON destinations may replace existing files.
     A supplied ``pytorch_model`` is passed directly to the selected evaluator.
     ``config.model_id`` remains an explicit processor/tokenizer override; when
     omitted, it is inferred from ``pytorch_model.config._name_or_path``.
@@ -715,6 +764,11 @@ def evaluate(
     """
     from ..utils.eval_utils import EVAL_MODES
 
+    config.validate_input_mode_options()
+    if config.input_mode == "whole":
+        if pytorch_model is not None or config.runtime == "pytorch":
+            raise ValueError("--input-mode whole requires a local ONNX or Runtime model.")
+        return _evaluate_whole_input(config, overwrite)
     if config.runtime not in ("winml-ort", "winml-runtime", "pytorch"):
         raise ValueError(
             f"Invalid runtime {config.runtime!r}; expected 'winml-ort', "

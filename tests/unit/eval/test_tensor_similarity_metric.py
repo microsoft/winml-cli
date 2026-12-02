@@ -21,6 +21,21 @@ from winml.modelkit.eval.metrics.tensor_similarity import (
 _STATS = ("mean", "std", "min", "max")
 
 
+def test_whole_input_metrics_with_unrepresentable_decibels():
+    from winml.modelkit._tensor_capture import _compare, _feed_statistics
+
+    reference = {"far": np.array([1e-250]), "normal": np.array([1.0, 0.0])}
+    candidate = {"far": np.array([1e250]), "normal": np.array([1.0, 1.0])}
+    comparison = _compare(reference, candidate)
+    result = _feed_statistics(reference, candidate, comparison["outputs"])
+    assert set(result) == {f"{metric}_{stat}" for metric in _SCALAR_METRICS for stat in _STATS}
+    assert result["psnr_db_mean"]["far"] is None
+    assert result["cosine_similarity_min"]["far"] == 1.0
+    assert comparison["outputs"]["far"]["cosine_similarity"] == 1.0
+    assert result["mse_mean"]["normal"] == 0.5
+    assert result["cosine_similarity_min"]["normal"] == pytest.approx(1 / math.sqrt(2))
+
+
 # ---------------------------------------------------------------------------
 # Per-metric numerical correctness on a single (pred, ref) pair
 # ---------------------------------------------------------------------------
