@@ -14,8 +14,8 @@ We're always looking for your help to improve the product (bug fixes, new featur
 See the [README](./README.md#getting-started) for prerequisites and installation instructions. Then set up your development environment:
 
 Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
-The CLI no longer supports older Python runtimes. On Windows on Arm, explicitly
-install the x64 interpreter rather than a native Arm64 build.
+The full development environment uses x64 Python even on Windows on Arm.
+The separate native ARM64 runtime preview uses Python 3.13 and its own dependencies.
 
 From a fresh Windows checkout with Git and uv available, run
 `./scripts/bootstrap.ps1` in PowerShell. It installs the supported x64 interpreter,
@@ -38,6 +38,20 @@ Install the runtime check rules below before tasks that require them, then run
 the pytest scope relevant to your change.
 
 ### Dependency reproducibility
+
+For native Windows ARM64, run `./scripts/bootstrap.ps1 -Architecture arm64`
+from the repository root. This sets up `_envs/arm64/.venv`, checks the interpreter
+architecture and dependency consistency, and verifies CLI startup. It does not
+install the x64-only development hooks; use the default x64 setup for those.
+The ARM preview has a smaller dependency set and does not include datasets or
+PyArrow. See the [ARM installation guide](docs/getting-started/installation.md#native-windows-arm64-runtime-preview).
+Both environments can coexist. Run subsequent ARM commands from `_envs/arm64`.
+
+The bootstrap workflow runs on both x64 and native ARM64 Windows runners.
+ARM currently generates its own ignored lockfile, following the ARM project
+policy; CI retains it as an artifact for diagnosis. ARM dependency resolution
+is not yet locked across fresh machines. Startup checks do not certify GPU/NPU
+execution or the full wheel-comparison workloads.
 
 The committed `uv.lock` records dependency versions for Windows development
 and Linux documentation builds. Bootstrap and GitHub CI use `uv sync --locked`

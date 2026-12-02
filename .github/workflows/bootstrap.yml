@@ -8,6 +8,7 @@ on:
       - pyproject.toml
       - uv.lock
       - .python-version
+      - _envs/arm64/**
       - .github/workflows/bootstrap.yml
   workflow_dispatch:
 
@@ -25,19 +26,31 @@ jobs:
           python-version: "3.14"
       - run: uv sync --locked --python 3.14 --only-group docs
   bootstrap:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: x64
+            runner: windows-latest
+            lockfile: uv.lock
+          - architecture: arm64
+            runner: windows-11-arm
+            lockfile: _envs/arm64/uv.lock
+    name: bootstrap (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Bootstrap a fresh checkout
         shell: pwsh
-        run: ./scripts/bootstrap.ps1
+        run: ./scripts/bootstrap.ps1 -Architecture ${{ matrix.architecture }}
       - name: Verify resolved dependencies
+        if: matrix.architecture == 'x64'
         run: uv run --no-sync python -m pytest tests/unit/test_uv_lock.py --no-cov -q
       - name: Retain the resolved lockfile
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bootstrap-lock
-          path: uv.lock
+          name: bootstrap-lock-${{ matrix.architecture }}
+          path: ${{ matrix.lockfile }}
           if-no-files-found: error
