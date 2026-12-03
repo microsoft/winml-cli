@@ -269,9 +269,7 @@ class RewritePipe(BasePipe[RewritePipeConfig]):
 
             for group in conflicts:
                 names = [m.skeleton_match_result.pattern.__class__.__name__ for m in group]
-                shared_node_sets = [
-                    set(m.skeleton_match_result.matched_node_keys) for m in group
-                ]
+                shared_node_sets = [set(m.skeleton_match_result.matched_node_keys) for m in group]
                 shared_nodes = sorted(set.intersection(*shared_node_sets))
                 logger.warning(
                     "RewritePipe: conflict detected — %d matches share nodes %s; "

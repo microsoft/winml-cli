@@ -294,9 +294,7 @@ def _build_pattern_matching_summary(
         node_breakdown: list[dict[str, Any]] = []
         for op_type, total_count in sorted(op_counts.items(), key=lambda item: (-item[1], item[0])):
             per_instance_count = (
-                total_count // instances
-                if instances > 0 and total_count % instances == 0
-                else None
+                total_count // instances if instances > 0 and total_count % instances == 0 else None
             )
             node_breakdown.append(
                 {
@@ -432,9 +430,7 @@ def _build_operator_counts_excluding_pattern_nodes(
     """Subtract pattern-matched nodes from operator totals for OP CHECK display."""
     if not matched_node_keys:
         return {
-            str(op_type): int(count)
-            for op_type, count in operator_counts.items()
-            if int(count) > 0
+            str(op_type): int(count) for op_type, count in operator_counts.items() if int(count) > 0
         }
 
     matched_counts_by_op: dict[str, int] = {}
@@ -1323,9 +1319,7 @@ class ONNXStaticAnalyzer:
                 ep_pattern_summary.get("pattern_optimization_hints", []),
             )
             metadata = ep_pattern_summary["summary"]
-            detected_pattern_count.update(
-                ep_pattern_summary["summary"].detected_pattern_count
-            )
+            detected_pattern_count.update(ep_pattern_summary["summary"].detected_pattern_count)
 
             ep_subgraph_patterns = ep_pattern_summary["subgraph_patterns"]
             ep_merge_prep = ep_pattern_summary.get("merge_prep", [])

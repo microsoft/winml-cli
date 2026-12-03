@@ -228,8 +228,7 @@ class Cider:
         n_images = len(ids)
         if n_images < 2:
             raise ValueError(
-                "CIDEr requires at least 2 samples for a well-defined IDF; "
-                f"received {n_images}."
+                f"CIDEr requires at least 2 samples for a well-defined IDF; received {n_images}."
             )
 
         # Unpack predictions and references in a stable order.
@@ -239,8 +238,7 @@ class Cider:
             cand_list = res[sample_id]
             if len(cand_list) != 1:
                 raise ValueError(
-                    f"res[{sample_id!r}] must hold exactly one candidate; "
-                    f"got {len(cand_list)}."
+                    f"res[{sample_id!r}] must hold exactly one candidate; got {len(cand_list)}."
                 )
             predictions.append(cand_list[0])
             references.append(list(gts[sample_id]))
@@ -258,12 +256,9 @@ class Cider:
         sigma = self._sigma
 
         # Stage 1 — tokenize and count n-grams once per sentence.
-        cand_ngrams = [
-            _collect_ngrams(_tokenize(pred), order_max) for pred in predictions
-        ]
+        cand_ngrams = [_collect_ngrams(_tokenize(pred), order_max) for pred in predictions]
         ref_ngrams = [
-            [_collect_ngrams(_tokenize(r), order_max) for r in refs]
-            for refs in references
+            [_collect_ngrams(_tokenize(r), order_max) for r in refs] for refs in references
         ]
 
         # Stage 2 — document frequency over reference images.
@@ -316,10 +311,7 @@ class Cider:
         return "CIDEr"
 
     def __repr__(self) -> str:
-        return (
-            f"{type(self).__name__}(n={self._order_max}, "
-            f"sigma={self._sigma})"
-        )
+        return f"{type(self).__name__}(n={self._order_max}, sigma={self._sigma})"
 
 
 __all__ = ["Cider"]

@@ -12,6 +12,7 @@
 Bare module import passes (the import is lazy). We exercise the actual
 call path to catch the ImportError.
 """
+
 from __future__ import annotations
 
 import importlib

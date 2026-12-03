@@ -46,8 +46,8 @@ import dataclasses
 import functools
 import logging
 import os
-import platform
 import sys
+import sysconfig
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
@@ -295,24 +295,18 @@ def _resolve_arch_key() -> str:
     from :class:`~winml.modelkit.sysinfo.CPU`'s ``architecture`` (WMI's
     ``Win32_Processor.Architecture``): it queries the physical processor
     inventory directly, not the calling process, so it's correct even
-    under x64-on-ARM64 emulation — unlike ``platform.machine()``, which
-    reports "AMD64" for an x64 Python venv on Windows-on-ARM64 even though
-    the machine is ARM64. That's a documented ``onnxruntime-qnn`` footgun
-    ("WoS AMD64 — Python 3.11 installer issue" in the v2.3.0 release
-    notes): picking the amd64 (x64-emulated) QNN DLL over the native
-    arm64ec one causes the QNN HTP EP to hang indefinitely on some SDK
-    versions and run ~1000x slower on others, even though session creation
-    succeeds either way.
+    under x64-on-ARM64 emulation. Keep physical-host discovery separate
+    from the process build so each provider's architecture mapping can
+    select the appropriate DLL.
 
-    Process-own architecture uses ``platform.machine()`` directly — unlike
-    host detection, it's correct for this: it only misreports the *host*
-    under emulation, not itself.
+    Process architecture uses ``sysconfig.get_platform()``. Python 3.14's
+    ``platform.machine()`` reports the native host even under x64 emulation.
 
     Cached (``lru_cache(maxsize=1)``): the host CPU cannot change within a
     process's lifetime, and this is called on every ``PyPISource.resolve()``
     with an ``arch_folder_map``; ``CPU.get_all()`` shells out to PowerShell
     per call, so repeating it per resolve would be wasteful. Tests that
-    monkeypatch ``CPU.get_all``/``platform.machine`` to simulate different
+    monkeypatch ``CPU.get_all``/``sysconfig.get_platform`` to simulate different
     hosts must call ``_resolve_arch_key.cache_clear()`` first, or they'll
     observe a stale result from an earlier test.
     """
@@ -327,7 +321,7 @@ def _resolve_arch_key() -> str:
 
     if not host_is_arm64:
         return "x64_native"
-    is_process_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    is_process_arm64 = sysconfig.get_platform() == "win-arm64"
     return "arm64_native" if is_process_arm64 else "x64_on_arm64"
 
 
@@ -1186,7 +1180,7 @@ class WinMLCatalogSource(EPSource):
             # One bad provider must not abort the others.
             try:
                 yield from self._resolve_provider(provider)
-            except Exception as e:  # noqa: PERF203
+            except Exception as e:
                 _winml_warn_once(
                     f"provider-error:{self.catalog_name}",
                     "WinMLCatalogSource(%s): provider iteration raised %s",
@@ -1206,8 +1200,7 @@ class WinMLCatalogSource(EPSource):
         ready_state = getattr(provider, "ready_state", None)
         if not self.auto_download and not self._is_ready(ready_state):
             logger.debug(
-                "WinMLCatalogSource(%s): provider in state %r; "
-                "skipping (auto_download=False)",
+                "WinMLCatalogSource(%s): provider in state %r; skipping (auto_download=False)",
                 self.catalog_name,
                 ready_state,
             )
@@ -1745,9 +1738,7 @@ def _parse_winmlcli_ep_path(ep_name: str | None = None) -> list[EPSource]:
             ep = EP_CATALOG.ep_for_dll(p.name)
             if ep is None:
                 if p.suffix.casefold() != ".dll":
-                    logger.warning(
-                        "WINMLCLI_EP_PATH entry %r is not a DLL file; skipping", entry
-                    )
+                    logger.warning("WINMLCLI_EP_PATH entry %r is not a DLL file; skipping", entry)
                     continue
                 if ep_name is None:
                     logger.debug(
@@ -1759,15 +1750,11 @@ def _parse_winmlcli_ep_path(ep_name: str | None = None) -> list[EPSource]:
                 ep = ep_name
             logger.debug("WINMLCLI_EP_PATH override: using %s for %s", entry, ep)
             sources.append(
-                DirectorySource(
-                    root=p.parent, dll_patterns={ep: p.name}, literal_filenames=True
-                )
+                DirectorySource(root=p.parent, dll_patterns={ep: p.name}, literal_filenames=True)
             )
             continue
         if not p.is_dir():
-            logger.warning(
-                "WINMLCLI_EP_PATH entry %r is not a directory or file; skipping", entry
-            )
+            logger.warning("WINMLCLI_EP_PATH entry %r is not a directory or file; skipping", entry)
             continue
         logger.debug("WINMLCLI_EP_PATH override: scanning %s", entry)
         for ep in EP_CATALOG.all_eps():

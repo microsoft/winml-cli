@@ -96,6 +96,7 @@ class ImageDataset(BaseTaskDataset):
                 dataset = dataset.shuffle(seed=seed, buffer_size=1000)
             dataset = dataset.take(self._max_samples)
             from datasets import Dataset as ArrowDataset
+
             dataset = ArrowDataset.from_list(list(dataset), features=dataset.features)
         elif self._max_samples is not None:
             max_samples = min(self._max_samples, len(dataset))
@@ -143,11 +144,9 @@ class ImageDataset(BaseTaskDataset):
             # Process single image and add batch dimension
             return dict(processor(example[self._image_col].convert("RGB"), return_tensors="pt"))
 
-        self._dataset = (
-            dataset
-            .map(preprocess_single_sample, remove_columns=[self._image_col])
-            .with_format("torch", output_all_columns=True)
-        )
+        self._dataset = dataset.map(
+            preprocess_single_sample, remove_columns=[self._image_col]
+        ).with_format("torch", output_all_columns=True)
 
         logger.info(f"Dataset initialized with {len(self._dataset)} samples")
 
@@ -221,4 +220,3 @@ class ImageDataset(BaseTaskDataset):
     def label_names(self) -> list[str]:
         """Get class names from ClassLabel feature."""
         return self._label_feature.names if self._label_feature else []
-

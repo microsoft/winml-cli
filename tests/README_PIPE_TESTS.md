@@ -162,17 +162,21 @@ All tests follow these principles:
 def clean_registry() -> Generator[None, None, None]:
     """Clear registry before and after each test for isolation."""
 
+
 @pytest.fixture
 def sample_model() -> onnx.ModelProto:
     """Create a simple ONNX model dynamically using code."""
+
 
 @pytest.fixture
 def graph_capabilities(clean_registry) -> dict:
     """Create sample graph pipe capabilities for testing."""
 
+
 @pytest.fixture
 def fusion_capabilities(clean_registry) -> dict:
     """Create sample fusion pipe capabilities for testing."""
+
 
 @pytest.fixture
 def mock_pipes(clean_registry) -> list[type[BasePipe]]:

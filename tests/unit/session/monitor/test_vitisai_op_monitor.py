@@ -214,8 +214,12 @@ def test_amd_setup_preserves_logging_and_restores_environment(
     monkeypatch.setenv("XRT_INI_PATH", str(source))
     benchmark = PerfBenchmark(
         BenchmarkConfig(
-            model_id="generated.onnx", ep=ep, device="npu",
-            op_tracing="basic", memory=False, output_path=tmp_path / "report.json",
+            model_id="generated.onnx",
+            ep=ep,
+            device="npu",
+            op_tracing="basic",
+            memory=False,
+            output_path=tmp_path / "report.json",
         )
     )
     generated = []
@@ -258,8 +262,11 @@ def test_explicit_amd_rejects_invalid_xrt_configuration(tmp_path, monkeypatch, i
     monkeypatch.setenv("XRT_INI_PATH", str(path))
     benchmark = PerfBenchmark(
         BenchmarkConfig(
-            model_id="generated.onnx", ep="vitisai", device="npu",
-            op_tracing="basic", memory=False,
+            model_id="generated.onnx",
+            ep="vitisai",
+            device="npu",
+            op_tracing="basic",
+            memory=False,
         )
     )
     monkeypatch.setattr(
@@ -301,7 +308,8 @@ def test_benchmark_passes_only_profiling_options_to_model_loader(
     assert "ep_monitor" not in kwargs
     assert kwargs["ep_config"].enable_ep_context is False
     assert kwargs["provider_options"] == {
-        "vitisai_profiling": "1", "cacheDir": str(tmp_path),
+        "vitisai_profiling": "1",
+        "cacheDir": str(tmp_path),
     }
     assert benchmark.config.ep_options["vitisai_profiling"] == "0"
     options = kwargs["session_options"]()

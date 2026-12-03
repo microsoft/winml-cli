@@ -1473,8 +1473,7 @@ class TestIgnoredCacheFlags:
 
         assert result.exit_code == 0, result.output
         assert not any(
-            "ignored for two-ONNX comparisons" in record.getMessage()
-            for record in caplog.records
+            "ignored for two-ONNX comparisons" in record.getMessage() for record in caplog.records
         )
 
     def test_genai_bundle_warns_with_runtime_cache_wording(

@@ -277,14 +277,10 @@ def test_stage_schema_falls_back_to_projection_interface() -> None:
 
     assert _stage_schema(wr, stage) is wrapped
     stage.interface.QueryInterface.assert_called_once_with(interface)
-    wr.ModelSchema.assert_called_once_with(
-        stage.interface.QueryInterface.return_value, stage
-    )
+    wr.ModelSchema.assert_called_once_with(stage.interface.QueryInterface.return_value, stage)
 
 
-def test_persistent_compile_normalizes_dynamic_schema_dimensions(
-    tmp_path, monkeypatch
-) -> None:
+def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monkeypatch) -> None:
     source_schema = Mock()
     source_schema.inputs.return_value = [("float32", (0, 4))]
     source_schema.outputs.return_value = [("float32", (0, 4))]
@@ -299,9 +295,9 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(
         create_options=Mock(return_value=options),
     )
     output = tmp_path / "output.mlir"
-    compiler.compile_to_file.side_effect = lambda _model, path, **_kwargs: Path(
-        path
-    ).write_bytes(b"ML\xefRcompiled")
+    compiler.compile_to_file.side_effect = lambda _model, path, **_kwargs: Path(path).write_bytes(
+        b"ML\xefRcompiled"
+    )
     target = Mock(model_compiler=Mock(return_value=compiler))
     resolved = _ResolvedRuntimeTarget(target, "gpu")
     stage = Mock(schema=Mock(return_value=compiled_schema))
@@ -314,20 +310,18 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(
         Runtime=Mock(return_value=runtime),
         CompiledModelForm=SimpleNamespace(DEVICE_TARGETED="device-targeted"),
     )
-    monkeypatch.setattr(
-        "winml.modelkit.session.runtime_session.import_runtime", lambda: wr
-    )
+    monkeypatch.setattr("winml.modelkit.session.runtime_session.import_runtime", lambda: wr)
     serialize_text = Mock(
-        side_effect=lambda path: path.write_text(
-            "module { cgc.output }", encoding="utf-8"
-        )
+        side_effect=lambda path: path.write_text("module { cgc.output }", encoding="utf-8")
     )
     monkeypatch.setattr(
         "winml.modelkit.session.runtime_session._serialize_mlir_as_text",
         serialize_text,
     )
     session = WinMLRuntimeSession(
-        tmp_path / "input.mlir", backend="cgc", device_luid=1,
+        tmp_path / "input.mlir",
+        backend="cgc",
+        device_luid=1,
     )
     monkeypatch.setattr(session, "_resolve_target", lambda _runtime, _wr: resolved)
 
@@ -335,9 +329,7 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(
 
     assert output.read_text(encoding="utf-8") == "module { cgc.output }"
     assert options.form == "device-targeted"
-    compiler.compile_to_file.assert_called_once_with(
-        source_model, str(output), options=options
-    )
+    compiler.compile_to_file.assert_called_once_with(source_model, str(output), options=options)
     serialize_text.assert_called_once_with(output)
     compiled_schema.close.assert_called_once_with()
     with pytest.raises(click.ClickException):
@@ -366,11 +358,11 @@ def test_inference_loaders_compile_with_defaults(tmp_path, suffix):
     runtime.load_model.side_effect = [source, compiled]
     options = SimpleNamespace(close=Mock())
     compiler = Mock(create_options=Mock(return_value=options))
-    target = _ResolvedRuntimeTarget(
-        SimpleNamespace(model_compiler=lambda: compiler), "gpu"
-    )
+    target = _ResolvedRuntimeTarget(SimpleNamespace(model_compiler=lambda: compiler), "gpu")
     session = WinMLRuntimeSession(
-        tmp_path / f"input{suffix}", backend="cgc", device_luid=1,
+        tmp_path / f"input{suffix}",
+        backend="cgc",
+        device_luid=1,
     )
     try:
         model, ort_schema, has_named_bindings = session._load_on_cgc(runtime, target)
@@ -403,12 +395,8 @@ def test_cgc_loader_closes_source_on_failure(tmp_path, suffix, failure_point):
         compiler.compile_to_file.side_effect = failure
     else:
         runtime.load_model.side_effect = [source, failure]
-    target = _ResolvedRuntimeTarget(
-        SimpleNamespace(model_compiler=lambda: compiler), "gpu"
-    )
-    session = WinMLRuntimeSession(
-        tmp_path / f"input{suffix}", backend="cgc", device_luid=1
-    )
+    target = _ResolvedRuntimeTarget(SimpleNamespace(model_compiler=lambda: compiler), "gpu")
+    session = WinMLRuntimeSession(tmp_path / f"input{suffix}", backend="cgc", device_luid=1)
     try:
         with pytest.raises(RuntimeError, match=f"{failure_point} failed") as raised:
             session._load_on_cgc(runtime, target)
@@ -428,8 +416,11 @@ def test_compile_preserves_options_and_propagates_failure():
     target = _ResolvedRuntimeTarget(SimpleNamespace(model_compiler=lambda: compiler), "gpu")
     with pytest.raises(RuntimeError, match="lowering rejected"):
         _compile_runtime_model(
-            Mock(), target, Path("output.mlir"),
-            symbolic_dimensions={"batch": 2}, compiled_form="device-targeted",
+            Mock(),
+            target,
+            Path("output.mlir"),
+            symbolic_dimensions={"batch": 2},
+            compiled_form="device-targeted",
         )
     assert options.symbolic_dimensions == {"batch": 2}
     assert options.form == "device-targeted"
@@ -608,9 +599,7 @@ def timed_runtime(monkeypatch, mlir_target):
     runtime = _Runtime(stage, pipeline)
     wr = SimpleNamespace(Runtime=lambda: runtime, NotSupportedError=_NotSupportedError)
     monkeypatch.setattr("winml.modelkit.session.runtime_session.import_runtime", lambda: wr)
-    monkeypatch.setattr(
-        stage, "output", lambda index: _Tensor(np.negative(stage.bound[index]))
-    )
+    monkeypatch.setattr(stage, "output", lambda index: _Tensor(np.negative(stage.bound[index])))
     session = WinMLRuntimeSession("model.mlir", ep_device=mlir_target[0], backend="cgc")
     clock = SimpleNamespace(value=0.0, reads=[])
     calls = []
@@ -642,9 +631,7 @@ def timed_runtime(monkeypatch, mlir_target):
         clock.reads.append(clock.value)
         return clock.value
 
-    monkeypatch.setattr(
-        "winml.modelkit.session.stats.time", SimpleNamespace(perf_counter=timer)
-    )
+    monkeypatch.setattr("winml.modelkit.session.stats.time", SimpleNamespace(perf_counter=timer))
     try:
         yield session, clock, calls, durations, phases
     finally:
@@ -673,9 +660,7 @@ def test_perf_times_feed_infer_fetch(timed_runtime):
     assert session.perf_stats is None
 
 
-@pytest.mark.parametrize(
-    "failure", ["prepare", "bind", "request", "execute", "fetch", "numpy"]
-)
+@pytest.mark.parametrize("failure", ["prepare", "bind", "request", "execute", "fetch", "numpy"])
 def test_perf_records_only_successful_feed_infer_fetch_calls(timed_runtime, monkeypatch, failure):
     session, _clock, _calls, _durations, phases = timed_runtime
     values = np.random.default_rng(42).standard_normal((2, 3, 8, 8)).astype(np.float32)
@@ -775,7 +760,9 @@ def test_host_buffers_preserve_outputs_and_time_complete_run(host_runtime, stati
     bias = rng.normal(size=()).astype(np.float32)
     bound_count = 3 if static_only else 2
     expected_ms = 1000 * (
-        bound_count * durations["allocate"] + durations["batch_bind"] + durations["execute"]
+        bound_count * durations["allocate"]
+        + durations["batch_bind"]
+        + durations["execute"]
         + (0 if static_only else sum(durations[phase] for phase in ("request", "fetch", "numpy")))
     )
     with session.perf(warmup=1) as ctx:
@@ -1333,9 +1320,9 @@ def test_perf_rejects_monitor_without_loading_runtime() -> None:
 
 @pytest.fixture(autouse=True)
 def mock_input_ir_classification(monkeypatch):
-    monkeypatch.setattr('winml.modelkit.export.cgc.ir.is_output_ir', lambda path: False)
+    monkeypatch.setattr("winml.modelkit.export.cgc.ir.is_output_ir", lambda path: False)
     monkeypatch.setattr(
-        'winml.modelkit.session.runtime_session._cgc_external_weight_options', lambda path: {}
+        "winml.modelkit.session.runtime_session._cgc_external_weight_options", lambda path: {}
     )
 
 
@@ -1361,7 +1348,8 @@ def test_cgc_external_weights_use_tensor_ranges_and_share_file_mapping(tmp_path,
     module.external_tensors.return_value = tensors
     monkeypatch.setattr("winml.modelkit.export.cgc.create_foundry_compiler", lambda: compiler)
     monkeypatch.setitem(
-        sys.modules, "_foundry",
+        sys.modules,
+        "_foundry",
         SimpleNamespace(SerializationFormat=SimpleNamespace(TEXT=0, BYTECODE=1)),
     )
 
@@ -1375,16 +1363,18 @@ def test_cgc_external_weights_use_tensor_ranges_and_share_file_mapping(tmp_path,
 
 
 def test_output_ir_load_bypasses_compiler_and_transfers_ownership(monkeypatch):
-    monkeypatch.setattr('winml.modelkit.export.cgc.ir.is_output_ir', lambda path: True)
+    monkeypatch.setattr("winml.modelkit.export.cgc.ir.is_output_ir", lambda path: True)
     source = Mock()
     runtime = Mock(load_model=Mock(return_value=source))
     compiler = Mock()
     target = _ResolvedRuntimeTarget(
         execution_target=SimpleNamespace(model_compiler=lambda: compiler),
-        device_class='gpu',
+        device_class="gpu",
     )
     session = WinMLRuntimeSession(
-        'compiled.mlir', backend='cgc', ep_device=_mlir_ep_device(),
+        "compiled.mlir",
+        backend="cgc",
+        ep_device=_mlir_ep_device(),
     )
     try:
         model, ort_schema, named = session._load_on_cgc(runtime, target)

@@ -104,18 +104,30 @@ def _make_evaluator(class_names=None):
 
     from winml.modelkit.eval import DatasetConfig, WinMLEvaluationConfig
 
-    class_names = class_names or ["airplane", "automobile", "bird", "cat", "deer",
-                                   "dog", "frog", "horse", "ship", "truck"]
+    class_names = class_names or [
+        "airplane",
+        "automobile",
+        "bird",
+        "cat",
+        "deer",
+        "dog",
+        "frog",
+        "horse",
+        "ship",
+        "truck",
+    ]
 
-    features = Features({
-        "image": Image(),
-        "label": ClassLabel(names=class_names),
-    })
+    features = Features(
+        {
+            "image": Image(),
+            "label": ClassLabel(names=class_names),
+        }
+    )
 
     # Build a small mock dataset with 4 samples
     from PIL import Image as PILImage
-    images = [PILImage.new("RGB", (32, 32), color=(i * 25, i * 25, i * 25))
-              for i in range(4)]
+
+    images = [PILImage.new("RGB", (32, 32), color=(i * 25, i * 25, i * 25)) for i in range(4)]
     mock_ds = Dataset.from_dict(
         {"image": images, "label": [0, 1, 2, 3]},
         features=features,
@@ -132,12 +144,17 @@ def _make_evaluator(class_names=None):
         model_id="openai/clip-vit-base-patch32",
         task="zero-shot-image-classification",
         dataset=DatasetConfig(
-            path="uoft-cs/cifar10", split="test", samples=4, shuffle=False,
+            path="uoft-cs/cifar10",
+            split="test",
+            samples=4,
+            shuffle=False,
         ),
     )
 
-    with patch("datasets.load_dataset", return_value=mock_ds), \
-         patch("transformers.pipeline", return_value=mock_pipe):
+    with (
+        patch("datasets.load_dataset", return_value=mock_ds),
+        patch("transformers.pipeline", return_value=mock_pipe),
+    ):
         ev = WinMLZeroShotImageClassificationEvaluator(config, model)
 
     return ev, mock_pipe

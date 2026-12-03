@@ -2,6 +2,10 @@
 
 We're always looking for your help to improve the product (bug fixes, new features, documentation, etc).
 
+Agent-assisted contributions follow [AGENTS.md](AGENTS.md), with additional
+[test instructions](tests/AGENTS.md) for changes under `tests/`. Tools that do not
+discover AGENTS.md automatically should load these files explicitly.
+
 ## Contribute a code change
 
 * Start by reading the project [README](./README.md) to understand the scope and goals of WinML CLI.
@@ -13,14 +17,134 @@ We're always looking for your help to improve the product (bug fixes, new featur
 
 See the [README](./README.md#getting-started) for prerequisites and installation instructions. Then set up your development environment:
 
-```bash
+Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
+The full development environment uses x64 Python even on Windows on Arm.
+The separate native ARM64 runtime preview uses Python 3.13 and its own dependencies.
+
+From a fresh Windows checkout with Git and uv available, run:
+
+```powershell
 git clone https://github.com/microsoft/winml-cli.git
 cd winml-cli
-uv sync
-uv run pre-commit install
+uv sync --locked --all-extras --all-groups
+uv run --no-sync pre-commit install
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
 ```
 
-This installs all dependencies and enables [pre-commit hooks](https://pre-commit.com/) that automatically check license headers, formatting (Ruff), trailing whitespace, and YAML syntax on every commit.
+The root `.python-version` selects x64 Python 3.14 even on Windows on Arm.
+uv manages the interpreter and environment; no setup wrapper is required.
+
+### Package sources on Microsoft-managed machines
+
+External contributors use the default public package sources. Microsoft-managed
+machines that require the internal package proxy should set the override in the
+current PowerShell session before installing packages:
+
+```powershell
+$env:UV_DEFAULT_INDEX = "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+To persist it for new terminals, also run:
+
+```powershell
+setx UV_DEFAULT_INDEX "https://packagefeedproxy.microsoft.io/pypi/simple"
+```
+
+`setx` does not update an already-running terminal or VS Code process. Do not
+override this setting with a command-line public `--default-index` on an internal
+machine. Keep machine-specific sources out of committed project metadata.
+
+The public lockfiles include registry identities and artifact URLs. Changing
+the default index is not a transparent mirror rewrite: `uv sync --locked` may
+reject the changed resolution, and `--frozen` may still download public URLs.
+Do not regenerate or relax the shared lock merely to bypass this restriction.
+Instead, export the committed versions and hashes, then install those exact
+artifacts through the configured proxy. From the repository root, for x64:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r temp/proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync pre-commit install
+uv run --no-sync winml --help
+```
+
+For native ARM64, start at the repository root and use its separate project:
+
+```powershell
+New-Item -ItemType Directory -Force temp | Out-Null
+cd _envs/arm64
+uv venv --allow-existing
+uv export --frozen --all-extras --all-groups --no-emit-project -o ../../temp/arm-proxy-requirements.txt
+uv pip install --python .venv/Scripts/python.exe --require-hashes --no-deps -r ../../temp/arm-proxy-requirements.txt --find-links https://download-r2.pytorch.org/whl/cpu/torch/ --find-links https://download-r2.pytorch.org/whl/cpu/torchvision/
+uv pip install --python .venv/Scripts/python.exe --no-deps -e .
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+Stop if any command fails. Use `uv run --no-sync` for subsequent commands so uv
+does not try to resolve a new proxy-specific lock. Frozen export uses the current
+lock as-is; dependency maintainers must validate metadata/lock freshness against
+the public index in CI. The editable install has separate build dependencies;
+it does not re-resolve the locked runtime dependencies. If a locked version is
+missing from the proxy, request mirroring instead of disabling hash checks.
+
+### Visual Studio Code
+
+Open the repository root after installing the dependencies above. Install the
+recommended Python and Python Debugger extensions. The shared settings default
+to the root `.venv`; if VS Code previously selected another interpreter, use
+**Python: Select Interpreter** and select `.venv/Scripts/python.exe` explicitly.
+
+The Testing panel discovers `tests/cli` by default, avoiding a full-suite scan
+on every save. Refresh tests manually. To work on another module, change the
+local `python.testing.pytestArgs` selection to its exact test directory. Select
+`tests/unit/build` on its own: pytest recursion exclusions hide it when collecting
+an ancestor directory. This default is a focused developer view, not full CI
+coverage. Use **Debug Test** to debug a selected pytest case.
+
+The Run and Debug panel has explicit x64 and native ARM64 CLI entries. Both
+default to subcommand help; edit `args` locally for the workload being debugged.
+The ARM entry requires the separate ARM environment described below and uses
+that project as its working directory. Root test discovery continues to use
+the full x64 development environment. Do not commit machine-specific paths
+or local argument changes to the shared configuration.
+
+### Native Windows ARM64 preview
+
+On Windows on Arm, start from the repository root:
+
+```powershell
+cd _envs/arm64
+uv sync --locked
+uv pip check --python .venv/Scripts/python.exe
+uv run --no-sync winml --help
+```
+
+The ARM project pin selects native Python 3.13 and its own `.venv`. Run ARM
+commands in `_envs/arm64`; return to the root for x64 development and hooks.
+Both environments coexist. ARM does not include datasets or PyArrow. See the
+[ARM installation guide](docs/getting-started/installation.md#native-windows-arm64-runtime-preview).
+
+CI runs these commands on x64 and ARM64 Windows runners, checks architecture,
+and validates Linux docs dependencies. Startup checks do not certify GPU/NPU
+execution. Install runtime check rules below for tasks that need them.
+
+### Dependency reproducibility
+
+The committed root `uv.lock` records dependencies for Windows development and
+Linux docs. Root setup and CI use `uv sync --locked`. For dependency changes,
+run `uv lock`, review the diff, and commit it with `pyproject.toml`. Record the
+source commit, `uv --version`, and `uv run --no-sync python --version` for diagnosis.
+
+ARM has a separate committed `_envs/arm64/uv.lock`, using PyPI and the official
+PyTorch CPU index. Run `uv lock` inside `_envs/arm64` when intentionally changing
+ARM dependencies, and commit its project metadata and lockfile together. CI
+enforces `--locked` on both architectures and retains the locks for diagnosis.
 
 ### Runtime check rules
 
@@ -50,13 +174,25 @@ Before submitting a pull request, please ensure:
 ```bash
 uv run ruff check src/ tests/
 uv run ruff format src/ tests/
-uv run mypy src/
+uv run mypy -p winml.modelkit
 uv run pytest tests/
 ```
 
 ### Testing
 
 New code *must* be accompanied by unit tests. Code coverage should aim at maintaining over 80% coverage.
+
+For a comprehensive local test inventory, run `tests/unit/build` separately:
+the existing recursion exclusions hide that directory, and combining an ancestor
+path with this explicit path does not restore its collection. Include the
+skill tests as well. E2E tests are opt-in and require the corresponding models,
+datasets, execution providers, and hardware; a default test run does not certify
+every provider. See the [pytest guide](docs/pytest-best-practices.md) for markers.
+
+```bash
+uv run pytest tests/ skills/adding-model-support/tests/ skills/auto-optimize/tests/
+uv run pytest tests/unit/build/
+```
 
 ### License header
 

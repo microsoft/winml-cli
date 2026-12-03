@@ -155,16 +155,22 @@ class TestExportCLIInterface:
         elif config_flag == "both":
             build_path = tmp_path / "build.json"
             build_path.write_text(json.dumps({"export": settings}))
-            config_path.write_text(json.dumps({
-                "options": {"topo_sort_nodes": True, "update-opset": True},
-            }))
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "options": {"topo_sort_nodes": True, "update-opset": True},
+                    }
+                )
+            )
             args += ["-c", str(build_path), "--export-config", str(config_path)]
         else:
             args += [config_flag, str(config_path)]
         if override:
             args += [
-                "--cgc-options", "external-weights=true",
-                "--cgc-options", "external-weights=false",
+                "--cgc-options",
+                "external-weights=true",
+                "--cgc-options",
+                "external-weights=false",
             ]
         method = "export_onnx" if onnx_input else "export_pytorch"
         with (
@@ -224,10 +230,19 @@ class TestExportCLIInterface:
                 return_value=(WinMLExportConfig(), None),
             ),
         ):
-            result = runner.invoke(export, [
-                "-m", "test-model", "-o", str(tmp_path / "model.out"),
-                config_flag, str(config_path), "--target", target,
-            ])
+            result = runner.invoke(
+                export,
+                [
+                    "-m",
+                    "test-model",
+                    "-o",
+                    str(tmp_path / "model.out"),
+                    config_flag,
+                    str(config_path),
+                    "--target",
+                    target,
+                ],
+            )
         assert result.exit_code == 0, result.output
         selected, unused = (
             (onnx_backend, cgc_backend) if target == "onnx" else (cgc_backend, onnx_backend)
@@ -255,10 +270,17 @@ class TestExportCLIInterface:
         source = tmp_path / "source.onnx"
         source.write_bytes(b"onnx")
         with patch.object(CGCExporter, "export_onnx") as backend:
-            result = runner.invoke(export, [
-                "-m", str(source), "-o", str(tmp_path / "model.mlir"),
-                "--export-config", str(config_path),
-            ])
+            result = runner.invoke(
+                export,
+                [
+                    "-m",
+                    str(source),
+                    "-o",
+                    str(tmp_path / "model.mlir"),
+                    "--export-config",
+                    str(config_path),
+                ],
+            )
         assert result.exit_code != 0
         assert "requires a HuggingFace model ID" not in result.output
         backend.assert_not_called()

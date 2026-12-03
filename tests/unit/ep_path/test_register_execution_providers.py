@@ -71,22 +71,16 @@ def test_extra_sources_overrides_cached_registration_on_second_call(
     fake_ort = MagicMock()
     fake_ort.__name__ = "onnxruntime"
     fake_ort.register_execution_provider_library = MagicMock()
-    monkeypatch.setitem(
-        __import__("sys").modules, "onnxruntime", fake_ort
-    )
+    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
 
     # First call: registers QNN with path A.
-    isolated_winml.register_execution_providers(
-        ort=True, extra_sources=[src_a]
-    )
+    isolated_winml.register_execution_providers(ort=True, extra_sources=[src_a])
     first_calls = list(fake_ort.register_execution_provider_library.call_args_list)
     assert len(first_calls) == 1
     assert first_calls[0].args == ("QNNExecutionProvider", str(dll_a.resolve()))
 
     # Second call: with a different extra_source. MUST re-register, not no-op.
-    isolated_winml.register_execution_providers(
-        ort=True, extra_sources=[src_b]
-    )
+    isolated_winml.register_execution_providers(ort=True, extra_sources=[src_b])
     all_calls = fake_ort.register_execution_provider_library.call_args_list
     assert len(all_calls) == 2, (
         "Second register_execution_providers(extra_sources=...) call "
@@ -104,9 +98,7 @@ def test_no_extra_sources_still_uses_cache(
     fake_ort = MagicMock()
     fake_ort.__name__ = "onnxruntime"
     fake_ort.register_execution_provider_library = MagicMock()
-    monkeypatch.setitem(
-        __import__("sys").modules, "onnxruntime", fake_ort
-    )
+    monkeypatch.setitem(__import__("sys").modules, "onnxruntime", fake_ort)
 
     # Pre-populate the registered cache as if a previous call ran.
     isolated_winml._registered_eps["onnxruntime"] = ["QNNExecutionProvider"]

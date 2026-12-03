@@ -1793,9 +1793,7 @@ def _run_single_build(
 def _print_reused(artifact_path: Path) -> None:
     """Print reused artifact message."""
     console.print()
-    console.print(
-        f"   [bold cyan]Existing artifact found:[/bold cyan] {artifact_path}"
-    )
+    console.print(f"   [bold cyan]Existing artifact found:[/bold cyan] {artifact_path}")
     console.print("   [dim]Use --rebuild to force rebuild.[/dim]")
     console.print()
 

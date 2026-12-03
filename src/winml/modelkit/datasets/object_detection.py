@@ -126,11 +126,9 @@ class ObjectDetectionDataset(ImageDataset):
         def preprocess_single_sample(example: dict[str, Any]) -> dict[str, Any]:
             return dict(processor(example[self._image_col].convert("RGB"), return_tensors="pt"))
 
-        self._dataset = (
-            dataset
-            .map(preprocess_single_sample, remove_columns=[self._image_col])
-            .with_format("torch", output_all_columns=True)
-        )
+        self._dataset = dataset.map(
+            preprocess_single_sample, remove_columns=[self._image_col]
+        ).with_format("torch", output_all_columns=True)
 
         logger.info("Dataset initialized with %d samples", len(self._dataset))
 

@@ -13,6 +13,7 @@ Module-level import wouldn't catch it (the import is lazy). We walk the
 AST for every relative `from` statement — top-level and nested — and
 verify each symbol actually resolves.
 """
+
 from __future__ import annotations
 
 import ast

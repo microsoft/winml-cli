@@ -60,8 +60,11 @@ def _create_model(pattern):
     """Build a standalone ONNX model from a pattern instance."""
     inputs = _PATTERN_INPUTS[type(pattern).__name__]
     return pattern.get_onnx_model(
-        inputs, {}, {"A": False, "B": True, "C": True},
-        ["tensor(float)"], TEST_DOMAIN_VERSIONS,
+        inputs,
+        {},
+        {"A": False, "B": True, "C": True},
+        ["tensor(float)"],
+        TEST_DOMAIN_VERSIONS,
     )
 
 
@@ -73,8 +76,10 @@ def _create_matmuladd_model(a_shape):
             "B": np.random.randn(_IN_F, _OUT_F).astype(np.float32),
             "C": np.random.randn(_OUT_F).astype(np.float32),
         },
-        {}, {"A": False, "B": True, "C": True},
-        ["tensor(float)"], TEST_DOMAIN_VERSIONS,
+        {},
+        {"A": False, "B": True, "C": True},
+        ["tensor(float)"],
+        TEST_DOMAIN_VERSIONS,
     )
 
 
@@ -103,7 +108,8 @@ class TestConv2DPatternSelfMatching:
         return [cls() for cls in _ALL_CONV2D_PATTERNS]
 
     @pytest.mark.parametrize(
-        "pattern_cls", _ALL_CONV2D_PATTERNS,
+        "pattern_cls",
+        _ALL_CONV2D_PATTERNS,
         ids=[c.__name__ for c in _ALL_CONV2D_PATTERNS],
     )
     def test_pattern_matches_itself(self, pattern_cls, all_patterns):
@@ -125,7 +131,8 @@ class TestConv2DPatternSelfMatching:
         )
 
     @pytest.mark.parametrize(
-        "pattern_cls", _ALL_CONV2D_PATTERNS,
+        "pattern_cls",
+        _ALL_CONV2D_PATTERNS,
         ids=[c.__name__ for c in _ALL_CONV2D_PATTERNS],
     )
     def test_match_is_removable(self, pattern_cls, all_patterns):
@@ -155,8 +162,13 @@ class TestConv2DPatternModelGeneration:
         model = _create_model(Conv2DInplaceLinear3DPattern())
         op_types = [n.op_type for n in model.graph.node]
         assert op_types == [
-            "Transpose", "Unsqueeze", "Transpose", "Reshape",
-            "Conv", "Squeeze", "Transpose",
+            "Transpose",
+            "Unsqueeze",
+            "Transpose",
+            "Reshape",
+            "Conv",
+            "Squeeze",
+            "Transpose",
         ]
 
     def test_2d_pattern_node_types(self):
@@ -166,16 +178,15 @@ class TestConv2DPatternModelGeneration:
         assert op_types == ["Reshape", "Transpose", "Reshape", "Conv", "Reshape"]
 
     @pytest.mark.parametrize(
-        "pattern_cls", _ALL_CONV2D_PATTERNS,
+        "pattern_cls",
+        _ALL_CONV2D_PATTERNS,
         ids=[c.__name__ for c in _ALL_CONV2D_PATTERNS],
     )
     def test_model_has_correct_io(self, pattern_cls):
         """1 dynamic input (A), 1 output, B/C as initializers."""
         model = _create_model(pattern_cls())
         initializer_names = {init.name for init in model.graph.initializer}
-        dynamic_inputs = [
-            inp for inp in model.graph.input if inp.name not in initializer_names
-        ]
+        dynamic_inputs = [inp for inp in model.graph.input if inp.name not in initializer_names]
         assert len(dynamic_inputs) == 1
         assert len(model.graph.output) == 1
         assert "B" in initializer_names
@@ -191,7 +202,9 @@ class TestConv2DPatternDimensionCheck:
         with pytest.raises(PatternMismatchedError, match="4D"):
             pattern.get_internal_constants_and_attributes(
                 {"A": np.zeros((1, 10, 4)), "B": np.zeros((4, 8)), "C": np.zeros(8)},
-                {}, {"A": False, "B": True, "C": True}, TEST_DOMAIN_VERSIONS,
+                {},
+                {"A": False, "B": True, "C": True},
+                TEST_DOMAIN_VERSIONS,
             )
 
     def test_3d_pattern_rejects_4d_input(self):
@@ -200,7 +213,9 @@ class TestConv2DPatternDimensionCheck:
         with pytest.raises(PatternMismatchedError, match="3D"):
             pattern.get_internal_constants_and_attributes(
                 {"A": np.zeros((1, 8, 8, 4)), "B": np.zeros((4, 8)), "C": np.zeros(8)},
-                {}, {"A": False, "B": True, "C": True}, TEST_DOMAIN_VERSIONS,
+                {},
+                {"A": False, "B": True, "C": True},
+                TEST_DOMAIN_VERSIONS,
             )
 
     def test_2d_pattern_rejects_3d_input(self):
@@ -209,7 +224,9 @@ class TestConv2DPatternDimensionCheck:
         with pytest.raises(PatternMismatchedError, match="2D"):
             pattern.get_internal_constants_and_attributes(
                 {"A": np.zeros((1, 10, 4)), "B": np.zeros((4, 8)), "C": np.zeros(8)},
-                {}, {"A": False, "B": True, "C": True}, TEST_DOMAIN_VERSIONS,
+                {},
+                {"A": False, "B": True, "C": True},
+                TEST_DOMAIN_VERSIONS,
             )
 
 
@@ -225,9 +242,7 @@ class TestConv2DPatternRewriting:
         results = matcher.match()
         assert len(results) == 1
 
-        new_model = PatternRewriter(model).rewrite(
-            [(results, Conv2DInplaceLinear4DPattern)]
-        )
+        new_model = PatternRewriter(model).rewrite([(results, Conv2DInplaceLinear4DPattern)])
 
         m = PatternMatcher(new_model)
         m.register_pattern(MatMulAddPattern())
@@ -246,9 +261,7 @@ class TestConv2DPatternRewriting:
         results = matcher.match()
         assert len(results) == 1
 
-        new_model = PatternRewriter(model).rewrite(
-            [(results, Conv2DInplaceLinear3DPattern)]
-        )
+        new_model = PatternRewriter(model).rewrite([(results, Conv2DInplaceLinear3DPattern)])
 
         m = PatternMatcher(new_model)
         m.register_pattern(MatMulAddPattern())
@@ -267,9 +280,7 @@ class TestConv2DPatternRewriting:
         results = matcher.match()
         assert len(results) == 1
 
-        new_model = PatternRewriter(model).rewrite(
-            [(results, Conv2DInplaceLinear2DPattern)]
-        )
+        new_model = PatternRewriter(model).rewrite([(results, Conv2DInplaceLinear2DPattern)])
 
         m = PatternMatcher(new_model)
         m.register_pattern(MatMulAddPattern())
@@ -288,9 +299,7 @@ class TestConv2DPatternRewriting:
         results = matcher.match()
         assert len(results) == 1
 
-        new_model = PatternRewriter(model).rewrite(
-            [(results, Conv2DInplaceLinear4DPattern)]
-        )
+        new_model = PatternRewriter(model).rewrite([(results, Conv2DInplaceLinear4DPattern)])
 
         m = PatternMatcher(new_model)
         m.register_pattern(MatMulAddPattern())
@@ -318,7 +327,5 @@ class TestConv2DPatternRewriting:
 
         matcher = PatternMatcher(model)
         matcher.register_pattern(MatMulAddPattern())
-        PatternRewriter(model).rewrite(
-            [(matcher.match(), Conv2DInplaceLinear4DPattern)]
-        )
+        PatternRewriter(model).rewrite([(matcher.match(), Conv2DInplaceLinear4DPattern)])
         assert [n.name for n in model.graph.node] == orig_names

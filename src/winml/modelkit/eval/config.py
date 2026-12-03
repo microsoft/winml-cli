@@ -7,15 +7,37 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
 from ..utils.constants import EPNameOrAlias, RuntimeBackend
-from ..utils.eval_utils import EvalMode
+from ..utils.eval_utils import EvalMode, InputMode, parse_input_mode, read_input_mode
 
 
 EvalRuntime = Literal["winml-ort", "winml-runtime", "pytorch"]
+
+# Comparing a whole input operates on already-built local models.
+WHOLE_INPUT_OPTIONS = frozenset(
+    {
+        "mode",
+        "input_mode",
+        "model_path",
+        "runtime",
+        "backend",
+        "device",
+        "device_luid",
+        "ep",
+        "input_data",
+        "output_data",
+        "output_path",
+        "allow_cpu_fallback",
+        "reference_path",
+        "reference_device",
+        "reference_device_luid",
+        "reference_ep",
+    }
+)
 
 
 @dataclass
@@ -110,12 +132,13 @@ class WinMLEvaluationConfig:
         model_path: Path to an ONNX or MLIR model file, or a ``{role: path}`` dict for
             composite models (e.g. ``{"image-encoder": "...", "text-encoder": "..."}``).
             None = build from model_id.
-        input_data: Path to a ``.npz`` archive of real input tensors for
-            ``--mode compare``. When set, the candidate and reference are compared
-            on these tensors (validated against the candidate's inputs) instead of
-            randomly generated ones. The leading axis of each array is the sample
-            axis, so one archive can hold ``N`` samples; all inputs must share the
-            same leading length.
+        input_data: Named NPZ inputs for compare. By default the first axis is the
+            sample axis. With ``input_mode="whole"`` the archive is one inference input.
+        input_mode: How compare interprets the NPZ. ``"samples"`` uses the model's
+            sample batching rules. ``"whole"`` preserves every input shape and dtype
+            and requires a local model and either reference_path or output_data.
+        output_data: Optional destination for named candidate outputs with ``input_mode="whole"``.
+        allow_cpu_fallback: Optional WinMLCG execution provider fallback policy for capture.
         reference_path: Path to an ONNX file used as the reference in
             ``--mode compare``. When set, both ``model_path`` and ``reference_path``
             load as WinML model instances and their output tensors are compared
@@ -164,6 +187,9 @@ class WinMLEvaluationConfig:
     model_id: str | None = None
     model_path: str | dict[str, str] | None = None
     input_data: str | None = None
+    input_mode: InputMode = field(default="samples", kw_only=True)
+    output_data: str | None = field(default=None, kw_only=True)
+    allow_cpu_fallback: bool | None = field(default=None, kw_only=True)
     reference_path: str | None = field(default=None, metadata={"cli_name": "reference"})
     reference_device: str = "cpu"
     reference_device_luid: str | None = None
@@ -213,6 +239,28 @@ class WinMLEvaluationConfig:
             return "cuda"
         return "cpu"
 
+    def validate_input_mode_options(self) -> None:
+        """Validate input interpretation and the options supported by that mode."""
+        if parse_input_mode(self.input_mode) == "whole":
+            if self.mode != "compare":
+                raise ValueError("--input-mode whole requires --mode compare.")
+            defaults = WinMLEvaluationConfig()
+            invalid = [
+                f.name
+                for f in fields(self)
+                if f.name not in WHOLE_INPUT_OPTIONS
+                and not f.name.startswith("_")
+                and getattr(self, f.name) != getattr(defaults, f.name)
+            ]
+            if invalid:
+                raise ValueError(
+                    f"Unsupported options for --input-mode whole: {', '.join(invalid)}"
+                )
+        elif self.output_data is not None or self.allow_cpu_fallback is not None:
+            raise ValueError(
+                "--output-data and --allow-cpu-fallback require --mode compare --input-mode whole."
+            )
+
     def to_dict(self) -> dict:
         """Convert to dictionary for serialization."""
         result: dict = {"runtime": self.runtime}
@@ -224,6 +272,12 @@ class WinMLEvaluationConfig:
             result["model_path"] = self.model_path
         if self.input_data is not None:
             result["input_data"] = self.input_data
+        if self.mode == "compare" or self.input_mode != "samples":
+            result["input_mode"] = self.input_mode
+        if self.output_data is not None:
+            result["output_data"] = str(self.output_data)
+        if self.allow_cpu_fallback is not None:
+            result["allow_cpu_fallback"] = self.allow_cpu_fallback
         if self.reference_path is not None:
             result["reference_path"] = self.reference_path
             result["reference_device"] = self.reference_device
@@ -233,7 +287,8 @@ class WinMLEvaluationConfig:
             result["reference_ep"] = self.reference_ep
         if self.task is not None:
             result["task"] = self.task
-        result["device"] = self.device
+        if self.device != "auto" or self.input_mode != "whole":
+            result["device"] = self.device
         if self.device_luid is not None:
             result["device_luid"] = self.device_luid
         if self.precision != "auto":
@@ -256,12 +311,13 @@ class WinMLEvaluationConfig:
             result["shape_config"] = self.shape_config
         if self.export_overrides:
             result["export_overrides"] = _serialize_export_overrides(self.export_overrides)
-        result["dataset"] = self.dataset.to_dict()
+        if self.input_mode != "whole":
+            result["dataset"] = self.dataset.to_dict()
         if self.output_path is not None:
             result["output_path"] = str(self.output_path)
         if self.mode != "onnx":
             result["mode"] = self.mode
-        if self.runtime in ("winml-ort", "winml-runtime"):
+        if self.input_mode != "whole" and self.runtime in ("winml-ort", "winml-runtime"):
             result["skip_build"] = self.skip_build
             result["use_cache"] = self.use_cache
             result["rebuild"] = self.rebuild
@@ -290,6 +346,9 @@ class WinMLEvaluationConfig:
             model_id=data.get("model_id"),
             model_path=data.get("model_path"),
             input_data=data.get("input_data"),
+            input_mode=read_input_mode(data),
+            output_data=data.get("output_data"),
+            allow_cpu_fallback=data.get("allow_cpu_fallback"),
             reference_path=data.get("reference_path"),
             reference_device=data.get("reference_device", "cpu"),
             reference_device_luid=data.get("reference_device_luid"),

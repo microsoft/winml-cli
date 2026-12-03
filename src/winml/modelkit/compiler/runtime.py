@@ -140,7 +140,9 @@ def compile_cgc_ir(
         staging = Path(temporary)
         artifact = staging / output_path.name
         session = WinMLRuntimeSession(
-            model_path, backend="cgc", device_luid=luid,
+            model_path,
+            backend="cgc",
+            device_luid=luid,
         )
         session.compile_to_file(artifact, validate=validate, output_format="text")
         if not artifact.is_file() or not artifact.stat().st_size:

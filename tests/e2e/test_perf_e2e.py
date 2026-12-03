@@ -1018,8 +1018,7 @@ class TestPerfONNXDirect(_PerfBenchmarkSuite):
             for event in events
             if event.get("cat") == "Kernel"
             and any(
-                parent["ts"] <= event["ts"] <= parent["ts"] + parent["dur"]
-                for parent in parents
+                parent["ts"] <= event["ts"] <= parent["ts"] + parent["dur"] for parent in parents
             )
         )
         assert expected > 0

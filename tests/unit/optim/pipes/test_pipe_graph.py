@@ -420,9 +420,7 @@ class TestORTGraphPipeBasic:
         assert isinstance(result, onnx.ModelProto)
         assert result.graph is not None
 
-    def test_analysis_reuses_cached_input_file(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_analysis_reuses_cached_input_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import numpy as np
 
         from winml.modelkit.onnx import save_onnx as save_model
@@ -459,6 +457,7 @@ class TestORTGraphPipeBasic:
 
         def fail_if_resaved(*_args, **_kwargs) -> None:
             raise AssertionError("analysis input was saved more than once")
+
         monkeypatch.setattr("winml.modelkit.optim.pipes.graph.save_onnx", fail_if_resaved)
         monkeypatch.setattr("winml.modelkit.optim.pipes.graph.save_onnx", fail_if_resaved)
         try:

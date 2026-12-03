@@ -167,13 +167,9 @@ class TestWinMLEPDeviceInvariant:
         invariant uses identity (``is``), so this must raise ``ValueError``.
         """
         entry = _make_entry()
-        member_device = WinMLDevice(
-            _make_fake_ort_ep_device("OpenVINOExecutionProvider", "NPU")
-        )
+        member_device = WinMLDevice(_make_fake_ort_ep_device("OpenVINOExecutionProvider", "NPU"))
         # Distinct WinMLDevice instance, never inserted into ep.devices.
-        foreign_device = WinMLDevice(
-            _make_fake_ort_ep_device("OpenVINOExecutionProvider", "NPU")
-        )
+        foreign_device = WinMLDevice(_make_fake_ort_ep_device("OpenVINOExecutionProvider", "NPU"))
         ep = WinMLEP(source=entry, devices=(member_device,), arg0=entry.ep_name)
         with pytest.raises(ValueError, match="invariant violated"):
             WinMLEPDevice(ep=ep, device=foreign_device)

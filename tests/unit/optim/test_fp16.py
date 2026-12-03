@@ -566,20 +566,30 @@ def _build_io_cast_name_collision_model() -> ModelProto:
     nodes = [
         helper.make_node("Identity", [condition.name], [flag.name], name="flag_identity"),
         helper.make_node(
-            "Cast", [source.name], ["graph_input_cast_1"],
-            name="graph_input_cast1", to=TensorProto.FLOAT,
+            "Cast",
+            [source.name],
+            ["graph_input_cast_1"],
+            name="graph_input_cast1",
+            to=TensorProto.FLOAT,
         ),
         helper.make_node(
-            "Identity", ["graph_input_cast_1"], ["graph_input_cast_1__existing_1"],
+            "Identity",
+            ["graph_input_cast_1"],
+            ["graph_input_cast_1__existing_1"],
             name="graph_input_cast1__existing_1",
         ),
         helper.make_node(
-            "Add", ["graph_input_cast_1", "graph_input_cast_1__existing_1"],
-            ["graph_output_cast_1"], name="sum",
+            "Add",
+            ["graph_input_cast_1", "graph_input_cast_1__existing_1"],
+            ["graph_output_cast_1"],
+            name="sum",
         ),
         helper.make_node(
-            "Cast", ["graph_output_cast_1"], [result.name],
-            name="graph_output_cast1", to=TensorProto.FLOAT,
+            "Cast",
+            ["graph_output_cast_1"],
+            [result.name],
+            name="graph_output_cast1",
+            to=TensorProto.FLOAT,
         ),
     ]
     graph = helper.make_graph(nodes, "io_cast_collision", [condition, source], [flag, result])
@@ -3510,9 +3520,11 @@ class TestRenameGeneratedIOCastNameCollisions:
             value.name: (
                 np.array(True)
                 if value.type.tensor_type.elem_type == TensorProto.BOOL
-                else np.random.default_rng(index).standard_normal(
+                else np.random.default_rng(index)
+                .standard_normal(
                     tuple(dimension.dim_value for dimension in value.type.tensor_type.shape.dim)
-                ).astype(np.float32)
+                )
+                .astype(np.float32)
             )
             for index, value in enumerate(reference_model.graph.input)
         }

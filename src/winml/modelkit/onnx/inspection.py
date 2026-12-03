@@ -23,7 +23,6 @@ from ..compiler import QDQ_OP_TYPES
 logger = logging.getLogger(__name__)
 
 
-
 def get_value_info_elem_type(vi: ValueInfoProto) -> int:
     """Get the element type from a ValueInfoProto.
 
@@ -87,12 +86,14 @@ def find_undefined_types(model: onnx.ModelProto) -> list[dict[str, Any]]:
         for vi in entries:
             elem_type = get_value_info_elem_type(vi)
             if elem_type == TensorProto.UNDEFINED:
-                results.append({
-                    "name": vi.name,
-                    "source": source,
-                    "elem_type": elem_type,
-                    "dims": get_value_info_dims(vi),
-                })
+                results.append(
+                    {
+                        "name": vi.name,
+                        "source": source,
+                        "elem_type": elem_type,
+                        "dims": get_value_info_dims(vi),
+                    }
+                )
 
     return results
 
@@ -215,9 +216,7 @@ def format_model_type_summary(model: onnx.ModelProto) -> str:
     undefined = find_undefined_types(model)
     if undefined:
         lines.append(f"\nUNDEFINED Types ({len(undefined)}):")
-        lines.extend(
-            f"  {entry['name']} (source: {entry['source']})" for entry in undefined
-        )
+        lines.extend(f"  {entry['name']} (source: {entry['source']})" for entry in undefined)
 
     # QDQ issues
     qdq_info = get_qdq_param_info(model)

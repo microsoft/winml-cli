@@ -39,9 +39,7 @@ class TestErrorCodeShape:
         assert e.reason == "symbol not resolved in a dependency DLL (Win32 127)"
 
     def test_code_without_colon_still_parses(self) -> None:
-        e = WinMLEPRegistrationFailed(
-            "some ORT variant failed to load foo.dll with error code 127"
-        )
+        e = WinMLEPRegistrationFailed("some ORT variant failed to load foo.dll with error code 127")
         assert e.code == 127
 
 
@@ -58,9 +56,7 @@ class TestParenErrorShape:
             '(Error 193: "%1 is not a valid Win32 application.")'
         )
         assert e.code == 193
-        assert e.reason == (
-            "wrong architecture — ARM64 DLL in an x64 process (Win32 193)"
-        )
+        assert e.reason == ("wrong architecture — ARM64 DLL in an x64 process (Win32 193)")
 
     def test_error_1114_dllmain_returned_failure(self) -> None:
         e = WinMLEPRegistrationFailed(
@@ -147,7 +143,8 @@ class TestRawErrorParseSource:
     def test_raw_error_drives_reason_not_wrapper_message(self) -> None:
         wrapper = r"isolated register of C:\ep\p.dll exited 1: <multi-line tail>"
         e = WinMLEPRegistrationFailed(
-            wrapper, raw_error="RuntimeError: EP factory returned no OrtEpDevices",
+            wrapper,
+            raw_error="RuntimeError: EP factory returned no OrtEpDevices",
         )
         assert e.code is None
         assert e.reason == "RuntimeError: EP factory returned no OrtEpDevices"
@@ -156,10 +153,7 @@ class TestRawErrorParseSource:
     def test_raw_error_win32_code_maps_to_friendly_reason(self) -> None:
         e = WinMLEPRegistrationFailed(
             r"isolated register of C:\ep\p.dll exited 1: <tail>",
-            raw_error=(
-                "(Error 1114: A dynamic link library initialization "
-                "routine failed.)"
-            ),
+            raw_error=("(Error 1114: A dynamic link library initialization routine failed.)"),
         )
         assert e.code == 1114
         assert e.reason == "DllMain returned failure (Win32 1114)"
@@ -174,9 +168,7 @@ class TestRawErrorParseSource:
             "RuntimeError: Failed to load (Error 1114: init routine failed)\n"
             "[plugin] C++ runtime cleanup complete"
         )
-        e = WinMLEPRegistrationFailed(
-            message, raw_error="[plugin] C++ runtime cleanup complete"
-        )
+        e = WinMLEPRegistrationFailed(message, raw_error="[plugin] C++ runtime cleanup complete")
         assert e.code == 1114
         assert e.reason == "DllMain returned failure (Win32 1114)"
 
@@ -226,7 +218,8 @@ class TestFallbackVersion:
 
     def test_missing_file_yields_none(self, tmp_path: Path) -> None:
         e = WinMLEPRegistrationFailed(
-            "(Error 126: ...)", dll_path=tmp_path / "does-not-exist.dll",
+            "(Error 126: ...)",
+            dll_path=tmp_path / "does-not-exist.dll",
         )
         assert e.fallback_version is None
 
@@ -239,6 +232,7 @@ class TestFallbackVersion:
     def test_real_dll_yields_pe_file_version(self) -> None:
         """A Windows system DLL always has a VS_VERSIONINFO resource."""
         import re
+
         if not _SYSTEM_DLL.is_file():
             pytest.skip(f"{_SYSTEM_DLL} not present — non-Windows or trimmed image")
         e = WinMLEPRegistrationFailed("(Error 193: ...)", dll_path=_SYSTEM_DLL)

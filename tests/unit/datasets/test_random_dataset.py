@@ -61,9 +61,7 @@ def simple_onnx_model(tmp_path: Path) -> Path:
 class TestRandomDataset:
     """Tests for RandomDataset class."""
 
-    def test_random_inputs_are_generated_only_when_requested(
-        self, simple_onnx_model: Path
-    ) -> None:
+    def test_random_inputs_are_generated_only_when_requested(self, simple_onnx_model: Path) -> None:
         from winml.modelkit.datasets import RandomDataset
         from winml.modelkit.onnx import InputTensorSpec
 

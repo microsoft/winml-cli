@@ -336,9 +336,7 @@ def test_export_context_normalizes_sdpa_masks(positional: bool, dtype: torch.dty
     with HTPExporter()._export_compatibility_context(model, _export_config(eager_attention=True)):
         sdpa = torch.nn.functional.scaled_dot_product_attention
         actual = (
-            sdpa(query, key, value, mask)
-            if positional
-            else sdpa(query, key, value, attn_mask=mask)
+            sdpa(query, key, value, mask) if positional else sdpa(query, key, value, attn_mask=mask)
         )
         assert model.config._attn_implementation == "eager"
 

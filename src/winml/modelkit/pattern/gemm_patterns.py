@@ -461,9 +461,7 @@ class GemmPatternInputGenerator(PatternInputGenerator):
         c_value = item.get("C_value")
         # Keep the shape gate as a defensive consistency check in case value/shape
         # metadata disagree across generated rows.
-        item["C_is_value_constraint"] = _is_scalar_constraint_value(c_value) and item[
-            "C_dim"
-        ] == 0
+        item["C_is_value_constraint"] = _is_scalar_constraint_value(c_value) and item["C_dim"] == 0
         return item
 
     def get_infinite_property_names(self) -> list[str]:

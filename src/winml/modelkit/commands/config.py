@@ -62,14 +62,13 @@ def _apply_cgc_options(config: WinMLBuildConfig, cgc_options: tuple[str, ...]) -
             "--cgc-options requires CGIR conversion. Use --backend cgc when generating "
             "a config, or a build config with convert.target='cgir'."
         )
-    options = {
-        key.replace("_", "-"): value for key, value in config.convert.options.items()
-    }
+    options = {key.replace("_", "-"): value for key, value in config.convert.options.items()}
     for item in cgc_options:
         key, separator, value = item.partition("=")
         if not separator or not key.strip():
             raise click.BadParameter(
-                f"Invalid option format: {item!r}. Use KEY=VALUE.", param_hint="--cgc-options",
+                f"Invalid option format: {item!r}. Use KEY=VALUE.",
+                param_hint="--cgc-options",
             )
         options[key.strip().replace("_", "-")] = value.strip()
     config.convert.options = options
@@ -550,28 +549,22 @@ def config(
 
         # Override files
         if config_file:
-            console.print(
-                f"   [bold]Overrides:[/bold]    {_override_file}  [green]Loaded[/green]"
-            )
+            console.print(f"   [bold]Overrides:[/bold]    {_override_file}  [green]Loaded[/green]")
         if shape_config_file:
             console.print(
-                f"   [bold]Shape config:[/bold] "
-                f"{_shape_config_file}  [green]Loaded[/green]"
+                f"   [bold]Shape config:[/bold] {_shape_config_file}  [green]Loaded[/green]"
             )
         if input_specs:
             console.print(
-                f"   [bold]Input specs:[/bold]  "
-                f"{input_specs.name}  [green]Loaded[/green]"
+                f"   [bold]Input specs:[/bold]  {input_specs.name}  [green]Loaded[/green]"
             )
         if export_config:
             console.print(
-                f"   [bold]Export config:[/bold] "
-                f"{export_config.name}  [green]Loaded[/green]"
+                f"   [bold]Export config:[/bold] {export_config.name}  [green]Loaded[/green]"
             )
         if dynamic_axes:
             console.print(
-                f"   [bold]Dynamic axes:[/bold] "
-                f"{dynamic_axes.name}  [green]Loaded[/green]"
+                f"   [bold]Dynamic axes:[/bold] {dynamic_axes.name}  [green]Loaded[/green]"
             )
 
         console.print()
@@ -622,8 +615,7 @@ def config(
         if module and not _is_onnx_mode and _n_modules > 0:
             console.print()
             console.print(
-                f"   [bold]Submodules:[/bold] "
-                f"[green]{_n_modules}[/green] matching '{module}'"
+                f"   [bold]Submodules:[/bold] [green]{_n_modules}[/green] matching '{module}'"
             )
 
         console.print()

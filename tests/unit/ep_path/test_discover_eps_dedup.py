@@ -66,12 +66,8 @@ class TestDiscoverAllEpsDedupSamePath:
         """
         dll = _touch(tmp_path / "openvino_plugin.dll")
         # Two distinct sources, both pointing at the same DLL.
-        src_a = _filesystem_source_for(
-            tmp_path, "OpenVINOExecutionProvider", "openvino_plugin.dll"
-        )
-        src_b = _filesystem_source_for(
-            tmp_path, "OpenVINOExecutionProvider", "openvino_plugin.dll"
-        )
+        src_a = _filesystem_source_for(tmp_path, "OpenVINOExecutionProvider", "openvino_plugin.dll")
+        src_b = _filesystem_source_for(tmp_path, "OpenVINOExecutionProvider", "openvino_plugin.dll")
 
         result = discover_all_eps(extra_sources=[src_a, src_b])
         entries = _entries_for(result, "OpenVINOExecutionProvider")
@@ -118,9 +114,7 @@ class TestDiscoverAllEpsDedupSamePath:
         assert entries[0].status == "primary"
         assert entries[1].status == "shadowed"
 
-    def test_dedup_across_extra_sources_and_extra_sources_after(
-        self, tmp_path: Path
-    ) -> None:
+    def test_dedup_across_extra_sources_and_extra_sources_after(self, tmp_path: Path) -> None:
         """Same DLL via extra_sources AND extra_sources_after → one row.
 
         Mirrors the bug shape: discover_all_eps walks the default list
@@ -164,9 +158,7 @@ class TestDiscoverAllEpsDedupSamePath:
         assert len(_entries_for(result, "OpenVINOExecutionProvider")) == 1
         assert len(_entries_for(result, "QNNExecutionProvider")) == 1
 
-    def test_dedup_does_not_collapse_different_eps_same_path(
-        self, tmp_path: Path
-    ) -> None:
+    def test_dedup_does_not_collapse_different_eps_same_path(self, tmp_path: Path) -> None:
         """Two DIFFERENT ep_names sharing one DLL must both survive dedup.
 
         ``discover_all_eps`` dedups on ``(ep_name, canonical dll_path)``;
@@ -176,12 +168,8 @@ class TestDiscoverAllEpsDedupSamePath:
         produce two entries, not one.
         """
         _touch(tmp_path / "multi-ep.dll")
-        src_a = _filesystem_source_for(
-            tmp_path, "OpenVINOExecutionProvider", "multi-ep.dll"
-        )
-        src_b = _filesystem_source_for(
-            tmp_path, "OpenVINOExecutionProvider.AUTO", "multi-ep.dll"
-        )
+        src_a = _filesystem_source_for(tmp_path, "OpenVINOExecutionProvider", "multi-ep.dll")
+        src_b = _filesystem_source_for(tmp_path, "OpenVINOExecutionProvider.AUTO", "multi-ep.dll")
 
         result = discover_all_eps(extra_sources=[src_a, src_b])
         # Both entries land in the flat result with the same dll_path.
@@ -232,9 +220,7 @@ class TestDiscoverAllEpsBuiltinSourcePassthrough:
         assert isinstance(cpu[0].source, BuiltinSource)
         assert cpu[0].dll_path == Path()
 
-    def test_filesystem_source_with_missing_dll_still_dropped(
-        self, tmp_path: Path
-    ) -> None:
+    def test_filesystem_source_with_missing_dll_still_dropped(self, tmp_path: Path) -> None:
         """Negative control: filesystem-backed entries with nonexistent
         DLLs are still filtered out — the is_file() guard's original
         purpose (catch typos in DirectorySource patterns) is preserved.

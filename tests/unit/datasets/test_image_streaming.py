@@ -89,16 +89,12 @@ class TestDefaultDatasetStreaming:
             captured["streaming"] = streaming
             return _FakeBulk()
 
-        monkeypatch.setattr(
-            "winml.modelkit.datasets.image.load_dataset", fake_load
-        )
+        monkeypatch.setattr("winml.modelkit.datasets.image.load_dataset", fake_load)
         ds._load_and_sample()
         assert captured["streaming"] is False
 
     @pytest.mark.parametrize("max_samples", [10, 100, 5000])
-    def test_streaming_buffer_is_1000_for_class_diversity(
-        self, monkeypatch, max_samples
-    ) -> None:
+    def test_streaming_buffer_is_1000_for_class_diversity(self, monkeypatch, max_samples) -> None:
         """Pin the 1000-item reservoir for class diversity on class-ordered streams."""
         ds = _make_uninitialized(
             dataset_name="cifar10",
@@ -112,9 +108,7 @@ class TestDefaultDatasetStreaming:
             assert streaming is True
             return fake
 
-        monkeypatch.setattr(
-            "winml.modelkit.datasets.image.load_dataset", fake_load
-        )
+        monkeypatch.setattr("winml.modelkit.datasets.image.load_dataset", fake_load)
         # Bypass ArrowDataset.from_list — fake has no real records.
         monkeypatch.setattr(
             "datasets.Dataset.from_list",

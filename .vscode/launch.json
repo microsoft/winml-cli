@@ -1,0 +1,51 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "WinML CLI (x64)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "winml.modelkit.cli",
+      "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}",
+      "args": [
+        "${input:command}",
+        "--help"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "WinML CLI (native ARM64)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "winml.modelkit.cli",
+      "python": "${workspaceFolder}/_envs/arm64/.venv/Scripts/python.exe",
+      "cwd": "${workspaceFolder}/_envs/arm64",
+      "args": [
+        "${input:command}",
+        "--help"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "Python: Debug test",
+      "type": "debugpy",
+      "request": "launch",
+      "purpose": [
+        "debug-test"
+      ],
+      "console": "integratedTerminal",
+      "justMyCode": false
+    }
+  ],
+  "inputs": [
+    {
+      "id": "command",
+      "type": "promptString",
+      "description": "CLI subcommand (help only; edit args to run a workload)",
+      "default": "sys"
+    }
+  ]
+}

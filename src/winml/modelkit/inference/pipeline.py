@@ -36,6 +36,7 @@ _HF_PIPELINE_TASK_MAP: dict[str, str] = {
     "sentence-similarity": "feature-extraction",
 }
 
+
 def _is_transformers4() -> bool:
     """Return whether the active Transformers runtime is version 4.x."""
     from transformers import __version__

@@ -340,7 +340,8 @@ def export(
         key, separator, value = item.partition("=")
         if not separator or not key.strip():
             raise click.BadParameter(
-                f"Invalid option format: {item!r}. Use KEY=VALUE.", param_hint="--cgc-options",
+                f"Invalid option format: {item!r}. Use KEY=VALUE.",
+                param_hint="--cgc-options",
             )
         merged_options[key.strip().replace("_", "-")] = value.strip()
     cgc_options = tuple(f"{key}={value}" for key, value in merged_options.items())

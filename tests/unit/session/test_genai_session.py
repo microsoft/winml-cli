@@ -404,7 +404,10 @@ class TestGenaiSessionLoad:
 
 @pytest.mark.parametrize("multiple_required", [False, True])
 def test_genai_arbitrary_dlls_validate_identity_before_loading(
-    bundle_dir: Path, fresh_registry, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    bundle_dir: Path,
+    fresh_registry,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     multiple_required: bool,
 ) -> None:
     import os
@@ -436,9 +439,7 @@ def test_genai_arbitrary_dlls_validate_identity_before_loading(
 
     expected = list(zip(eps, map(str, dlls), strict=True))
     assert registered == (expected if multiple_required else expected[1:])
-    assert {
-        (Path(path), ep) for ep, path in registered
-    } == genai_session._GENAI_REGISTERED_PATHS
+    assert {(Path(path), ep) for ep, path in registered} == genai_session._GENAI_REGISTERED_PATHS
 
 
 class TestEPRegistration:
@@ -525,9 +526,7 @@ class TestEPRegistration:
             GenaiSession(bundle_dir_with_pipeline, ep="qnn").load()
 
         mock_ensure.assert_called_once_with("QNNExecutionProvider")
-        assert registered == [
-            ("QNNExecutionProvider", "C:\\fake\\catalog-qnn.dll")
-        ]
+        assert registered == [("QNNExecutionProvider", "C:\\fake\\catalog-qnn.dll")]
 
     def test_hardware_ep_bundle_registers_only_required_ep_idempotently(
         self, bundle_dir_with_pipeline: Path, fresh_registry, monkeypatch: pytest.MonkeyPatch
@@ -665,7 +664,8 @@ class TestEPRegistration:
         import winml.modelkit.session.genai_session as genai_session
 
         assert (
-            Path("C:/fake/qnn.dll"), "QNNExecutionProvider"
+            Path("C:/fake/qnn.dll"),
+            "QNNExecutionProvider",
         ) not in genai_session._GENAI_REGISTERED_PATHS
         assert (
             "Failed to register QNNExecutionProvider with ORT GenAI from C:\\fake\\qnn.dll: boom"
@@ -950,9 +950,9 @@ class TestEPOverride:
             {"context": {"session_options": {"provider_options": [{"dml": {}}]}}}
         )
         effective, _ = session._apply_ep_override(cfg)
-        provider = effective["model"]["decoder"]["pipeline"][0]["context"][
-            "session_options"
-        ]["provider_options"][0]["openvino"]
+        provider = effective["model"]["decoder"]["pipeline"][0]["context"]["session_options"][
+            "provider_options"
+        ][0]["openvino"]
         assert provider == {"device_type": "GPU"}
 
     def test_reroute_synthesizes_device_type_for_vitisai(self, bundle_dir: Path) -> None:
@@ -1728,9 +1728,7 @@ class TestCompileStageSalvage:
             ep_cache_context=bin_name,
             main_context=1,
         )
-        output_info = onnx.helper.make_tensor_value_info(
-            "output", onnx.TensorProto.FLOAT, [1, 4]
-        )
+        output_info = onnx.helper.make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1, 4])
         graph = onnx.helper.make_graph([node], "epcontext_model", [], [output_info])
         model = onnx.helper.make_model(
             graph,
@@ -1777,9 +1775,7 @@ class TestCompileStageSalvage:
             domain="com.microsoft",
             **secondary_attrs,
         )
-        main_info = onnx.helper.make_tensor_value_info(
-            "main_out", onnx.TensorProto.FLOAT, [1, 4]
-        )
+        main_info = onnx.helper.make_tensor_value_info("main_out", onnx.TensorProto.FLOAT, [1, 4])
         secondary_info = onnx.helper.make_tensor_value_info(
             "secondary_out", onnx.TensorProto.FLOAT, [1, 4]
         )

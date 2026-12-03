@@ -4,12 +4,39 @@ All notable changes to this project are documented in this file.
 
 The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## WinML CLI v0.5.0
+
+This cycle introduces CGC workflows for the first time, adds text-generation benchmarking, GPU execution timing, and AMD NPU operator profiling, and improves runtime startup and memory reporting. See the behavior changes below.
+
+### ⚠️ Behavior changes
+
+- **EP discovery** - listing providers no longer downloads missing Catalog providers; acquisition requires an explicit EP/device request (#1508).
+
+### ✨ Improvements
+
+- **CGC support (first release)** - introduces CGIR export, compilation, inference, and evaluation through Windows ML Runtime and WinMLCG EP, including GPU timing, memory measurements, and experimental text-generation benchmarks for local GGUF and safetensors models (#1426, #1467, #1492, #1503, #1505, #1518).
+- `winml perf` - adds experimental GGUF text-generation benchmarks through the Windows ML Tasks llama.cpp backend (#1468).
+- **Operator profiling** - adds basic VitisAI tracing for AMD NPU with per-operator timings and raw trace artifacts (#1516).
+- **EP loading** - `WINMLCLI_EP_PATH` accepts individual DLL paths as well as directories, including custom filenames with explicit EP selection (#1508).
+- **CLI usability** - improves help and console accessibility, reduces perf/eval startup waits, and lowers GGUF startup memory use (#1485, #1533, #1494).
+
+### 🔧 Internals & CI
+
+- **E2E coverage** - adds CGC cases and optional runtime-wheel overrides, fixes E2E failures, and shares OpenVINO GPU allocators within test sessions (#1532, #1527, #1531, #1480).
+- **Contributor workflows** - refines model-support and auto-optimization skill boundaries and restores their evaluation inputs (#1495, #1496, #1497, #1501).
+
+### 📦 Assets
+
+- `winml_cli-0.5.0-py3-none-any.whl`
+- `rules-v0.5.0.zip`
+
 ## WinML CLI v0.4.0
 
 This cycle adds CGIR and Windows ML Runtime workflows, native PyTorch evaluation, physical-adapter selection, and broader operator profiling. It improves pattern-aware analysis, targeted optimization, model-loading memory measurements, and release evaluation. The release also carries forward the fixes already published in v0.3.1. See the behavior changes below.
 
 ### ⚠️ Behavior changes
 
+- **Python runtime** - requires Python 3.14 or later, with development and CI pinned to 3.14. On Windows, use standard-GIL x64 Python, including on Arm hosts. The optional QAIRT SDK compiler retains its separate vendor-pinned tool environment; it is not an alternative CLI runtime.
 - **Runtime selection** - runtime names are now `winml-ort` and `ort-genai` instead of `winml` and `winml-genai`; `winml perf` defaults to automatic runtime selection while retaining explicit choices (#1366, #1308).
 - `winml perf` - canonical cache controls are `--use-cache` / `--no-use-cache`; the older `--ignore-cache` / `--no-ignore-cache` forms remain hidden deprecated aliases, and conflicting toggles are rejected (#1271).
 - `winml analyze` - removes the obsolete `--htp-metadata` option in favor of pattern-rule-based runtime support checks (#1218).
@@ -42,6 +69,7 @@ This cycle adds CGIR and Windows ML Runtime workflows, native PyTorch evaluation
 ### 🐛 Fixes
 
 - **Hugging Face export** - repairs Marian, TrOCR/Manga-OCR, LayoutLM QA, BLIP decoder, and SAM wrapper paths, and corrects eager-attention selection during model loading (#1323, #1330, #1392, #1403, #1375).
+- **Python 3.14 export** - keeps Optimum normalized-config factories static for both standalone models and nested text/vision encoder-decoder configurations, including cached decoder variants (#1489).
 - **FP16 conversion** - handles initializer-backed graph outputs, prevents quantization naming collisions, and validates captured local-function tensors against stricter ONNX Runtime graph-attribute requirements (#1280, #1417, #1377).
 - **Calibration and quantization** - clamps DistilBERT mask constants before calibration and fixes input-dtype, synthetic-calibration, and large-model QDQ serialization regressions found during release evaluation (#1420, #1411).
 - **FP16 recipes** - restores missing quantization configuration for RoBERTa-large SQuAD2 and DeBERTa-v3-base NLI recipes (#1245, #1244).

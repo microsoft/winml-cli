@@ -262,18 +262,24 @@ def test_discovery_refreshes_snapshot_after_provider_installation(
             return operation
 
     installing = InstallingProvider(sources[1].catalog_name, "NotReady", str(dlls[1]))
-    catalog = _FakeCatalog([
-        _FakeProvider(sources[0].catalog_name, "Ready", str(dlls[0])),
-        installing,
-    ])
+    catalog = _FakeCatalog(
+        [
+            _FakeProvider(sources[0].catalog_name, "Ready", str(dlls[0])),
+            installing,
+        ]
+    )
     _install_windowsml_module(monkeypatch, catalog)
-    discovered = _ep.discover_all_eps(extra_sources=[
-        sources[0],
-        WinMLCatalogSource(
-            catalog_name=sources[1].catalog_name, eps=sources[1].eps, auto_download=True,
-        ),
-        sources[2],
-    ])
+    discovered = _ep.discover_all_eps(
+        extra_sources=[
+            sources[0],
+            WinMLCatalogSource(
+                catalog_name=sources[1].catalog_name,
+                eps=sources[1].eps,
+                auto_download=True,
+            ),
+            sources[2],
+        ]
+    )
     assert installing.ensure_ready_calls == 1
     assert catalog.find_calls == 3
     assert any(entry.dll_path == dlls[2] for entry in discovered)

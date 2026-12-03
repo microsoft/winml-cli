@@ -23,13 +23,14 @@ from ..utils.constants import (
     SUPPORTED_DEVICES,
     resolve_runtime_api_backend,
 )
-from ..utils.eval_utils import EVAL_MODES, TASK_SCHEMAS, EvalMode, TaskSchema
+from ..utils.eval_utils import EVAL_MODES, INPUT_MODES, TASK_SCHEMAS, TaskSchema, read_input_mode
 from ..utils.logging import configure_logging
 
 
 if TYPE_CHECKING:
     from ..eval import EvalResult, EvalRuntime, WinMLEvaluationConfig
     from ..utils.constants import EPNameOrAlias
+    from ..utils.eval_utils import InputMode
 
 
 logger = logging.getLogger(__name__)
@@ -40,8 +41,8 @@ logger = logging.getLogger(__name__)
     required=False,
     multiple=True,
     help_text=(
-        "Model to evaluate. Accepts a HuggingFace model ID, an ONNX or MLIR file path "
-        "(requires --model-id), or split-encoder role=path pairs (see --schema)."
+        "Model to evaluate. Accepts a HuggingFace model ID, an ONNX or MLIR file path, "
+        "or split-encoder role=path pairs (see --schema). --input-mode whole takes one local file."
     ),
 )
 @cli_utils.model_id_option(
@@ -207,8 +208,7 @@ logger = logging.getLogger(__name__)
     help=(
         "Evaluation mode. "
         "'onnx' (default): evaluate the candidate model on the dataset. "
-        "'compare': compare candidate vs reference output tensors on identical "
-        "random inputs and report tensor-similarity metrics per output tensor."
+        "'compare': compare model output tensors on identical inputs."
     ),
 )
 @click.option(
@@ -216,23 +216,33 @@ logger = logging.getLogger(__name__)
     "input_data",
     type=click.Path(exists=True, dir_okay=False),
     default=None,
-    help=(
-        "Path to a .npz file of real input tensors to compare with instead of "
-        "randomly generated ones (use with --mode compare). Keys must match the "
-        "candidate model's input names; the leading axis of each array is the "
-        "sample axis (N samples), and all inputs must share the same N."
-    ),
+    help="Named NPZ inputs for compare. Use --input-mode to choose how to interpret the archive.",
+)
+@click.option(
+    "--input-mode",
+    type=click.Choice(INPUT_MODES, case_sensitive=False),
+    default="samples",
+    show_default=True,
+    help="[compare] Interpret --input-data as 'samples' to split the leading axis using the "
+    "model's batching rules, or 'whole' to pass the complete NPZ once per model with its "
+    "original shapes and dtypes.",
+)
+@click.option(
+    "--output-data",
+    type=click.Path(dir_okay=False),
+    help="[compare --input-mode whole] Save all named candidate outputs to this NPZ.",
+)
+@click.option(
+    "--allow-cpu-fallback/--no-allow-cpu-fallback",
+    default=None,
+    help="[compare --input-mode whole] CPU fallback policy for the WinMLCG execution provider.",
 )
 @click.option(
     "--reference",
     "reference",
     type=str,
     default=None,
-    help=(
-        "Reference ONNX file to compare the candidate against (use with "
-        "--mode compare). Compares two models on identical random inputs; "
-        "--model-id / --task are not required in this mode."
-    ),
+    help="Reference ONNX model for compare. With --input-mode whole, supply a local ONNX file.",
 )
 @click.option(
     "--reference-device",
@@ -298,8 +308,11 @@ def eval(
     trust_remote_code: bool,
     allow_unsupported_nodes: bool,
     show_schema: bool,
-    mode: EvalMode,
+    mode: str,
     input_data: str | None,
+    input_mode: InputMode,
+    output_data: str | None,
+    allow_cpu_fallback: bool | None,
     reference: str | None,
     reference_device: str,
     reference_device_luid: str | None,
@@ -320,12 +333,39 @@ def eval(
 
         winml eval --mode compare -m cand.onnx --reference baseline.onnx
 
+        winml eval --mode compare --input-mode whole -m a.onnx --input-data x.npz --reference b.onnx
+
     Run `winml eval --schema --task <task>` to see the dataset columns
     and options expected by each task.
     """
+    raw_config = cli_utils.load_json_object(config_file, "--config") if config_file else {}
+    eval_data = raw_config.get("eval")
+    if eval_data is None:
+        eval_data = {}
+    if not isinstance(eval_data, dict):
+        raise click.UsageError("The eval section of --config must be a JSON object.")
+    explicit_input_mode = cli_utils.is_cli_provided(ctx, "input_mode")
+    try:
+        input_mode = read_input_mode(
+            eval_data, override=input_mode if explicit_input_mode else None
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if not cli_utils.is_cli_provided(ctx, "mode"):
+        mode = eval_data.get("mode", mode)
+    if mode != "compare" and (explicit_input_mode or "input_mode" in eval_data):
+        raise click.UsageError("--input-mode is only valid with --mode compare.")
+
     # ── 0. --schema fast path: served from a local lightweight schema table
     #       so this branch does not import the heavy winml.modelkit.eval package.
     if show_schema:
+        if input_mode == "whole" or any(
+            ctx.params[key] is not None or eval_data.get(key) is not None
+            for key in ("output_data", "allow_cpu_fallback")
+        ):
+            raise click.UsageError(
+                "--schema describes evaluation datasets and cannot be used with --input-mode whole."
+            )
         task_arg = task
         if task_arg is None:
             task_list = "\n  ".join(sorted(TASK_SCHEMAS))
@@ -347,10 +387,12 @@ def eval(
     verbose, quiet = cli_utils.resolve_verbosity(ctx, verbose, quiet)
     configure_logging(verbosity=verbose, quiet=quiet)
 
-    from ..eval import evaluate
-
     # ── 1. Build config: defaults ← config file ← CLI ──
-    cfg, config_fields = _build_eval_config(ctx, config_file, column, label_mapping_path)
+    cfg, config_fields = _build_eval_config(ctx, raw_config, input_mode, column, label_mapping_path)
+
+    if cfg.mode is not None and cfg.mode not in EVAL_MODES:
+        raise click.UsageError(f"Invalid eval mode {cfg.mode!r}; choose from {EVAL_MODES}.")
+    from ..eval import evaluate
 
     if cfg.runtime not in ("winml-ort", "winml-runtime", "pytorch"):
         raise click.UsageError(
@@ -380,12 +422,17 @@ def eval(
             "require --reference <onnx>."
         )
 
+    if cfg.input_mode == "whole":
+        _run_whole_input(ctx, cfg, config_fields, model, overwrite)
+        return
+    try:
+        cfg.validate_input_mode_options()
+    except (TypeError, ValueError) as exc:
+        raise click.UsageError(str(exc)) from exc
+
     # ── 2. Resolve in place ──
     _resolve_model(cfg, model, model_id, allow_missing_model_id=cfg.reference_path is not None)
-    is_mlir = (
-        isinstance(cfg.model_path, str)
-        and Path(cfg.model_path).suffix.lower() == ".mlir"
-    )
+    is_mlir = isinstance(cfg.model_path, str) and Path(cfg.model_path).suffix.lower() == ".mlir"
     if is_mlir and cfg.runtime != "winml-runtime":
         raise click.UsageError("MLIR inputs require --runtime winml-runtime.")
     try:
@@ -447,9 +494,59 @@ def eval(
         raise click.ClickException(f"Evaluation failed: {e}") from e
 
 
+def _run_whole_input(
+    ctx: click.Context,
+    cfg: WinMLEvaluationConfig,
+    config_fields: set[str],
+    model: tuple[str, ...],
+    overwrite: bool,
+) -> None:
+    """Run exact tensors before dataset or model-build resolution."""
+    from ..eval import evaluate
+    from ..eval.config import WHOLE_INPUT_OPTIONS
+
+    cli_fields = WHOLE_INPUT_OPTIONS | {
+        "model",
+        "output",
+        "reference",
+        "config_file",
+        "overwrite",
+        "output_format",
+        "verbose",
+        "quiet",
+    }
+    invalid = [
+        param.opts[0]
+        for param in ctx.command.params
+        if param.name
+        and cli_utils.is_cli_provided(ctx, param.name)
+        and param.name not in cli_fields
+    ]
+    invalid.extend("eval." + key for key in sorted(config_fields - WHOLE_INPUT_OPTIONS))
+    if invalid:
+        raise click.UsageError("Unsupported options for --input-mode whole: " + ", ".join(invalid))
+    if cli_utils.is_cli_provided(ctx, "output_format") and ctx.params["output_format"] != "json":
+        raise click.UsageError("--input-mode whole emits a JSON receipt; use --format json.")
+
+    if len(model) > 1:
+        raise click.UsageError(
+            "--input-mode whole requires a single local model file (-m/--model)."
+        )
+    if model:
+        cfg.model_path = model[0]
+    try:
+        result = evaluate(cfg, overwrite=overwrite)
+    except click.ClickException:
+        raise
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result.to_dict(), allow_nan=False))
+
+
 def _build_eval_config(
     ctx: click.Context,
-    config_file: Path | None,
+    raw: dict,
+    input_mode: InputMode,
     column: tuple[str, ...],
     label_mapping_path: Path | None,
 ) -> tuple[WinMLEvaluationConfig, set[str]]:
@@ -477,24 +574,21 @@ def _build_eval_config(
     config_fields: set[str] = set()
 
     # ── Config file layer (only explicitly-present keys) ──
-    if config_file is not None:
-        _, raw = cli_utils.load_build_config(config_file)
+    # Loader task as lowest-priority fallback
+    loader_section = raw.get("loader") or {}
+    if "task" in loader_section and input_mode == "samples":
+        cfg.task = loader_section["task"]
 
-        # Loader task as lowest-priority fallback
-        loader_section = raw.get("loader") or {}
-        if "task" in loader_section:
-            cfg.task = loader_section["task"]
+    # Compile EP as fallback for --ep
+    compile_section = raw.get("compile") or {}
+    if "execution_provider" in compile_section:
+        cfg.ep = compile_section["execution_provider"]
 
-        # Compile EP as fallback for --ep
-        compile_section = raw.get("compile") or {}
-        if "execution_provider" in compile_section:
-            cfg.ep = compile_section["execution_provider"]
-
-        # Eval section overrides loader/compile fallbacks
-        eval_data = raw.get("eval")
-        if eval_data:
-            config_fields.update(eval_data)
-            cfg = merge_config(cfg, eval_data)
+    # Eval section overrides loader/compile fallbacks
+    eval_data = raw.get("eval") or {}
+    if eval_data:
+        config_fields.update(eval_data)
+        cfg = merge_config(cfg, eval_data)
 
     # ── CLI layer (highest priority, auto-mapped via metadata) ──
     overrides = cli_utils.collect_cli_overrides(ctx, type(cfg))
@@ -1078,12 +1172,10 @@ def display_eval_report(result: EvalResult, console: Console) -> None:
             console.print(f"[dim]Candidate EP:[/dim] {cfg.ep or 'auto'}")
         console.print(f"[dim]Reference:[/dim]  {cfg.reference_path or cfg.model_id}")
         console.print(
-            f"[dim]Reference runtime:[/dim] "
-            f"{'winml-ort' if cfg.reference_path else 'pytorch'}"
+            f"[dim]Reference runtime:[/dim] {'winml-ort' if cfg.reference_path else 'pytorch'}"
         )
         console.print(
-            f"[dim]Reference device:[/dim] "
-            f"{cfg.reference_device if cfg.reference_path else 'cpu'}"
+            f"[dim]Reference device:[/dim] {cfg.reference_device if cfg.reference_path else 'cpu'}"
         )
         console.print(
             f"[dim]Reference EP:[/dim] "

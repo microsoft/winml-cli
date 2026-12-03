@@ -114,6 +114,7 @@ class PatternMergePrepEntry(TypedDict):
     alternatives: list[dict[str, Any]]
     candidates: list[PatternRuleCompileRunResult]
 
+
 logger = logging.getLogger(__name__)
 _log_timing = make_timing_logger(logger)
 
@@ -408,8 +409,7 @@ class PatternExtractor:
         """Shallow-copy grouped-match containers while reusing match objects."""
         return {
             source: {
-                pattern_class: list(matches)
-                for pattern_class, matches in source_group.items()
+                pattern_class: list(matches) for pattern_class, matches in source_group.items()
             }
             for source, source_group in grouped.items()
         }

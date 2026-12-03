@@ -5,18 +5,21 @@
 
 from __future__ import annotations
 
+import email
 import json
 import shutil
 import subprocess
 import sys
 import tarfile
 import textwrap
+import tomllib
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 
 
 REPO_ROOT = next(
@@ -64,6 +67,20 @@ def test_built_distributions_include_available_providers(tmp_path: Path) -> None
     with ZipFile(wheels[0]) as wheel:
         assert config_path in wheel.namelist()
         assert json.loads(wheel.read(config_path)) == expected_config
+        metadata_path = next(
+            name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")
+        )
+        metadata = email.message_from_bytes(wheel.read(metadata_path))
+        python_requirement = SpecifierSet(metadata["Requires-Python"])
+        assert str(python_requirement) == ">=3.14"
+        assert "3.14" in python_requirement
+        assert all(version not in python_requirement for version in ("3.11", "3.12", "3.13"))
+        assert "Programming Language :: Python :: 3.14" in metadata.get_all("Classifier", [])
+        requirements = [Requirement(raw) for raw in metadata.get_all("Requires-Dist", [])]
+        for name in ("numpy", "scipy", "onnx", "onnxruntime-windowsml"):
+            matching = [requirement for requirement in requirements if requirement.name == name]
+            assert len(matching) == 1
+            assert "python_version" not in str(matching[0].marker)
     with tarfile.open(sdists[0]) as sdist:
         config_members = [
             member for member in sdist.getmembers() if member.name.endswith(f"/src/{config_path}")
@@ -73,6 +90,74 @@ def test_built_distributions_include_available_providers(tmp_path: Path) -> None
         assert config_file is not None
         with config_file:
             assert json.load(config_file) == expected_config
+
+
+@pytest.mark.parametrize("platform_tag", ["win_arm64", "win_amd64"])
+def test_windows_runtime_wheel_profile(tmp_path: Path, platform_tag: str) -> None:
+    """Check both the installer's platform tag and the dependencies it will select."""
+    uv = shutil.which("uv")
+    assert uv is not None
+    is_arm = platform_tag == "win_arm64"
+    _run(
+        [
+            uv,
+            "build",
+            "--python",
+            sys.executable,
+            "--wheel",
+            *([] if is_arm else [f"-C=--build-option=--plat-name={platform_tag}"]),
+            "--out-dir",
+            str(tmp_path),
+            str(REPO_ROOT / "_envs" / "arm64" if is_arm else REPO_ROOT),
+        ],
+        cwd=tmp_path,
+    )
+    (archive,) = tmp_path.glob("*.whl")
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert archive.name == f"winml_cli-{project['version']}-py3-none-{platform_tag}.whl"
+    with ZipFile(archive) as wheel:
+        (tag_info,) = (n for n in wheel.namelist() if n.endswith(".dist-info/WHEEL"))
+        (metadata,) = (n for n in wheel.namelist() if n.endswith(".dist-info/METADATA"))
+        assert email.message_from_bytes(wheel.read(tag_info)).get_all("Tag") == [
+            f"py3-none-{platform_tag}"
+        ]
+        # Cross-building these tags is only valid while native code ships separately.
+        assert not any(
+            n.lower().endswith((".dll", ".pyd", ".exe", ".so")) for n in wheel.namelist()
+        )
+        metadata = email.message_from_bytes(wheel.read(metadata))
+        assert metadata["Version"] == project["version"]
+        assert metadata["Description-Content-Type"] == "text/markdown"
+        supported = SpecifierSet(metadata["Requires-Python"])
+        assert ("3.13" in supported) == is_arm
+        assert ("3.14" in supported) != is_arm
+        assert "winml/modelkit/session/qairt/compile_qairt_bin.py" in wheel.namelist()
+        requirements = metadata.get_all("Requires-Dist") or []
+    # CPython 3.14 reports the ARM64 host for both native and emulated interpreters.
+    env = {"sys_platform": "win32", "platform_machine": "ARM64", "extra": ""}
+    active = {
+        r.name: r
+        for r in map(Requirement, requirements)
+        if r.marker is None or r.marker.evaluate(env)
+    }
+    assert {"ml-dtypes", "numpy", "onnx", "onnxruntime-windowsml", "windowsml"} <= active.keys()
+    assert {
+        "torch",
+        "torchvision",
+        "pandas",
+        "transformers",
+        "optimum",
+        "optimum-onnx",
+        "onnxscript",
+    } <= active.keys()
+    if is_arm:
+        assert {"datasets", "pyarrow"}.isdisjoint(active)
+        assert {"torch-cpu", "export"}.isdisjoint(metadata.get_all("Provides-Extra", []))
+        assert "llama" in active["windowsml"].extras
+    else:
+        assert {"datasets", "pyarrow"} <= active.keys()
+        assert "windowsml-llama-core" not in active
+        assert "llama" not in active["windowsml"].extras
 
 
 @pytest.mark.network
@@ -172,11 +257,16 @@ def test_qnn_extra_installs_compatible_runtime_from_built_wheel(tmp_path: Path) 
         for raw in installed["requirements"]
         if (requirement := Requirement(raw)).name == "onnxruntime-windowsml"
     )
+    windowsml_requirement = next(
+        requirement
+        for raw in installed["requirements"]
+        if (requirement := Requirement(raw)).name == "windowsml"
+    )
 
     assert installed["onnxruntime"] is None
     assert installed["onnxruntime_windowsml"] in runtime_requirement.specifier
     assert installed["onnxruntime_qnn"] is None
-    assert installed["windowsml"] == "2.0.300"
+    assert installed["windowsml"] in windowsml_requirement.specifier
     assert installed["dml_available"] is True
     assert installed["qnn_extra_provided"] is True
     assert installed["qnn_catalog_configured"] is True

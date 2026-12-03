@@ -34,6 +34,7 @@ class GpuTimingError(ValueError):
 @dataclass(frozen=True)
 class RunKey:
     """Runtime ETW RunKey."""
+
     process_id: int
     run_id: int
 
@@ -41,6 +42,7 @@ class RunKey:
 @dataclass(frozen=True)
 class GpuSubmission:
     """Runtime ETW GpuSubmission."""
+
     key: RunKey
     path: int
     frequency: int
@@ -63,6 +65,7 @@ class GpuSubmission:
 @dataclass(frozen=True)
 class GpuTimingResult:
     """Runtime ETW GpuTimingResult."""
+
     samples_ms: tuple[float, ...]
     expected_runs: int
     recorded_runs: int

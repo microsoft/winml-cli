@@ -237,9 +237,7 @@ class TestOptimizeInvocation:
         assert result.exit_code == 0, result.output
         assert "Nodes: 10 -> 10 (no change)" in result.output
 
-    def test_device_target_forwarded_to_optimizer(
-        self, runner: CliRunner, tmp_path: Path
-    ) -> None:
+    def test_device_target_forwarded_to_optimizer(self, runner: CliRunner, tmp_path: Path) -> None:
         model_file = tmp_path / "model.onnx"
         model_file.touch()
         mock_model = _make_mock_model()
@@ -265,8 +263,7 @@ class TestOptimizeInvocation:
         assert requested_target.ep == "auto"
         assert requested_target.device == "gpu"
         assert (
-            mock_opt_cls.return_value.optimize.call_args.kwargs["ep_device"]
-            is resolved_ep_device
+            mock_opt_cls.return_value.optimize.call_args.kwargs["ep_device"] is resolved_ep_device
         )
 
     def test_disable_graph_optimization_without_enabling_rewrites(
@@ -293,9 +290,7 @@ class TestOptimizeInvocation:
         assert "backend" not in kwargs
         assert "resize_tf_half_pixel_for_nn_to_asymmetric" not in kwargs
 
-    def test_backend_option_removed(
-        self, runner: CliRunner, tmp_path: Path
-    ) -> None:
+    def test_backend_option_removed(self, runner: CliRunner, tmp_path: Path) -> None:
         model_file = tmp_path / "model.onnx"
         model_file.touch()
 
@@ -316,9 +311,7 @@ class TestOptimizeInvocation:
 _ANALYZE_MODEL = "winml.modelkit.optim.analyze_model"
 
 
-def _make_finding(
-    name: str = "clamp-constant-values", node_domain: str = ""
-) -> MagicMock:
+def _make_finding(name: str = "clamp-constant-values", node_domain: str = "") -> MagicMock:
     """Build a stand-in CapabilityFinding for renderer tests."""
     from winml.modelkit.optim import CapabilityFinding, NodeRef
 
@@ -408,9 +401,7 @@ class TestCheckOptim:
         assert result.exit_code == 0, result.output
         assert "No registered optimizations" in result.output
 
-    def test_check_optim_forwards_resolved_target(
-        self, runner: CliRunner, tmp_path: Path
-    ) -> None:
+    def test_check_optim_forwards_resolved_target(self, runner: CliRunner, tmp_path: Path) -> None:
         model_file = tmp_path / "model.onnx"
         model_file.touch()
         target = MagicMock(ep="DmlExecutionProvider", device="gpu")

@@ -26,7 +26,12 @@ from winml.modelkit.export.cgc import (
 
 class _CompilerError(RuntimeError):
     def __init__(
-        self, result: Enum, *, message: str = "", op_name: str = "", file_path: str = "",
+        self,
+        result: Enum,
+        *,
+        message: str = "",
+        op_name: str = "",
+        file_path: str = "",
     ) -> None:
         super().__init__(message)
         self.result = result
@@ -41,20 +46,31 @@ def foundry_api(monkeypatch: pytest.MonkeyPatch) -> Mock:
     errors = {
         name: type(name, (_CompilerError,), {})
         for name in (
-            "UnsupportedOperationError", "MissingExternalDataFileError", "ShapeInferenceError",
+            "UnsupportedOperationError",
+            "MissingExternalDataFileError",
+            "ShapeInferenceError",
         )
     }
     api = Mock(
         spec=[
-            "CompileOptions", "CompilerError", "Result",
-            "SourceFormat", "Target", "SerializationFormat", "OverrideDynamicDimsByDimName",
+            "CompileOptions",
+            "CompilerError",
+            "Result",
+            "SourceFormat",
+            "Target",
+            "SerializationFormat",
+            "OverrideDynamicDimsByDimName",
             *errors,
         ],
         CompilerError=_CompilerError,
-        Result=Enum("Result", [
-            "ERROR_UNSUPPORTED_OPERATION",
-            "ERROR_MISSING_EXTERNAL_DATA_FILE", "ERROR_SHAPE_INFERENCE_FAILED",
-        ]),
+        Result=Enum(
+            "Result",
+            [
+                "ERROR_UNSUPPORTED_OPERATION",
+                "ERROR_MISSING_EXTERNAL_DATA_FILE",
+                "ERROR_SHAPE_INFERENCE_FAILED",
+            ],
+        ),
         CompileOptions=Mock(side_effect=SimpleNamespace),
         **errors,
     )
@@ -242,7 +258,11 @@ def test_external_mlir_failure_preserves_existing_bundle(tmp_path: Path) -> None
 @pytest.mark.parametrize("weights_mode", ["external", "absent", "embedded"])
 @pytest.mark.parametrize("failure", [None, "backup", "weights", "metadata", "model"])
 def test_mlir_bundle_publication(
-    tmp_path: Path, monkeypatch, existing: bool, weights_mode: str, failure: str | None,
+    tmp_path: Path,
+    monkeypatch,
+    existing: bool,
+    weights_mode: str,
+    failure: str | None,
 ) -> None:
     source = tmp_path / "source.onnx"
     model = _make_model()
@@ -259,7 +279,8 @@ def test_mlir_bundle_publication(
             return _MlirModule(b"module { cgc.test }")
 
     monkeypatch.setattr(
-        "winml.modelkit.export.cgc.exporter.create_foundry_compiler", Compiler,
+        "winml.modelkit.export.cgc.exporter.create_foundry_compiler",
+        Compiler,
     )
     if existing:
         exporter.export_onnx(source, output)
@@ -280,7 +301,9 @@ def test_mlir_bundle_publication(
     }
     real_replace = Path.replace
     failure_names = {
-        "weights": "model.mlir.data", "metadata": "model_metadata.json", "model": "model.mlir",
+        "weights": "model.mlir.data",
+        "metadata": "model_metadata.json",
+        "model": "model.mlir",
     }
     triggered = False
 
@@ -407,9 +430,11 @@ def test_dynamic_input_diagnostic_preserves_explicit_overrides(tmp_path, capsys,
     overrides = dict(zip(shape[:2], (2, 5), strict=True))
     if complete:
         overrides[shape[2]] = 7
-    exporter = CGCExporter(CGCOptions(
-        freeze_dims=",".join(f"{name}={size}" for name, size in overrides.items()),
-    ))
+    exporter = CGCExporter(
+        CGCOptions(
+            freeze_dims=",".join(f"{name}={size}" for name, size in overrides.items()),
+        )
+    )
     with patch.object(exporter, "_export_mlir") as convert:
         if complete:
             exporter.export_onnx(source, tmp_path / "model.mlir")
@@ -492,9 +517,7 @@ def test_freeze_dims_are_forwarded_to_foundry(tmp_path: Path, foundry_api) -> No
         "winml.modelkit.export.cgc.exporter.create_foundry_compiler",
         return_value=FakeCompiler(),
     ):
-        CGCExporter(
-            CGCOptions(freeze_dims="batch=1,seq=128")
-        ).export_onnx(source, output)
+        CGCExporter(CGCOptions(freeze_dims="batch=1,seq=128")).export_onnx(source, output)
     foundry_api.OverrideDynamicDimsByDimName.assert_called_once_with({"batch": 1, "seq": 128})
 
 
@@ -538,7 +561,8 @@ def test_exporter_formats_foundry_diagnostics(
     expected: str,
 ) -> None:
     error = getattr(foundry_api, error_type)(
-        getattr(foundry_api.Result, result_name), **details,
+        getattr(foundry_api.Result, result_name),
+        **details,
     )
     with (
         patch(

@@ -183,9 +183,7 @@ class TestResolveHfOnnxPathDiscovery:
             ) as mock_list,
             pytest.raises(FileNotFoundError) as exc_info,
         ):
-            resolve_hf_onnx_path(
-                "onnx-community/sam3-tracker-ONNX/onnx/vision_encoder.onnx"
-            )
+            resolve_hf_onnx_path("onnx-community/sam3-tracker-ONNX/onnx/vision_encoder.onnx")
 
         msg = str(exc_info.value)
         # Names the bad path and the repo
@@ -202,8 +200,7 @@ class TestResolveHfOnnxPathDiscovery:
         mock_list.assert_called_once()
         assert (
             mock_list.call_args.args[0] == "onnx-community/sam3-tracker-ONNX"
-            or mock_list.call_args.kwargs.get("repo_id")
-            == "onnx-community/sam3-tracker-ONNX"
+            or mock_list.call_args.kwargs.get("repo_id") == "onnx-community/sam3-tracker-ONNX"
         )
 
     def test_missing_file_listing_failure_falls_back_gracefully(self) -> None:

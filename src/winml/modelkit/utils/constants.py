@@ -112,13 +112,11 @@ def resolve_runtime_api_backend(
         if backend is not None:
             raise ValueError("--backend is only supported with --runtime winml-runtime.")
         return None
-    is_mlir = (
-        isinstance(model_path, (str, Path))
-        and Path(model_path).suffix.lower() == ".mlir"
-    )
+    is_mlir = isinstance(model_path, (str, Path)) and Path(model_path).suffix.lower() == ".mlir"
     if is_mlir and backend == "ort":
         raise ValueError("MLIR inputs require the CGC backend.")
     return "cgc" if is_mlir or backend is None else backend
+
 
 # Output formats selectable via ``winml export --target``.
 ExportTarget = Literal["onnx", "cgir"]
