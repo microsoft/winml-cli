@@ -123,6 +123,7 @@ class EPCatalog:
         name: str
         dll_name: str
         vendor_requirements: frozenset[str]
+        dll_aliases: tuple[str, ...] = ()
 
     __slots__ = ("_by_dll", "_by_name", "_initialized")
 
@@ -136,7 +137,10 @@ class EPCatalog:
     def __init__(self, entries: Iterable[EPCatalog.Row]) -> None:
         by_name: dict[str, EPCatalog.Row] = {e.name: e for e in entries}
         by_dll: dict[str, str] = {
-            e.dll_name.casefold(): e.name for e in by_name.values() if e.dll_name
+            dll.casefold(): e.name
+            for e in by_name.values()
+            for dll in (e.dll_name, *e.dll_aliases)
+            if dll
         }
         object.__setattr__(self, "_by_name", MappingProxyType(by_name))
         object.__setattr__(self, "_by_dll", MappingProxyType(by_dll))
@@ -199,8 +203,9 @@ EP_CATALOG = EPCatalog(
         ),
         EPCatalog.Row(
             name="VitisAIExecutionProvider",
-            dll_name="onnxruntime_providers_vitisai.dll",
+            dll_name="onnxruntime_vitisai_ep.dll",
             vendor_requirements=frozenset({"AMD"}),
+            dll_aliases=("onnxruntime_providers_vitisai.dll",),
         ),
         # TODO(ep_path): MIGraphX DLL leaf is unverified; mirrors the VitisAI
         # naming convention. Confirm by inspecting an installed MSIX. See
@@ -1426,9 +1431,18 @@ class MSIXPackageSource(EPSource):
         return self.eps
 
 
+def _is_preferred_ep_dll(dll: Path) -> bool:
+    ep_name = EP_CATALOG.ep_for_dll(dll.name)
+    if ep_name is None:
+        return False
+    preferred = EP_CATALOG.dll_name_for(ep_name)
+    return preferred is not None and dll.name.casefold() == preferred.casefold()
+
+
 def _list_msix_eps(
     family_name_prefixes: tuple[str, ...] = (
         "MicrosoftCorporationII.WinML.",
+        "Microsoft.WinML.",
         "WindowsWorkload.EP.",
     ),
 ) -> list[MSIXPackageSource]:
@@ -1443,8 +1457,9 @@ def _list_msix_eps(
     no recognizable EP DLL are skipped silently.
 
     Args:
-        family_name_prefixes: Default catches both publishing channels:
-            ``"MicrosoftCorporationII.WinML."`` for the public WinML EP
+        family_name_prefixes: Default catches the installed WinML EP channels:
+            ``"MicrosoftCorporationII.WinML."`` and ``"Microsoft.WinML."``
+            for the public WinML EP
             catalog channel (Windows Update D-week KB delivery, the
             family the WinAppSDK ``ExecutionProviderCatalog`` binds), and
             ``"WindowsWorkload.EP."`` for the OEM/Windows-Workloads
@@ -1491,11 +1506,24 @@ def _list_msix_eps(
         installed_path = Path(str(p.installed_path))
         try:
             ep_dir = installed_path / "ExecutionProvider"
-            candidates = list(ep_dir.glob("onnxruntime_providers_*.dll")) if ep_dir.is_dir() else []
-            # Fallback: scan one level down if the conventional layout
-            # is not used by some future vendor.
-            if not candidates:
-                candidates = list(installed_path.glob("**/onnxruntime_providers_*.dll"))
+            candidates = (
+                [
+                    dll
+                    for dll in ep_dir.glob("*.dll")
+                    if dll.is_file() and EP_CATALOG.ep_for_dll(dll.name) is not None
+                ]
+                if ep_dir.is_dir()
+                else []
+            )
+            # A legacy DLL must not hide a preferred plugin in another layout.
+            if not any(_is_preferred_ep_dll(dll) for dll in candidates):
+                candidates.extend(
+                    dll
+                    for dll in installed_path.rglob("*.dll")
+                    if dll.parent != ep_dir
+                    and dll.is_file()
+                    and EP_CATALOG.ep_for_dll(dll.name) is not None
+                )
         except Exception as e:
             logger.debug(
                 "list_msix_eps: cannot scan %s for EP DLLs (%s); skipping",
@@ -1506,7 +1534,14 @@ def _list_msix_eps(
 
         ep_name: str | None = None
         chosen_dll: Path | None = None
-        for dll in candidates:
+        for dll in sorted(
+            candidates,
+            key=lambda path: (
+                not _is_preferred_ep_dll(path),
+                path.parent != ep_dir,
+                str(path).casefold(),
+            ),
+        ):
             mapped = EP_CATALOG.ep_for_dll(dll.name)
             if mapped is not None:
                 ep_name = mapped
@@ -1727,6 +1762,14 @@ def _parse_winmlcli_ep_path(ep_name: str | None = None) -> list[EPSource]:
             if not dll:
                 continue  # bundled EPs have no DLL filename
             sources.append(DirectorySource(root=p, dll_patterns={ep: dll}))
+        for dll_path in sorted(p.glob("*.dll")):
+            ep = EP_CATALOG.ep_for_dll(dll_path.name)
+            if ep is not None and dll_path.is_file() and not _is_preferred_ep_dll(dll_path):
+                sources.append(
+                    DirectorySource(
+                        root=p, dll_patterns={ep: dll_path.name}, literal_filenames=True
+                    )
+                )
     return sources
 
 
