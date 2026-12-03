@@ -92,6 +92,7 @@ winml compile --compiler offdevice --ep vitisai --ep-options target=X2 -m quanti
 
 `--list-eps` reports supported providers and discovered payloads; a supported
 provider may still have no installed payload.
+PyPI payload discovery is not supported for off-device compilation.
 
 | EP | Selector | Expected value |
 |---|---|---|

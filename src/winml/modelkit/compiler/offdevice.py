@@ -43,7 +43,9 @@ def _compilation_entries(
     return [
         entry
         for entry in discover_all_eps(extra_sources=overrides)
-        if entry.ep_name == provider and (source is None or _entry_source_tag(entry) == source)
+        if entry.ep_name == provider
+        and _entry_source_tag(entry) != "pypi"
+        and (source is None or _entry_source_tag(entry) == source)
     ]
 
 

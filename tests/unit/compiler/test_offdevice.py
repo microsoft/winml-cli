@@ -31,7 +31,7 @@ from winml.modelkit.compiler import (
     list_compilation_targets,
     offdevice,
 )
-from winml.modelkit.ep_path import DirectorySource, EPEntry
+from winml.modelkit.ep_path import DirectorySource, EPEntry, PyPISource
 from winml.modelkit.session import (
     EPDeviceTarget,
     WinMLEPRegistry,
@@ -111,6 +111,26 @@ def payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         unregister=unregister,
         get_devices=get_devices,
     )
+
+
+@pytest.mark.parametrize("source", [None, "pypi"])
+def test_compilation_discovery_excludes_pypi_payloads(
+    source: str | None, payload: SimpleNamespace
+) -> None:
+    entry = payload.entry
+    payload.discovery.return_value = [
+        EPEntry(
+            ep_name=entry.ep_name,
+            dll_path=entry.dll_path,
+            source=PyPISource(
+                distribution="onnxruntime-ep-openvino",
+                relative_dll=entry.dll_path.name,
+                eps=(entry.ep_name,),
+            ),
+        )
+    ]
+
+    assert offdevice._compilation_entries("openvino", source) == []
 
 
 @pytest.mark.parametrize(
