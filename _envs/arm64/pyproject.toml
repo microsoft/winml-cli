@@ -18,7 +18,7 @@ dependencies = [
   "onnxscript==0.7.2", "optimum==2.1.0", "optimum-onnx==0.1.0", "pandas==3.1.1",
   "plotext>=5.3.2,<6", "psutil>=7", "pydantic>=2", "requests>=2.32.5",
   "rich>=14", "snakemd>=2", "torch>=2.9.1", "torchvision>=0.24.1",
-  "tqdm>=4.67", "transformers==4.57.6", "windowsml[llama]==2.9.36a0",
+  "tqdm>=4.67", "transformers==5.10.1", "windowsml[llama]==2.9.36a0",
 ]
 
 [project.optional-dependencies]
