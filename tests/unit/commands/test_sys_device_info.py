@@ -44,6 +44,10 @@ def no_native_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
         "winml.modelkit.sysinfo.enumerate_compute_adapters",
         list,
     )
+    monkeypatch.setattr(
+        "winml.modelkit.commands.sys._get_gpu_hags_status",
+        lambda _luid: "Unknown",
+    )
 
 
 def _fake_ep_info(

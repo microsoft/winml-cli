@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
+import json
 import logging
 import subprocess
 import uuid
@@ -214,6 +216,143 @@ def test_native_luid_to_pci_bridge_closes_adapter(monkeypatch, query_fails, capl
     dll.D3DKMTCloseAdapter.assert_called_once()
 
 
+@pytest.fixture
+def native_hags_query(monkeypatch):
+    value = int(uuid.uuid4()) & ((1 << 64) - 1)
+    luid = format_pdh_luid(str(value))
+    handle = value & 0xFFFFFFFF
+
+    def open_adapter(pointer):
+        adapter = ctypes.cast(pointer, ctypes.POINTER(power._OpenAdapterFromLUID)).contents
+        assert adapter.luid.low == value & 0xFFFFFFFF
+        assert adapter.luid.high & 0xFFFFFFFF == value >> 32
+        adapter.handle = handle
+        return 0
+
+    dll = SimpleNamespace(
+        D3DKMTOpenAdapterFromLuid=MagicMock(side_effect=open_adapter),
+        D3DKMTIsFeatureEnabled=MagicMock(return_value=0),
+        D3DKMTCloseAdapter=MagicMock(return_value=0),
+    )
+    monkeypatch.setattr(power.sys, "platform", "win32")
+    monkeypatch.setattr(power.ctypes, "WinDLL", lambda _: dll, raising=False)
+    return luid, handle, dll
+
+
+@pytest.mark.parametrize(
+    ("enabled", "known", "driver_support", "config_support"),
+    itertools.product((False, True), repeat=4),
+)
+def test_hags_uses_effective_enabled_and_known_flags(
+    native_hags_query, enabled, known, driver_support, config_support
+):
+    luid, handle, dll = native_hags_query
+
+    def query_feature(pointer):
+        query = ctypes.cast(pointer, ctypes.POINTER(power._FeatureQuery)).contents
+        assert query.handle == handle
+        assert query.feature_id == 0
+        query.version = 1
+        bits = (enabled, known, driver_support, config_support)
+        query.flags = sum(int(bit) << index for index, bit in enumerate(bits))
+        return 0
+
+    dll.D3DKMTIsFeatureEnabled.side_effect = query_feature
+    expected = ("On" if enabled else "Off") if known else "Unknown"
+    assert power._get_gpu_hags_status(luid) == expected
+    dll.D3DKMTCloseAdapter.assert_called_once()
+    closed = ctypes.cast(
+        dll.D3DKMTCloseAdapter.call_args.args[0], ctypes.POINTER(power._CloseAdapter)
+    ).contents
+    assert closed.handle == handle
+
+
+@pytest.mark.parametrize("failure", ["open", "query", "missing_api"])
+def test_hags_unavailable_is_unknown_and_releases_owned_handles(native_hags_query, failure, caplog):
+    luid, _, dll = native_hags_query
+    if failure == "open":
+        dll.D3DKMTOpenAdapterFromLuid.side_effect = None
+        dll.D3DKMTOpenAdapterFromLuid.return_value = -1
+    elif failure == "query":
+        dll.D3DKMTIsFeatureEnabled.return_value = -1
+    else:
+        del dll.D3DKMTIsFeatureEnabled
+
+    with caplog.at_level(logging.DEBUG, logger=power.__name__):
+        assert power._get_gpu_hags_status(luid) == "Unknown"
+    assert "Cannot query HAGS" in caplog.text
+    if failure == "open":
+        dll.D3DKMTCloseAdapter.assert_not_called()
+    else:
+        dll.D3DKMTCloseAdapter.assert_called_once()
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_hags_without_windows_or_identity_does_not_load_native_api(monkeypatch, platform):
+    monkeypatch.setattr(power.sys, "platform", platform)
+    load = MagicMock()
+    monkeypatch.setattr(power.ctypes, "WinDLL", load, raising=False)
+    assert power._get_gpu_hags_status(None) == "Unknown"
+    if platform != "win32":
+        assert power._get_gpu_hags_status(format_pdh_luid(str(uuid.uuid4().int))) == "Unknown"
+    load.assert_not_called()
+
+
+def test_hags_close_failure_preserves_status_and_logs(native_hags_query, caplog):
+    luid, _, dll = native_hags_query
+
+    def query_feature(pointer):
+        query = ctypes.cast(pointer, ctypes.POINTER(power._FeatureQuery)).contents
+        query.flags = sum(1 << index for index in range(2))
+        return 0
+
+    dll.D3DKMTIsFeatureEnabled.side_effect = query_feature
+    dll.D3DKMTCloseAdapter.return_value = -1
+    assert power._get_gpu_hags_status(luid) == "On"
+    assert "D3DKMTCloseAdapter failed" in caplog.text
+
+
+def test_hags_stays_with_each_gpu_in_text_and_json(monkeypatch, capsys):
+    adapters = [
+        DXCoreAdapterInfo(
+            device_type=device_type,
+            name="Identical adapter",
+            luid=format_pdh_luid(str(index)),
+            vendor_id=0,
+            device_id=0,
+        )
+        for index, device_type in enumerate(("GPU", "GPU", "GPU", "NPU"), start=1)
+    ]
+    statuses = {
+        adapter.luid: status
+        for adapter, status in zip(adapters, ("On", "Off", "Unknown"), strict=False)
+    }
+    monkeypatch.setattr("winml.modelkit.sysinfo.enumerate_compute_adapters", lambda: adapters[::-1])
+    for cls in ("GPU", "NPU", "CPU"):
+        monkeypatch.setattr(f"winml.modelkit.sysinfo.{cls}.get_all", list)
+    query = MagicMock(side_effect=statuses.__getitem__)
+    monkeypatch.setattr(sysmod, "_get_gpu_hags_status", query)
+
+    devices = sysmod._gather_device_info()
+    assert query.call_count == len(statuses)
+    for device in devices:
+        details = device["details"]
+        if device["type"] == "GPU":
+            assert details["hags"] == statuses[details["luid"]]
+        else:
+            assert "hags" not in details
+    console = Console(record=True, force_terminal=False, width=200)
+    monkeypatch.setattr(sysmod, "console", console)
+    sysmod._output_device_text(devices)
+    rendered = console.export_text()
+    assert rendered.count("HAGS:") == len(statuses)
+    for status in statuses.values():
+        assert f"HAGS: {status}" in rendered
+    capsys.readouterr()
+    sysmod._render_json({"devices": devices}, False)
+    assert json.loads(capsys.readouterr().out)["devices"] == devices
+
+
 def test_identical_devices_join_by_identity_and_render_both_limits(
     monkeypatch, generated_power_report
 ):
@@ -236,6 +375,7 @@ def test_identical_devices_join_by_identity_and_render_both_limits(
         power, "_get_nvidia_power_limits", lambda: power._parse_nvidia_power_limits(output)
     )
     monkeypatch.setattr(power, "_get_gpu_pci_bus_id", identities.__getitem__)
+    monkeypatch.setattr(sysmod, "_get_gpu_hags_status", lambda _luid: "Unknown")
 
     devices = sysmod._gather_device_info()
     assert len(devices) == len(adapters)

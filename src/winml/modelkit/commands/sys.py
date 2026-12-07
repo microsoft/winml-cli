@@ -50,7 +50,11 @@ from ..session import WinMLEPRegistry
 from ..sysinfo import OS
 from ..utils import cli as cli_utils
 from ..utils.logging import configure_logging
-from ._sys_power import _enrich_nvidia_power_limits, _get_active_power_scheme
+from ._sys_power import (
+    _enrich_nvidia_power_limits,
+    _get_active_power_scheme,
+    _get_gpu_hags_status,
+)
 
 
 if TYPE_CHECKING:
@@ -716,6 +720,8 @@ def _gather_device_info(
                             "shared_memory_mib": None,
                         }
                     )
+                if device_label == "GPU":
+                    entry["details"]["hags"] = _get_gpu_hags_status(entry["details"]["luid"])
                 if device_label == "GPU" and (
                     getattr(item, "vendor_id", None) == 0x10DE
                     or getattr(metadata_item, "vendor_id", None) == 0x10DE
@@ -863,6 +869,8 @@ def _output_device_text(devices: list[dict[str, Any]]) -> None:
             ]
             if arch := details.get("architecture"):
                 parts.append(f"Architecture: {arch}")
+            if dev["type"] == "GPU":
+                parts.append(f"HAGS: {details.get('hags', 'Unknown')}")
             console.print("             " + "\n             ".join(parts))
             if dev["type"] in ("NPU", "GPU"):
                 dedicated_memory = details.get("dedicated_memory_mib")
