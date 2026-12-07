@@ -3065,6 +3065,14 @@ identically named GPUs remain distinct. Limits are included in the full report
 and <code>--list-device</code>, in both text and JSON. Unsupported (<code>N/A</code>) limits are omitted;
 missing <code>nvidia-smi</code> does not prevent device enumeration. Query or identity
 resolution failures are logged without discarding the rest of the report.</p>
+<p>GPU rows also show the effective hardware-accelerated GPU scheduling (HAGS)
+status: <code>On</code>, <code>Off</code>, or <code>Unknown</code>. This read-only Windows query uses
+<code>D3DKMTIsFeatureEnabled</code> and each adapter's LUID, not the global registry
+preference; no elevation or PowerShell is required. The feature query requires
+Windows 11 24H2 or later. Older Windows versions, unavailable APIs, unknown
+features, or missing adapter identities report <code>Unknown</code>, with diagnostics at
+debug level, without preventing device enumeration. Text reports and
+<code>--list-device</code> show <code>HAGS</code>; JSON GPU <code>details</code> contain <code>hags</code> with the same values.</p>
 <p>Within the GPU class, devices are ordered by ONNX Runtime hardware metadata
 <code>DxgiHighPerformanceIndex</code> numerically (0 first), with LUID as a stable
 tie-breaker. This is the Windows DXGI high-performance preference, not DXCore
