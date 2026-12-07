@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Read-only power configuration probes for the system report."""
+"""Read-only power and GPU scheduling configuration probes for the system report."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 
@@ -136,45 +138,81 @@ class _CloseAdapter(ctypes.Structure):
     _fields_: ClassVar = [("handle", ctypes.c_uint32)]
 
 
+class _FeatureQuery(ctypes.Structure):
+    _fields_: ClassVar = [
+        ("handle", ctypes.c_uint32),
+        ("feature_id", ctypes.c_uint32),
+        ("version", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+    ]
+
+
+@contextmanager
+def _open_adapter_by_luid(luid: str) -> Iterator[tuple[ctypes.CDLL, int]]:
+    high, low = (int(part, 16) for part in luid.split("_"))
+    gdi32 = ctypes.WinDLL("gdi32")
+    open_adapter = gdi32.D3DKMTOpenAdapterFromLuid
+    close_adapter = gdi32.D3DKMTCloseAdapter
+    for function, structure in (
+        (open_adapter, _OpenAdapterFromLUID),
+        (close_adapter, _CloseAdapter),
+    ):
+        function.argtypes = [ctypes.POINTER(structure)]
+        function.restype = ctypes.c_int32
+    adapter = _OpenAdapterFromLUID(_LUID(low, high), 0)
+    status = open_adapter(ctypes.byref(adapter))
+    if status < 0:
+        raise OSError(f"D3DKMTOpenAdapterFromLuid returned 0x{status & 0xFFFFFFFF:08x}")
+    try:
+        yield gdi32, adapter.handle
+    finally:
+        status = close_adapter(ctypes.byref(_CloseAdapter(adapter.handle)))
+        if status < 0:
+            logger.warning("D3DKMTCloseAdapter failed for %s: 0x%08x", luid, status & 0xFFFFFFFF)
+
+
+def _get_gpu_hags_status(luid: str | None) -> str:
+    """Read effective per-adapter HAGS, never infer it from registry preferences."""
+    if sys.platform != "win32" or luid is None:
+        logger.debug("HAGS query is unavailable on this platform or without a GPU LUID")
+        return "Unknown"
+    try:
+        with _open_adapter_by_luid(luid) as (gdi32, handle):
+            query_feature = gdi32.D3DKMTIsFeatureEnabled
+            query_feature.argtypes = [ctypes.POINTER(_FeatureQuery)]
+            query_feature.restype = ctypes.c_int32
+            # DXGK_FEATURE_HWSCH = 0 (d3dukmdt.h); version and flags are outputs.
+            query = _FeatureQuery(handle, 0, 0, 0)
+            status = query_feature(ctypes.byref(query))
+            if status < 0:
+                raise OSError(f"D3DKMTIsFeatureEnabled returned 0x{status & 0xFFFFFFFF:08x}")
+            # DXGK_ISFEATUREENABLED_RESULT: Enabled bit 0, KnownFeature bit 1.
+            if query.flags & 2:
+                return "On" if query.flags & 1 else "Off"
+            logger.debug("HAGS is not a known feature for GPU LUID %s", luid)
+    except (OSError, AttributeError, ValueError) as exc:
+        logger.debug("Cannot query HAGS for GPU LUID %s: %s", luid, exc)
+    return "Unknown"
+
+
 def _get_gpu_pci_bus_id(luid: str) -> str | None:
     """Bridge a DXCore LUID to its PCI address, including identical GPUs."""
     if sys.platform != "win32":
         return None
     try:
-        high, low = (int(part, 16) for part in luid.split("_"))
-        gdi32 = ctypes.WinDLL("gdi32")
-        open_adapter = gdi32.D3DKMTOpenAdapterFromLuid
-        query_adapter = gdi32.D3DKMTQueryAdapterInfo
-        close_adapter = gdi32.D3DKMTCloseAdapter
-        for function, structure in (
-            (open_adapter, _OpenAdapterFromLUID),
-            (query_adapter, _QueryAdapterInfo),
-            (close_adapter, _CloseAdapter),
-        ):
-            function.argtypes = [ctypes.POINTER(structure)]
-            function.restype = ctypes.c_int32
-        adapter = _OpenAdapterFromLUID(_LUID(low, high), 0)
-        status = open_adapter(ctypes.byref(adapter))
-        if status < 0:
-            raise OSError(f"D3DKMTOpenAdapterFromLuid returned 0x{status & 0xFFFFFFFF:08x}")
-        try:
+        with _open_adapter_by_luid(luid) as (gdi32, handle):
+            query_adapter = gdi32.D3DKMTQueryAdapterInfo
+            query_adapter.argtypes = [ctypes.POINTER(_QueryAdapterInfo)]
+            query_adapter.restype = ctypes.c_int32
             address = _AdapterAddress()
             # KMTQAITYPE_ADAPTERADDRESS = 6 (d3dkmthk.h).
-            query = _QueryAdapterInfo(
-                adapter.handle, 6, ctypes.addressof(address), ctypes.sizeof(address)
-            )
+            query = _QueryAdapterInfo(handle, 6, ctypes.addressof(address), ctypes.sizeof(address))
             status = query_adapter(ctypes.byref(query))
             if status < 0:
                 raise OSError(f"D3DKMTQueryAdapterInfo returned 0x{status & 0xFFFFFFFF:08x}")
             # Windows' adapter address API exposes no PCI domain; do not
             # match readings from other domains by dropping that identity.
             return f"00000000:{address.bus:02x}:{address.device:02x}.{address.function:x}"
-        finally:
-            status = close_adapter(ctypes.byref(_CloseAdapter(adapter.handle)))
-            if status < 0:
-                logger.warning(
-                    "D3DKMTCloseAdapter failed for %s: 0x%08x", luid, status & 0xFFFFFFFF
-                )
     except (OSError, AttributeError, ValueError) as exc:
         logger.warning("Cannot resolve GPU PCI identity for LUID %s: %s", luid, exc)
         return None

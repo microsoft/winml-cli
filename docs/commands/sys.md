@@ -56,6 +56,15 @@ and `--list-device`, in both text and JSON. Unsupported (`N/A`) limits are omitt
 missing `nvidia-smi` does not prevent device enumeration. Query or identity
 resolution failures are logged without discarding the rest of the report.
 
+GPU rows also show the effective hardware-accelerated GPU scheduling (HAGS)
+status: `On`, `Off`, or `Unknown`. This read-only Windows query uses
+`D3DKMTIsFeatureEnabled` and each adapter's LUID, not the global registry
+preference; no elevation or PowerShell is required. The feature query requires
+Windows 11 24H2 or later. Older Windows versions, unavailable APIs, unknown
+features, or missing adapter identities report `Unknown`, with diagnostics at
+debug level, without preventing device enumeration. Text reports and
+`--list-device` show `HAGS`; JSON GPU `details` contain `hags` with the same values.
+
 Within the GPU class, devices are ordered by ONNX Runtime hardware metadata
 `DxgiHighPerformanceIndex` numerically (0 first), with LUID as a stable
 tie-breaker. This is the Windows DXGI high-performance preference, not DXCore
