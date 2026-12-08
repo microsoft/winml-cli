@@ -8,6 +8,8 @@ discover AGENTS.md automatically should load these files explicitly.
 
 ## Contribute a code change
 
+For AI-assisted PR reviews, see the [agent review guide](docs/agent-review.md).
+
 * Start by reading the project [README](./README.md) to understand the scope and goals of WinML CLI.
 * If your change is non-trivial or introduces new public facing APIs, please use the [feature request issue template](https://github.com/microsoft/winml-cli/issues/new) to discuss it with the team first.
 * For all other changes, you can directly create a pull request (PR) and we'll be happy to take a look.
