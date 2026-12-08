@@ -117,8 +117,8 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          if (Test-Path scripts/ci/summarize-junit.ps1) {
-            ./scripts/ci/summarize-junit.ps1 -ResultsDirectory "${{ runner.temp }}/pytest-results"
+          if (Test-Path scripts/ci/summarize_junit.py) {
+            uv run --no-project --python 3.14 python scripts/ci/summarize_junit.py --results-directory "${{ runner.temp }}/pytest-results"
           }
 
       - name: Upload test results
