@@ -180,6 +180,9 @@ uv run pytest tests/
 
 ### Testing
 
+For failed GitHub Actions runs, use the [CI triage guide](docs/ci-triage.md)
+to connect diagnostics, repair revisions and revalidation evidence.
+
 New code *must* be accompanied by unit tests. Code coverage should aim at maintaining over 80% coverage.
 
 For a comprehensive local test inventory, run `tests/unit/build` separately:
