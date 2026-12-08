@@ -113,6 +113,14 @@ jobs:
           ) | Add-Content $env:GITHUB_STEP_SUMMARY
           exit 0
 
+      - name: Summarize JUnit failures
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path scripts/ci/summarize_junit.py) {
+            uv run --no-project --python 3.14 python scripts/ci/summarize_junit.py --results-directory "${{ runner.temp }}/pytest-results"
+          }
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
