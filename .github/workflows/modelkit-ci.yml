@@ -12,6 +12,8 @@ concurrency:
 
 jobs:
   test:
+    permissions:
+      contents: read
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -66,7 +68,56 @@ jobs:
         run: uv sync --locked --python 3.14 --all-extras
 
       - name: Run tests (${{ matrix.group }})
+        id: pytest
         shell: pwsh
         run: |
           uv run --no-sync python -m pytest ${{ matrix.paths }} --tb=short --no-cov `
+            --junitxml="${{ runner.temp }}/pytest-results/results.xml" `
             -m "not e2e and not npu and not gpu"
+
+      - name: Summarize test outcome
+        if: always()
+        shell: pwsh
+        env:
+          TEST_GROUP: ${{ matrix.group }}
+          TEST_OUTCOME: ${{ steps.pytest.outcome }}
+          RESULTS_DIR: ${{ runner.temp }}/pytest-results
+        run: |
+          New-Item -ItemType Directory -Force $env:RESULTS_DIR | Out-Null
+          $commit = $null
+          if (Test-Path .git) {
+            $commit = git rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -ne 0) { $commit = $null }
+          }
+          $metadata = [ordered]@{
+            schemaVersion = 1
+            group = $env:TEST_GROUP
+            outcome = $env:TEST_OUTCOME
+            commit = $commit
+            workflowSha = $env:GITHUB_SHA
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+            runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+            junitPresent = (Test-Path (Join-Path $env:RESULTS_DIR 'results.xml'))
+          }
+          $metadata | ConvertTo-Json | Set-Content (Join-Path $env:RESULTS_DIR 'run.json') -Encoding utf8
+          @(
+            "### Tests: $env:TEST_GROUP"
+            ""
+            "Outcome: **$env:TEST_OUTCOME**"
+            ""
+            "JUnit report available: **$($metadata.junitPresent)**"
+            ""
+            "See the test-results-$env:TEST_GROUP artifact for structured results and run metadata."
+            "If the test step did not start or was interrupted, a missing report is not a passing result."
+          ) | Add-Content $env:GITHUB_STEP_SUMMARY
+          exit 0
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-results-${{ matrix.group }}
+          path: ${{ runner.temp }}/pytest-results/
+          retention-days: 14
+          if-no-files-found: warn
