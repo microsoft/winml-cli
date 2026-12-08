@@ -52,6 +52,7 @@ def _assert_successful_compile_call(
         model_path,
         output_path=None,
         config=compile_cli_mocks.compile_config,
+        overwrite=True,
     )
 
 
