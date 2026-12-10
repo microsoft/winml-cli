@@ -132,6 +132,10 @@ With `llama-server`, POST each prepared prompt in the largest bucket to
 `/tokenize` with `{"content": "<prompt>"}` and count the returned tokens.
 Allow additional space for the chat template (inspect it with `/apply-template`)
 and the requested generated tokens; one preflight prompt is not a worst-case bound.
+If a prompt fits but generation reaches the context limit, llama-server can
+return a `length` stop reason without failing the request. Especially for
+`long`, check generated token counts against `--max-new-tokens`: a successful
+preflight alone does not prove that the requested generation length fits.
 
 ## Step 2: Start a server
 
