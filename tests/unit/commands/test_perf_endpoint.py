@@ -644,6 +644,25 @@ def test_endpoint_without_dataset_does_not_import_the_datasets_package() -> None
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ([], "--dataset needs the Hugging Face datasets package"),
+        (["--prompt", "hi"], "--prompt cannot be combined with --dataset"),
+    ],
+)
+def test_cli_dataset_without_the_datasets_package_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: list[str], message: str
+) -> None:
+    # As on the native ARM64 build, which has no Hugging Face datasets package.
+    monkeypatch.setitem(sys.modules, "winml.modelkit.datasets", None)
+    folder = tmp_path / "prompts"
+    _write_prompts(folder)
+    result = CliRunner().invoke(perf, ["--endpoint", BASE_URL, "--dataset", str(folder), *extra])
+    assert result.exit_code == 2
+    assert message in " ".join(result.output.split())
+
+
 def test_reasoning_text_gets_its_own_hash() -> None:
     sample = EndpointRequestSample.from_timing(
         "timed", 0, _timing(arrivals=[0.1, 0.2], completion=2)

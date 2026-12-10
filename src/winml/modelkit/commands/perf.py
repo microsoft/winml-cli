@@ -3765,17 +3765,24 @@ def _load_endpoint_dataset(
         if provided:
             raise click.UsageError(f"{', '.join(provided)} only applies with --dataset.")
         return None
-    # Imported only with --dataset: the datasets package loads torch and onnxruntime.
-    from ..datasets import load_prompts
-    from ..eval import DatasetConfig
-    from ..utils.eval_utils import DatasetValidationError
-
     for name in ("prompt", "prompt_file"):
         if cli_utils.is_cli_provided(ctx, name):
             raise click.UsageError(
                 f"{_option_flag(ctx, name)} cannot be combined with --dataset, which supplies "
                 "the prompts."
             )
+    # Imported only with --dataset: the datasets package loads torch and onnxruntime.
+    try:
+        from ..datasets import load_prompts
+    except ImportError as exc:
+        raise click.UsageError(
+            f"--dataset needs the Hugging Face datasets package, which this environment "
+            f"lacks ({exc}). Use the x64 winml-cli environment; the native ARM64 build "
+            "does not include it."
+        ) from exc
+    from ..eval import DatasetConfig
+    from ..utils.eval_utils import DatasetValidationError
+
     # perf's defaults (the only split, every row, no shuffle) replace eval's.
     fields: dict[str, Any] = {
         "split": None,

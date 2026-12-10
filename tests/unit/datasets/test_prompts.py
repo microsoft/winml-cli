@@ -198,9 +198,13 @@ def test_load_prompts_drops_null_struct_fields_from_messages(tmp_path: Path) -> 
     assert load_prompts(_config(wider)).prompts[2].messages[0]["name"] == "bob"
 
 
-def test_normalize_prompt_rejects_values_that_are_not_json() -> None:
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_normalize_prompt_rejects_values_that_are_not_json(value: float) -> None:
     import datetime
 
     message = {"role": "user", "content": "hi", "sent": datetime.datetime(2026, 1, 1)}
     with pytest.raises(DatasetValidationError, match="Row 3: the prompt has a message value"):
         _normalize_prompt([message], 3)
+    # httpx refuses NaN and Infinity in request bodies.
+    with pytest.raises(DatasetValidationError, match="Row 4: the prompt has a message value"):
+        _normalize_prompt([{"role": "user", "content": "hi", "score": value}], 4)

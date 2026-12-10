@@ -145,8 +145,12 @@ has several splits, and `--dataset-name` and `--dataset-revision` for a Hugging
 Face dataset.
 
 A request the server fails stops the run, and no report is written; the error
-names the request, prompt ID and row. The server's context must fit the longest
-prompt plus `--max-new-tokens`.
+names the request, prompt ID and row. A server such as llama-server fails a
+request only when the prompt alone exceeds its context. When the prompt fits but
+the prompt plus `--max-new-tokens` does not, it stops at the context limit with
+a `length` stop reason and no error, so that request's generated tokens and
+duration are shorter than requested. Size the server's context to fit the
+longest prompt plus `--max-new-tokens`.
 
 The console report adds a table per cohort column, with request count, TTFT,
 decode throughput and request duration for each cohort value.

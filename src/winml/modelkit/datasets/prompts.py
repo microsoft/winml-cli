@@ -212,7 +212,8 @@ def _normalize_prompt(value: object, row_index: int) -> list[dict[str, Any]]:
                 ):
                     raise fail("has a message without a 'role' string and 'content'")
             try:
-                json.dumps(messages)
+                # httpx encodes request bodies with allow_nan=False.
+                json.dumps(messages, allow_nan=False)
             except (TypeError, ValueError) as exc:
                 raise fail(f"has a message value that is not JSON ({exc})") from exc
             return messages
