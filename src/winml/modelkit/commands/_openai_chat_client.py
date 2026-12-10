@@ -26,7 +26,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     import httpx
 
@@ -71,7 +71,7 @@ def normalize_base_url(url: str) -> str:
             f"'{url}' is not an http(s) URL. Pass the server's OpenAI base URL, "
             "for example http://127.0.0.1:8080/v1."
         )
-    if parts.query or parts.fragment:
+    if parts.query or parts.fragment or "?" in url or "#" in url:
         raise ValueError(f"'{scrub_url(url)}' must not have a query or fragment.")
     try:
         _ = parts.port
@@ -177,6 +177,24 @@ def _short(value: object) -> str:
     return text if len(text) <= _ERROR_BODY_LIMIT else text[:_ERROR_BODY_LIMIT] + "..."
 
 
+def iter_sse_lines(chunks: Iterable[bytes]) -> Iterator[str]:
+    """Split a byte stream into server-sent event lines.
+
+    SSE ends lines only at CR, LF or CRLF. ``httpx``'s ``iter_lines`` also
+    splits at U+0085, U+2028 and U+2029, which servers send raw inside JSON
+    ``data`` lines, so bytes are split here instead. A CR at the end of a chunk
+    waits for the next one, since an LF there completes the same line ending.
+    """
+    pending = b""
+    for chunk in chunks:
+        lines = (pending + chunk).splitlines(keepends=True)
+        pending = lines.pop() if lines and not lines[-1].endswith(b"\n") else b""
+        for line in lines:
+            yield line.rstrip(b"\r\n").decode("utf-8", errors="replace")
+    if pending:
+        yield pending.rstrip(b"\r\n").decode("utf-8", errors="replace")
+
+
 def iter_sse_data(lines: Iterator[str]) -> Iterator[str]:
     """Yield the ``data`` payload of each server-sent event, stopping at ``[DONE]``.
 
@@ -229,20 +247,26 @@ class OpenAIChatClient:
         self.base_url = normalize_base_url(base_url)
         key = api_key if api_key is not None else os.environ.get(API_KEY_ENV)
         key = key.strip() if key else key
-        if key and any(ord(char) < 0x20 or ord(char) == 0x7F for char in key):
+        if key and (
+            not key.isascii() or any(ord(char) < 0x20 or ord(char) == 0x7F for char in key)
+        ):
             # Never echo the key: error text reaches consoles and CI logs.
-            raise EndpointError(f"{API_KEY_ENV} contains control characters; check its value.")
+            raise EndpointError(
+                f"{API_KEY_ENV} contains control or non-ASCII characters; check its value."
+            )
         headers = {"Accept": "text/event-stream"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        if transport is None and _is_loopback(self.base_url):
+            # httpx mounts environment and Windows registry proxies only when no
+            # transport is given, and those would carry loopback traffic too
+            # (NO_PROXY=localhost does not cover 127.0.0.1) and add their latency
+            # to every timing. The transport still honors SSL_CERT_FILE.
+            transport = httpx.HTTPTransport()
         self._client = httpx.Client(
             headers=headers,
             timeout=httpx.Timeout(timeout_s, connect=min(timeout_s, 30.0)),
             transport=transport,
-            # A proxy from the environment or the Windows registry would carry
-            # loopback traffic too (NO_PROXY=localhost does not cover 127.0.0.1)
-            # and add its latency to every timing.
-            trust_env=not _is_loopback(self.base_url),
         )
 
     def close(self) -> None:
@@ -324,7 +348,7 @@ class OpenAIChatClient:
                         f"POST {scrub_url(url)} returned HTTP {response.status_code}: "
                         f"{_short(response.text)}"
                     )
-                lines = response.iter_lines()
+                lines = iter_sse_lines(response.iter_bytes())
                 for payload in iter_sse_data(lines):
                     arrival = clock() - start
                     events += 1

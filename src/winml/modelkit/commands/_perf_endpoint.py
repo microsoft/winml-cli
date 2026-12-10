@@ -19,7 +19,8 @@ The client measures the shared request metrics:
 * ``request_duration_ms``: from sending the request to the end of the stream;
 * ``decode_token_durations_ms``: gaps between events that carry generated text;
 * ``steady_state_decode_tokens_per_second`` and ``steady_state_tpot_ms``:
-  ``generated_tokens - 1`` over the time from the first to the last text event.
+  the streamed tokens after the first one over the time from the first to the
+  last text event. An end-of-sequence token that no event carried is not counted.
   Speculative-decoding servers may stream several tokens per event, so these
   come from the token count, not the number of events. At one token per event
   they equal the Task stream values.
@@ -296,8 +297,16 @@ class EndpointRequestSample:
 
     @property
     def decode_tokens(self) -> int | None:
-        """Tokens generated after the first one."""
-        return self.generated_tokens - 1 if self.generated_tokens >= 2 else None
+        """Streamed tokens generated after the first one.
+
+        A reply that stops on end-of-sequence counts that token in
+        ``completion_tokens``, but no event carries it, so it falls outside the
+        timed span and is left out.
+        """
+        streamed = self.generated_tokens
+        if self.stop_reason == "stop" and streamed == len(self.token_event_arrivals_ms) + 1:
+            streamed -= 1
+        return streamed - 1 if streamed >= 2 else None
 
     @property
     def steady_state_decode_tokens_per_second(self) -> float | None:

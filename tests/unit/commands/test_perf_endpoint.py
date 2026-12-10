@@ -25,6 +25,7 @@ from winml.modelkit.commands._openai_chat_client import (
     EndpointError,
     OpenAIChatClient,
     iter_sse_data,
+    iter_sse_lines,
     scrub_url,
 )
 from winml.modelkit.commands._perf_endpoint import (
@@ -216,10 +217,11 @@ def test_api_key_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> 
     assert server.headers[0]["Authorization"] == "Bearer sk-test"
 
 
-def test_api_key_with_control_characters_is_rejected_without_echoing_it(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("key", ["sk-secret\rkey", "\ufeffsk-secret-key", "sk-secret\u200bkey"])
+def test_api_key_with_control_or_non_ascii_characters_is_rejected_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret\rkey")
+    monkeypatch.setenv("OPENAI_API_KEY", key)
     with pytest.raises(EndpointError) as excinfo:
         OpenAIChatClient(BASE_URL)
     assert "OPENAI_API_KEY" in str(excinfo.value)
@@ -227,7 +229,7 @@ def test_api_key_with_control_characters_is_rejected_without_echoing_it(
 
 
 @pytest.mark.parametrize(
-    ("url", "trust_env"),
+    ("url", "proxied"),
     [
         ("http://127.0.0.1:8080/v1", False),
         ("http://localhost:8080/v1", False),
@@ -235,9 +237,39 @@ def test_api_key_with_control_characters_is_rejected_without_echoing_it(
         ("https://api.example.com/v1", True),
     ],
 )
-def test_loopback_servers_bypass_environment_proxies(url: str, trust_env: bool) -> None:
+def test_loopback_servers_bypass_environment_proxies(
+    monkeypatch: pytest.MonkeyPatch, url: str, proxied: bool
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
     with OpenAIChatClient(url) as client:
-        assert client._client.trust_env is trust_env
+        # The environment stays trusted, so SSL_CERT_FILE still applies.
+        assert client._client.trust_env
+        assert bool(client._client._mounts) is proxied
+
+
+def test_iter_sse_lines_splits_only_at_cr_and_lf() -> None:
+    chunks = [
+        "data: a\u2028b\u0085c\r".encode(),
+        b"\n\r\n",
+        b"data: d\n",
+        b"\n",
+    ]
+    assert list(iter_sse_lines(chunks)) == ["data: a\u2028b\u0085c", "", "data: d", ""]
+
+
+def test_stream_chat_keeps_line_separator_characters_in_events() -> None:
+    # llama-server writes JSON with raw non-ASCII characters, U+2028 included.
+    events = [_chunk("a\u2028b"), *_final(completion=2)]
+    body = "".join(f"data: {json.dumps(event, ensure_ascii=False)}\n\n" for event in events)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        content = (body + "data: [DONE]\n\n").encode()
+        return httpx.Response(200, content=content, headers={"Content-Type": "text/event-stream"})
+
+    with OpenAIChatClient(BASE_URL, transport=httpx.MockTransport(handle)) as client:
+        timing = client.stream_chat(model="m", messages=[], max_tokens=2)
+    assert timing.response_text == "a\u2028b"
 
 
 class _TrackedStream(httpx.SyncByteStream):
@@ -298,6 +330,7 @@ def _timing(
     completion: int | None,
     timings: dict[str, Any] | None = None,
     cached: int | None = None,
+    finish_reason: str = "length",
 ) -> ChatStreamTiming:
     usage: dict[str, Any] | None = None
     if completion is not None:
@@ -310,7 +343,7 @@ def _timing(
         end_s=(arrivals[-1] if arrivals else 0.0) + 0.01,
         usage=usage,
         server_timings=timings,
-        finish_reason="length",
+        finish_reason=finish_reason,
     )
 
 
@@ -322,6 +355,19 @@ def test_decode_rate_uses_token_count_not_event_count() -> None:
     assert sample.steady_state_decode_tokens_per_second == pytest.approx(40.0)
     assert sample.steady_state_tpot_ms == pytest.approx(25.0)
     assert sample.tokens_per_event == pytest.approx(3.0)
+
+
+def test_decode_rate_leaves_out_an_unstreamed_end_of_sequence_token() -> None:
+    # llama-server counts the EOS token in completion_tokens but never streams it.
+    arrivals = [0.1 * (index + 1) for index in range(12)]
+    stopped = EndpointRequestSample.from_timing(
+        "timed", 0, _timing(arrivals, completion=13, finish_reason="stop")
+    )
+    assert stopped.decode_tokens == 11
+    assert stopped.steady_state_decode_tokens_per_second == pytest.approx(10.0)
+    # A reply cut off at the token limit streams every counted token.
+    capped = EndpointRequestSample.from_timing("timed", 0, _timing(arrivals, completion=12))
+    assert capped.decode_tokens == 11
 
 
 def test_server_decode_rate_excludes_the_first_token() -> None:
@@ -579,6 +625,10 @@ def test_cli_endpoint_defaults_to_ten_iterations_and_two_warmup(
         (["--extra-body", "{bad"], "--extra-body is not valid JSON"),
         (["--extra-body", '{"stream": false}'], "--extra-body cannot set 'stream'"),
         (["--extra-body", '{"max_tokens": 3}'], "Use --max-new-tokens instead"),
+        (["--extra-body", '{"n_predict": 3}'], "cannot set 'n_predict'"),
+        (["--extra-body", '{"max_completion_tokens": 3}'], "Use --max-new-tokens instead"),
+        (["--extra-body", '{"n": 2}'], "--extra-body cannot set 'n'"),
+        (["--extra-body", '{"n_cmpl": 2}'], "--extra-body cannot set 'n_cmpl'"),
         (["--endpoint-model", "m", "--extra-body", '{"model": "x"}'], "Use --endpoint-model"),
         (["--run-label", "novalue"], "--run-label 'novalue' must be KEY=VALUE"),
         (["--run-label", "a=1", "--run-label", "a=2"], "repeats the key 'a'"),
@@ -600,8 +650,11 @@ def test_cli_endpoint_rejects_invalid_url(url: str) -> None:
     assert "Traceback" not in result.output
 
 
-def test_cli_endpoint_rejects_url_with_query() -> None:
-    result = CliRunner().invoke(perf, ["--endpoint", "http://127.0.0.1:8080/v1?key=secret"])
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:8080/v1?key=secret", "http://127.0.0.1:8080/v1?"]
+)
+def test_cli_endpoint_rejects_url_with_query(url: str) -> None:
+    result = CliRunner().invoke(perf, ["--endpoint", url])
     assert result.exit_code == 2
     assert "must not have a query or fragment" in result.output
     assert "secret" not in result.output

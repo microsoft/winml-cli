@@ -19,7 +19,7 @@ Requests are sent one at a time with `temperature` 0 (greedy decoding) and
 | Measurement | Where it comes from |
 |---|---|
 | Time to first token (`request_ttft_duration_ms`) | Client: from sending the request to the first streamed event that carries generated text. |
-| Decode throughput (`steady_state_decode_tokens_per_second`) | Client: `generated_tokens - 1` divided by the time from the first to the last event that carries text. `steady_state_tpot_ms` is the inverse. |
+| Decode throughput (`steady_state_decode_tokens_per_second`) | Client: the streamed tokens after the first one, divided by the time from the first to the last event that carries text. An end-of-sequence token that the server counts in `usage` but never streams is not included. `steady_state_tpot_ms` is the inverse. |
 | Request duration (`request_duration_ms`) | Client: from sending the request to the end of the stream. |
 | Prompt, cached prompt and generated tokens | Server: the `usage` object of the final event. Without `usage`, the generated count falls back to the server `timings` (`predicted_n`), then to the number of text events; `generated_tokens_source` records which. |
 | Stop reason, server build | Server: `finish_reason` and `system_fingerprint`. |
@@ -53,7 +53,12 @@ reports the model's file path, which winml-cli reduces to the file name in repor
 
 ## Step 2: Benchmark the server
 
-Pass the server's OpenAI base URL, the part before `/chat/completions`:
+Pass the server's OpenAI base URL, the part before `/chat/completions`. Use the
+address the server prints, such as `127.0.0.1`, rather than `localhost`: Windows
+resolves `localhost` to `::1` first, and when the server listens only on IPv4,
+each new connection first waits about 2 seconds for the IPv6 attempt to fail.
+`llama-server` closes the connection after every streamed response, so that wait
+would land in every request's time to first token.
 
 ```powershell
 winml perf --endpoint http://127.0.0.1:8080/v1 --max-new-tokens 256
@@ -88,8 +93,9 @@ the value as `'{\"cache_prompt\": false}'`.
 
 `--extra-body` is merged into every request body last, so it can also override
 `temperature` or add sampling fields such as `top_k`. The report records it and
-the effective `temperature`. It cannot set `model`, `messages`, `max_tokens`,
-`stream` or `stream_options`; use `--endpoint-model`, `--prompt` and
+the effective `temperature`. It cannot set `model`, `messages`, the token limit
+(`max_tokens`, `max_completion_tokens` or `n_predict`), the completion count (`n`
+or `n_cmpl`), `stream` or `stream_options`; use `--endpoint-model`, `--prompt` and
 `--max-new-tokens` instead.
 
 For a server on this machine (`localhost`, `127.0.0.0/8` or `::1`), requests skip

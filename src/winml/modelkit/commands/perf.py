@@ -3675,6 +3675,12 @@ _RESERVED_EXTRA_BODY = {
     "model": "--endpoint-model",
     "messages": "--prompt or --prompt-file",
     "max_tokens": "--max-new-tokens",
+    # llama-server reads the token limit from n_predict first, then these aliases.
+    "n_predict": "--max-new-tokens",
+    "max_completion_tokens": "--max-new-tokens",
+    # Several completions per request would merge into one event series.
+    "n": None,
+    "n_cmpl": None,
     "stream": None,
     "stream_options": None,
 }

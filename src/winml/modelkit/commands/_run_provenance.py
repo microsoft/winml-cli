@@ -106,7 +106,15 @@ def collect_host_info() -> dict[str, Any]:
     errors: list[str] = []
     os_info = _safe(lambda: OS.get().to_dict(), errors, "os")
     cpus = _safe(lambda: [cpu.to_dict() for cpu in CPU.get_all()], errors, "cpu")
-    gpus = _safe(lambda: [gpu.to_dict() for gpu in GPU.get_all()], errors, "gpu")
+    # WMI's 32-bit AdapterRAM caps vramMib at 4095, so it would mislabel larger GPUs.
+    gpus = _safe(
+        lambda: [
+            {key: value for key, value in gpu.to_dict().items() if key != "vramMib"}
+            for gpu in GPU.get_all()
+        ],
+        errors,
+        "gpu",
+    )
     ram = _safe(lambda: sum(module.capacity_mib for module in RAM.get_all()), errors, "ram")
     return {
         "platform": platform.platform(),
