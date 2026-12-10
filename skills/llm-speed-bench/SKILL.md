@@ -60,6 +60,11 @@ Prerequisites:
 - Windows on Arm64: `pyarrow` has no Arm64 wheel for the needed Python
   versions. Run the script with an x64 Python, which runs under emulation:
   `uv run --python cpython-3.11-windows-x86_64-none ...`.
+  Step 3's `winml perf --dataset` must also run in an x64 winml-cli environment,
+  not a native Arm64 environment without Hugging Face `datasets` and PyArrow.
+  The preparation script's isolated environment does not supply winml-cli's
+  dependencies. See the
+  [Windows on Arm installation guidance](../../docs/getting-started/installation.md).
 
 ```powershell
 uv run skills\llm-speed-bench\scripts\prepare_speed_bench.py --output-dir D:\bench\speed-bench
@@ -151,6 +156,7 @@ llama.cpp releases; check `llama-server --help`.
 ```powershell
 winml perf --endpoint http://127.0.0.1:8080/v1 --dataset D:\bench\speed-bench\mini `
     --max-new-tokens 256 --column cohort_column=bucket,category `
+    --extra-body '{"cache_prompt": false}' `
     --run-label config=draft --run-index 0 `
     --hash-file target=models\target.gguf --hash-file draft=models\draft.gguf `
     -o D:\bench\results\draft-0.json
@@ -181,7 +187,13 @@ winml perf --endpoint http://127.0.0.1:8080/v1 --dataset D:\bench\speed-bench\mi
 - Expect run-to-run noise of a few percent. Use at least 3 run indexes per
   configuration before drawing conclusions, and compare medians.
 - Greedy decoding is used, so `response_sha256` should match between runs of
-  the same model and settings; a mismatch shows that outputs changed.
+  the same model and settings with prompt-cache reuse disabled. Disable reuse
+  for every compared request, including preflight and warmup requests.
+  Server caches can persist across runs; even `cache_prompt: false` requests
+  can populate the cache for later cache-enabled requests. Cache state can
+  change TTFT and greedy output. A hash mismatch shows the output changed,
+  not necessarily a model/configuration difference; also investigate server
+  state and backend nondeterminism.
 - Store reports outside the repository, one file per run.
 
 ## Next step

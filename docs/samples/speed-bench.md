@@ -51,6 +51,12 @@ wheel for the Python versions it needs:
 uv run --python cpython-3.11-windows-x86_64-none skills\llm-speed-bench\scripts\prepare_speed_bench.py --output-dir D:\bench\speed-bench
 ```
 
+Step 3's `winml perf --dataset` must also run in an **x64 winml-cli
+environment**, not a native Arm64 environment without Hugging Face `datasets`
+and PyArrow. The standalone preparation environment does not install these
+dependencies into winml-cli. See the
+[Windows on Arm installation guidance](../getting-started/installation.md).
+
 Some prompts are rebuilt from the gated dataset `cais/hle`. Without a Hugging
 Face login that accepted its terms, the script skips those rows before selecting
 prompts and reports the count. To include them, accept the terms on the dataset
@@ -154,18 +160,28 @@ indexes:
 # Server: llama-server -m models\target.gguf ... --port 8080
 winml perf --endpoint http://127.0.0.1:8080/v1 --dataset D:\bench\speed-bench\mini `
     --max-new-tokens 256 --column cohort_column=bucket,category `
+    --extra-body '{"cache_prompt": false}' `
     --run-label config=plain --run-index 0 --hash-file target=models\target.gguf `
     -o D:\bench\results\plain-0.json
 
 # Server: llama-server -m models\target.gguf --spec-draft-model models\draft.gguf --spec-type draft-simple ... --port 8080
 winml perf --endpoint http://127.0.0.1:8080/v1 --dataset D:\bench\speed-bench\mini `
     --max-new-tokens 256 --column cohort_column=bucket,category `
+    --extra-body '{"cache_prompt": false}' `
     --run-label config=draft --run-index 0 `
     --hash-file target=models\target.gguf --hash-file draft=models\draft.gguf `
     -o D:\bench\results\draft-0.json
 ```
 
 Then repeat with `--run-index 1`, `2`, and so on, alternating plain and draft.
+These commands use PowerShell 7.3+ quoting; use the escaped JSON form above
+in Windows PowerShell 5.1. Keep prompt-cache reuse disabled for every compared
+request, including preflight and warmup requests. The server can retain cached
+prompts across runs, and even requests with `cache_prompt: false` can populate
+its cache for later cache-enabled requests. Cache state can change both TTFT
+and greedy output, so matching prompts and settings alone do not ensure
+matching output hashes.
+
 For stable results:
 
 - Run one large model at a time, and check that the GPU is otherwise idle before
@@ -174,7 +190,9 @@ For stable results:
   configuration and compare medians.
 - Compare only reports with the same `dataset.prompts_sha256`.
 - With greedy decoding, `response_sha256` per prompt should match between runs
-  of the same model and settings.
+  of the same model and settings with prompt-cache reuse disabled. A mismatch
+  means the output changed; investigate server state and backend nondeterminism
+  before treating it as a model/configuration difference.
 
 ## See also
 
