@@ -41,7 +41,7 @@ Purpose-built for Windows hardware diversity, the CLI handles conversion, graph 
 
 ### Installation
 
-The default project requires **Python 3.14 or later**. Development and CI use Python 3.14. The separate [native Windows ARM64 project](_envs/arm64/pyproject.toml) uses Python 3.13. Later Python releases have not been validated. Free-threaded Python is not supported. We recommend [uv](https://docs.astral.sh/uv/) for environment setup.
+The default project supports **Python 3.14.x only**. The separate [native Windows ARM64 project](_envs/arm64/pyproject.toml) uses Python 3.13. Free-threaded Python is not supported. We recommend [uv](https://docs.astral.sh/uv/) for environment setup.
 
 **On a Windows ARM64 machine, you can use both environments side by side:**
 

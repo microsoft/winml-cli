@@ -110,9 +110,8 @@ for release artifacts and how to compare real workloads on both architectures.
 
 ### Python 3.14 runtime policy
 
-Python 3.14 is the default development and CI runtime. Root package metadata requires
-Python 3.14 or later; Python 3.11, 3.12, and 3.13 are not supported by the x64 project.
-Later Python releases have not been validated. Free-threaded builds are not
+The root project requires Python 3.14.x (`>=3.14,<3.15`) for installation,
+development, and CI. Free-threaded builds are not
 supported. The separate native ARM64 project uses standard CPython 3.13. This policy does not imply every GPU/NPU
 provider or model passes: known pipeline, cache, dataset, and QNN failures
 remain separate validation work.
