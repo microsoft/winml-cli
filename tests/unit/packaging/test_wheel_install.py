@@ -72,9 +72,9 @@ def test_built_distributions_include_available_providers(tmp_path: Path) -> None
         )
         metadata = email.message_from_bytes(wheel.read(metadata_path))
         python_requirement = SpecifierSet(metadata["Requires-Python"])
-        assert str(python_requirement) == ">=3.14"
-        assert "3.14" in python_requirement
-        assert all(version not in python_requirement for version in ("3.11", "3.12", "3.13"))
+        assert "3.14" in python_requirement and "3.14.8" in python_requirement
+        for unsupported in ("3.11", "3.12", "3.13", "3.15"):
+            assert unsupported not in python_requirement
         assert "Programming Language :: Python :: 3.14" in metadata.get_all("Classifier", [])
         requirements = [Requirement(raw) for raw in metadata.get_all("Requires-Dist", [])]
         for name in ("numpy", "scipy", "onnx", "onnxruntime-windowsml"):
