@@ -6,6 +6,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as element_tree  # noqa: N813 - standard-library module name
@@ -62,3 +63,163 @@ def test_junit_summary(tmp_path, mode):
     else:
         assert data["status"] == ("missing" if mode == "missing" else "invalid")
         assert data["counts"] is None
+
+
+@pytest.fixture(scope="module")
+def real_reports(tmp_path_factory):
+    """Obtain report contents from actual pytest executions."""
+    root = tmp_path_factory.mktemp("junit-producer")
+    reports = {}
+    for kind, source in {
+        "passed": "def test_ok(): pass\n",
+        "failed": "import pytest\ndef test_bad(): pytest.fail('intentional')\n",
+        "skipped": "import pytest\ndef test_hardware(): pytest.skip('simulated unavailable EP')\n",
+        "empty": "",
+    }.items():
+        directory = root / kind
+        directory.mkdir()
+        (directory / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        test = directory / "test_sample.py"
+        test.write_text(source, encoding="utf-8")
+        report = directory / "results.xml"
+        subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                str(test),
+                "-c",
+                str(directory / "pytest.ini"),
+                "--junitxml",
+                str(report),
+                "-q",
+            ],
+            cwd=directory,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        assert report.is_file()
+        reports[kind] = report
+    return reports
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "passed",
+        "missing",
+        "malformed",
+        "failed",
+        "skipped",
+        "empty",
+        "metadata-missing",
+        "metadata-invalid",
+        "metadata-malformed",
+        "wrong-run",
+        "wrong-attempt",
+        "wrong-commit",
+        "wrong-workflow",
+        "wrong-group",
+        "wrong-outcome",
+        "missing-context",
+    ],
+)
+def test_success_requires_valid_bound_evidence(tmp_path, real_reports, scenario):
+    if scenario != "missing":
+        source = real_reports.get(scenario, real_reports["passed"])
+        shutil.copyfile(source, tmp_path / "results.xml")
+        if scenario == "malformed":
+            report = tmp_path / "results.xml"
+            report.write_bytes(report.read_bytes()[:20])
+    context = {
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_SHA": "a" * 40,
+        "TEST_GROUP": "remaining",
+    }
+    metadata = {
+        "runId": context["GITHUB_RUN_ID"],
+        "runAttempt": context["GITHUB_RUN_ATTEMPT"],
+        "commit": context["GITHUB_SHA"],
+        "workflowSha": context["GITHUB_SHA"],
+        "group": context["TEST_GROUP"],
+        "outcome": "success",
+        "junitPresent": True,
+    }
+    wrong_field = {
+        "wrong-run": "runId",
+        "wrong-attempt": "runAttempt",
+        "wrong-commit": "commit",
+        "wrong-workflow": "workflowSha",
+        "wrong-group": "group",
+        "wrong-outcome": "outcome",
+    }.get(scenario)
+    if wrong_field:
+        metadata[wrong_field] = "different"
+    if scenario != "metadata-missing":
+        payload = json.dumps(metadata) if scenario != "metadata-invalid" else "[]"
+        if scenario == "metadata-malformed":
+            payload = payload[:20]
+        (tmp_path / "run.json").write_text(payload, encoding="utf-8")
+    if scenario == "missing-context":
+        context["GITHUB_RUN_ID"] = ""
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--results-directory",
+            str(tmp_path),
+            "--test-outcome",
+            "success",
+        ],
+        env={**os.environ, **context, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == (0 if scenario == "passed" else 1), result.stderr
+    diagnosis = json.loads((tmp_path / "diagnosis.json").read_text())
+    assert diagnosis["integrity"]["status"] == ("passed" if scenario == "passed" else "failed")
+    if scenario != "passed":
+        assert "::error" in result.stdout
+        assert diagnosis["integrity"]["problems"]
+
+
+@pytest.mark.parametrize("outcome", ["failure", "skipped", "cancelled"])
+def test_unsuccessful_step_keeps_diagnostics_without_replacing_verdict(tmp_path, outcome):
+    result = subprocess.run(  # noqa: S603
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--results-directory",
+            str(tmp_path),
+            "--test-outcome",
+            outcome,
+        ],
+        env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md")},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    diagnosis = json.loads((tmp_path / "diagnosis.json").read_text())
+    assert diagnosis["status"] == "missing"
+    assert diagnosis["integrity"]["status"] == "not-required"
+
+
+def test_workflow_requires_evidence_and_retains_upload_on_failure():
+    import yaml
+
+    workflow = SCRIPT.parents[2] / ".github/workflows/modelkit-ci.yml"
+    steps = yaml.safe_load(workflow.read_text())["jobs"]["test"]["steps"]
+    check = next(step for step in steps if "--test-outcome" in step.get("run", ""))
+    assert check["if"] == "always()"
+    assert check["env"]["TEST_OUTCOME"] == "${{ steps.pytest.outcome }}"
+    assert check["env"]["TEST_GROUP"] == "${{ matrix.group }}"
+    assert not check.get("continue-on-error", False)
+    upload = next(step for step in steps if "actions/upload-artifact@" in step.get("uses", ""))
+    assert upload["if"] == "always()"
+    assert steps.index(upload) > steps.index(check)

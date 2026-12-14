@@ -2,7 +2,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Summarize JUnit data without executing content or changing test verdicts."""
+"""Summarize JUnit data and optionally check evidence for a successful CI step."""
 
 import argparse
 import html
@@ -38,7 +38,8 @@ def summarize(directory: Path) -> dict:
         if len(payload) > 50 * 1024 * 1024:
             raise ValueError("Report exceeds size limit")
         root = ElementTree.fromstring(  # noqa: S314 - bounded input; DTDs rejected by target
-            payload, parser=ElementTree.XMLParser(target=NoDoctypeBuilder())  # noqa: S314
+            payload,
+            parser=ElementTree.XMLParser(target=NoDoctypeBuilder()),  # noqa: S314
         )
         if root.tag not in {"testsuite", "testsuites"}:
             raise ValueError("Unexpected root")
@@ -68,13 +69,61 @@ def summarize(directory: Path) -> dict:
     return result
 
 
-def main() -> None:
+def check_integrity(directory: Path, result: dict, outcome: str | None) -> dict:
+    """Require usable, current-run evidence only when pytest reported success."""
+    if outcome != "success":
+        return {"status": "not-required", "problems": []}
+    problems = []
+    if result["status"] != "parsed":
+        problems.append(f"junit-{result['status']}")
+    else:
+        counts = result["counts"]
+        if counts["passed"] == 0:
+            problems.append("no-passing-tests")
+        if counts["failed"] or counts["errors"]:
+            problems.append("reported-test-failures")
+    try:
+        with (directory / "run.json").open("rb") as stream:
+            payload = stream.read(65537)
+        if len(payload) > 65536:
+            raise ValueError("Metadata exceeds size limit")
+        metadata = json.loads(payload.decode("utf-8-sig"))
+        if not isinstance(metadata, dict):
+            raise TypeError("Metadata must be an object")
+    except OSError, ValueError, TypeError, UnicodeError:
+        problems.append("metadata-missing-or-invalid")
+    else:
+        expected = {
+            "runId": os.environ.get("GITHUB_RUN_ID"),
+            "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+            "workflowSha": os.environ.get("GITHUB_SHA"),
+            "commit": os.environ.get("GITHUB_SHA"),
+            "group": os.environ.get("TEST_GROUP"),
+        }
+        for key, value in expected.items():
+            if not value:
+                problems.append(f"missing-context:{key}")
+            elif metadata.get(key) != value:
+                problems.append(f"metadata-mismatch:{key}")
+        if metadata.get("outcome") != outcome or metadata.get("junitPresent") is not True:
+            problems.append("metadata-outcome-mismatch")
+    return {"status": "failed" if problems else "passed", "problems": problems}
+
+
+def main() -> int:
     """Write JSON and an optional escaped GitHub job summary."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results-directory", type=Path, required=True)
-    directory = parser.parse_args().results_directory
+    parser.add_argument(
+        "--test-outcome",
+        choices=["success", "failure", "skipped", "cancelled"],
+        help="Check successful CI steps against JUnit and GitHub run metadata.",
+    )
+    args = parser.parse_args()
+    directory = args.results_directory
     directory.mkdir(parents=True, exist_ok=True)
     result = summarize(directory)
+    result["integrity"] = check_integrity(directory, result, args.test_outcome)
     (directory / "diagnosis.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -88,11 +137,21 @@ def main() -> None:
             lines.append(f"Additional failure entries omitted: {result['omittedFailures']}.")
         lines.append(
             "Diagnostic counts do not override the pytest exit status. "
+            "The evidence check independently rejects unsupported success. "
             "See the artifact for full JUnit details."
         )
+        lines.append(f"Evidence check: **{result['integrity']['status']}**")
+        lines.extend(f"- {problem}" for problem in result["integrity"]["problems"])
         with Path(summary).open("a", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")
+    if result["integrity"]["status"] == "failed":
+        print(
+            "::error title=CI evidence check::Successful test step has invalid evidence: "
+            + ", ".join(result["integrity"]["problems"])
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
