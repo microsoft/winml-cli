@@ -194,6 +194,36 @@ uv run pytest tests/ skills/adding-model-support/tests/ skills/auto-optimize/tes
 uv run pytest tests/unit/build/
 ```
 
+#### Network integration tests on Windows
+
+Integration tests can download real models and datasets. A full `pytest tests/`
+run includes these tests; the unit-test CI matrix does not run every integration
+test. Report the exact scope executed when describing validation.
+
+If Hugging Face dataset loading fails with `WinError 206`, use a short writable
+dataset cache path before starting pytest. Dataset lock filenames can repeat
+the cache path, so a deeply nested checkout or campaign cache can exceed Windows
+path limits even when the dataset files themselves fit:
+
+```powershell
+$env:HF_DATASETS_CACHE = Join-Path $HOME '.cache/hfds'
+```
+
+If model downloads stall inside `huggingface_hub.file_download.xet_get`, try the
+HTTP download fallback in the same shell and rerun the failing tests:
+
+```powershell
+$env:HF_HUB_DISABLE_XET = '1'
+uv run --no-sync pytest tests/integration/eval/test_depth_estimation.py tests/integration/eval/test_zero_shot_classification.py --no-cov -q
+```
+
+These are session-local troubleshooting settings, not repository defaults. Keep
+the existing test timeout and assertions; a download failure is not a passing
+test. Neither setting changes the locked dependencies or enables legacy dataset
+scripts. For script-based datasets with a Parquet conversion, explicitly select
+the supported dataset revision (for example, `refs/convert/parquet`); stream the
+requested sample count when the test does not need the complete dataset.
+
 ### License header
 
 All Python source files **must** include the MIT license header at the top of the file:
