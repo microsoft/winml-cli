@@ -62,7 +62,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv python install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $locked = @(uv tree --frozen --all-extras --all-groups --package "$env:PACKAGE" --depth 0)
+          $locked = @(uv tree --frozen --all-groups --package "$env:PACKAGE" --depth 0)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($locked.Count -eq 0) { throw 'Package was not found in the selected lockfile.' }
           $locked | Set-Content "$env:RUNNER_TEMP/dependency-update/before-package.txt"
