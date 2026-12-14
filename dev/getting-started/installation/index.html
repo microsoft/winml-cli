@@ -3111,9 +3111,8 @@ distribution from the repository root.</p>
 QNN, and GGUF CPU generation. See the <a href="../../_envs/arm64/README.md">wheel validation guide</a>
 for release artifacts and how to compare real workloads on both architectures.</p>
 <h3 id="python-314-runtime-policy">Python 3.14 runtime policy<a class="headerlink" href="#python-314-runtime-policy" title="Permanent link">&para;</a></h3>
-<p>Python 3.14 is the default development and CI runtime. Root package metadata requires
-Python 3.14 or later; Python 3.11, 3.12, and 3.13 are not supported by the x64 project.
-Later Python releases have not been validated. Free-threaded builds are not
+<p>The root project requires Python 3.14.x (<code>&gt;=3.14,&lt;3.15</code>) for installation,
+development, and CI. Free-threaded builds are not
 supported. The separate native ARM64 project uses standard CPython 3.13. This policy does not imply every GPU/NPU
 provider or model passes: known pipeline, cache, dataset, and QNN failures
 remain separate validation work.</p>
