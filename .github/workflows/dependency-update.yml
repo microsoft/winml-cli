@@ -87,7 +87,7 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           $test = Join-Path $env:GITHUB_WORKSPACE 'tests/unit/test_uv_lock.py'
-          uv run --no-sync python -m pytest --noconftest -c pyproject.toml -o addopts= "$test" --junitxml="$env:RUNNER_TEMP/dependency-update/results.xml" -q 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/tests.log"
+          uv run --no-sync python -m pytest --noconftest --import-mode=importlib -c pyproject.toml -o addopts= "$test" --junitxml="$env:RUNNER_TEMP/dependency-update/results.xml" -q 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/tests.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify CLI startup
