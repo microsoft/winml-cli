@@ -6,8 +6,10 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -109,3 +111,23 @@ def test_workflow_is_manual_read_only_and_preserves_artifacts():
     lock = next(s for s in STEPS if s.get("id") == "lock")
     assert 'uv lock --upgrade-package "$requirement"' in lock["run"]
     assert "uv lock --check" in lock["run"]
+
+
+def test_dependency_lookup_uses_supported_uv_tree_options(tmp_path):
+    step = next(s for s in STEPS if s.get("id") == "lock")
+    line = next(line for line in step["run"].splitlines() if "@(uv tree " in line)
+    command = shlex.split(line.split("@(", 1)[1].rsplit(")", 1)[0])
+    command[0] = shutil.which("uv") or "uv"
+    package = WORKFLOW[True]["workflow_dispatch"]["inputs"]["package"]["default"]
+    command = [package if arg == "$env:PACKAGE" else arg for arg in command]
+    result = subprocess.run(  # noqa: S603
+        [*command, "--offline", "--python", sys.executable],
+        cwd=ROOT,
+        env={**os.environ, "UV_CACHE_DIR": str(tmp_path / "uv-cache")},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip()
