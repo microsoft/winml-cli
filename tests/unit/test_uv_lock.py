@@ -9,6 +9,9 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
+
 
 DISALLOWED_ACCELERATOR_PACKAGE_PREFIXES = ("cuda-", "nvidia-")
 
@@ -45,14 +48,7 @@ def test_uv_lock_records_direct_project_dependencies() -> None:
     project_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
     direct_names = {
-        dependency.split(";", 1)[0]
-        .split("[", 1)[0]
-        .split("=", 1)[0]
-        .split("<", 1)[0]
-        .split(">", 1)[0]
-        .strip()
-        .lower()
-        .replace("_", "-")
+        canonicalize_name(Requirement(dependency).name)
         for dependency in project_data["project"]["dependencies"]
     }
     root_package = next(
@@ -61,11 +57,11 @@ def test_uv_lock_records_direct_project_dependencies() -> None:
         if package["name"] == "winml-cli" and package.get("source", {}).get("editable") == "."
     )
     locked_dependencies = {
-        _dependency_name(dependency).lower().replace("_", "-")
+        canonicalize_name(_dependency_name(dependency))
         for dependency in root_package["dependencies"]
     }
     locked_requirements = {
-        str(requirement["name"]).lower().replace("_", "-")
+        canonicalize_name(requirement["name"])
         for requirement in root_package["metadata"]["requires-dist"]
     }
 
