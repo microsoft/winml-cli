@@ -146,6 +146,39 @@ PyTorch CPU index. Run `uv lock` inside `_envs/arm64` when intentionally changin
 ARM dependencies, and commit its project metadata and lockfile together. CI
 enforces `--locked` on both architectures and retains the locks for diagnosis.
 
+### Prepare a dependency update on GitHub
+
+Maintainers can run **Actions → Prepare dependency update → Run workflow**
+after this workflow is available on the default branch. Select the source ref,
+choose `x64` or `arm64`, and enter an existing package name (default: `httpx`).
+An optional exact version is passed as `package==version`; leaving it empty
+requests the latest version allowed by the existing project constraints.
+
+The workflow uses the corresponding GitHub-hosted Windows architecture and
+project interpreter pin. It runs `uv lock --upgrade-package` against public
+PyPI while preserving the explicit PyTorch CPU source declarations. It then
+checks the lock, installs with `--locked`, checks installed dependency
+consistency, runs the lock-policy pytest cases and starts `winml --help`.
+It does not override package sources on contributors' local machines.
+
+Download the `dependency-update-<project>-<run>-<attempt>` artifact. It contains
+the selected `uv.lock`, a repository-relative `lock.patch`, logs, JUnit results
+when pytest ran, and `run.json` with the source commit, hashes, change status
+and validation outcomes. Failure artifacts are diagnostic only; require
+`validationPassed: true` before treating a result as validated. An unchanged
+lock is reported as `changed: false`, not a new dependency version.
+
+Review the patch against the recorded source commit, then apply it to a branch
+and open a normal PR. Updating related transitive dependencies may be necessary
+for resolution; inspect the full diff. Run package-specific tests and the normal
+PR checks before merging. Lock-policy tests and CLI startup are not full runtime
+compatibility certification. Update root and ARM locks in separate runs when
+both need a change; their constraints can produce different versions.
+
+This workflow only uploads artifacts. It has read-only repository permissions
+and does not commit, create a PR, merge, or release dependencies automatically.
+Artifacts expire after 14 days. No separate machine is required.
+
 ### Runtime check rules
 
 When running WinML CLI from a source tree (`uv run winml ...`), you need to populate the runtime check rule zips locally. See [`src/winml/modelkit/analyze/rules/runtime_check_rules/README.md`](./src/winml/modelkit/analyze/rules/runtime_check_rules/README.md) for setup options (GitHub release for external contributors, `gim-home` script for Microsoft internal, `WINMLCLI_RULES_DIR` override).

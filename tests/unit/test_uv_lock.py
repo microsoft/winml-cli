@@ -9,8 +9,12 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 
 DISALLOWED_ACCELERATOR_PACKAGE_PREFIXES = ("cuda-", "nvidia-")
+ROOT = Path(__file__).resolve().parents[2]
+PROJECTS = [ROOT, ROOT / "_envs" / "arm64"]
 
 
 def _dependency_name(dependency: str | dict[str, Any]) -> str:
@@ -19,8 +23,9 @@ def _dependency_name(dependency: str | dict[str, Any]) -> str:
     return str(dependency["name"])
 
 
-def test_uv_lock_does_not_include_cuda_accelerator_packages() -> None:
-    lock_path = Path(__file__).resolve().parents[2] / "uv.lock"
+@pytest.mark.parametrize("project", PROJECTS, ids=["x64", "arm64"])
+def test_uv_lock_does_not_include_cuda_accelerator_packages(project: Path) -> None:
+    lock_path = project / "uv.lock"
     lock_data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
 
     disallowed_refs: set[str] = set()
@@ -39,9 +44,10 @@ def test_uv_lock_does_not_include_cuda_accelerator_packages() -> None:
     )
 
 
-def test_uv_lock_records_direct_project_dependencies() -> None:
+@pytest.mark.parametrize("project", PROJECTS, ids=["x64", "arm64"])
+def test_uv_lock_records_direct_project_dependencies(project: Path) -> None:
     """The editable lock entry must retain every direct project dependency."""
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = project
     project_data = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     lock_data = tomllib.loads((repo_root / "uv.lock").read_text(encoding="utf-8"))
     direct_names = {

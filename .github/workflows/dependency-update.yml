@@ -1,0 +1,154 @@
+name: Prepare dependency update
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Lockfile and native environment to update
+        type: choice
+        options: [x64, arm64]
+        default: x64
+        required: true
+      package:
+        description: Existing dependency to upgrade
+        type: string
+        default: httpx
+        required: true
+      version:
+        description: Optional exact version (empty selects latest allowed by project constraints)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ${{ inputs.project == 'arm64' && 'windows-11-arm' || 'windows-latest' }}
+    timeout-minutes: 30
+    env:
+      PROJECT_DIR: ${{ inputs.project == 'arm64' && '_envs/arm64' || '.' }}
+      LOCKFILE: ${{ inputs.project == 'arm64' && '_envs/arm64/uv.lock' || 'uv.lock' }}
+      PACKAGE: ${{ inputs.package }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+      UV_DEFAULT_INDEX: https://pypi.org/simple
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate request
+        id: request
+        run: |
+          if ($env:PACKAGE -notmatch '^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$') {
+            throw 'Package must be a distribution name, not a URL, requirement expression or command.'
+          }
+          if ($env:PACKAGE_VERSION -and $env:PACKAGE_VERSION -notmatch '^[0-9][A-Za-z0-9.!+_-]*$') {
+            throw 'Version must be an exact version, not a range or command.'
+          }
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/dependency-update" | Out-Null
+          $before = (Get-FileHash $env:LOCKFILE -Algorithm SHA256).Hash
+          "before=$before" | Add-Content $env:GITHUB_OUTPUT
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Update selected lock
+        id: lock
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          uv --version | Tee-Object "$env:RUNNER_TEMP/dependency-update/uv-version.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv python install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $locked = @(uv tree --frozen --all-extras --all-groups --package "$env:PACKAGE" --depth 0)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($locked.Count -eq 0) { throw 'Package was not found in the selected lockfile.' }
+          $locked | Set-Content "$env:RUNNER_TEMP/dependency-update/before-package.txt"
+          $requirement = $env:PACKAGE
+          if ($env:PACKAGE_VERSION) { $requirement += "==$env:PACKAGE_VERSION" }
+          uv lock --upgrade-package "$requirement" 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/update.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv lock --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install and check updated environment
+        id: install
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          uv sync --locked --all-extras --all-groups 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/install.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip check --python .venv/Scripts/python.exe 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/consistency.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify lock policy
+        id: tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $test = Join-Path $env:GITHUB_WORKSPACE 'tests/unit/test_uv_lock.py'
+          uv run --no-sync python -m pytest --noconftest -c pyproject.toml -o addopts= "$test" --junitxml="$env:RUNNER_TEMP/dependency-update/results.xml" -q 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/tests.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify CLI startup
+        id: smoke
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          uv run --no-sync winml --help 2>&1 | Tee-Object "$env:RUNNER_TEMP/dependency-update/startup.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check change scope
+        id: scope
+        run: |
+          $changed = @(git diff --name-only)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($changed | Where-Object { $_ -ne $env:LOCKFILE }).Count) {
+            throw 'Dependency update changed files outside the selected lockfile.'
+          }
+
+      - name: Package result and validation status
+        if: always()
+        env:
+          BEFORE_HASH: ${{ steps.request.outputs.before }}
+          LOCK_OUTCOME: ${{ steps.lock.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+          SCOPE_OUTCOME: ${{ steps.scope.outcome }}
+        run: |
+          $out = "$env:RUNNER_TEMP/dependency-update"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $after = $null
+          if (Test-Path $env:LOCKFILE) {
+            Copy-Item $env:LOCKFILE "$out/uv.lock"
+            $after = (Get-FileHash $env:LOCKFILE -Algorithm SHA256).Hash
+            git diff --binary --output="$out/lock.patch" -- $env:LOCKFILE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $outcomes = [ordered]@{ lock = $env:LOCK_OUTCOME; install = $env:INSTALL_OUTCOME; tests = $env:TEST_OUTCOME; startup = $env:SMOKE_OUTCOME; scope = $env:SCOPE_OUTCOME }
+          $validated = @($outcomes.Values | Where-Object { $_ -ne 'success' }).Count -eq 0
+          [ordered]@{
+            schemaVersion = 1
+            sourceCommit = $env:GITHUB_SHA
+            runId = $env:GITHUB_RUN_ID
+            runAttempt = $env:GITHUB_RUN_ATTEMPT
+            lockfile = $env:LOCKFILE
+            package = $env:PACKAGE
+            requestedVersion = $env:PACKAGE_VERSION
+            beforeSHA256 = $env:BEFORE_HASH
+            afterSHA256 = $after
+            changed = ($after -and $env:BEFORE_HASH -and $after -ne $env:BEFORE_HASH)
+            validationPassed = $validated
+            outcomes = $outcomes
+          } | ConvertTo-Json | Set-Content "$out/run.json" -Encoding utf8
+          "### Dependency update" | Add-Content $env:GITHUB_STEP_SUMMARY
+          "Validation passed: $validated. Review run.json and lock.patch in the artifact before applying it." | Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload dependency update
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-update-${{ inputs.project }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dependency-update/
+          if-no-files-found: error
+          retention-days: 14
