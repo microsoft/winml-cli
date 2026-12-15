@@ -93,6 +93,34 @@ the public index in CI. The editable install has separate build dependencies;
 it does not re-resolve the locked runtime dependencies. If a locked version is
 missing from the proxy, request mirroring instead of disabling hash checks.
 
+### Optional local runtime settings
+
+The repository includes [.env.example](.env.example) for optional Python encoding,
+cache locations and download troubleshooting. After setting up the development
+environment, copy it once from the repository root and edit the ignored `.env`:
+
+```powershell
+Copy-Item .env.example .env
+uv run --env-file .env --no-sync winml --help
+```
+
+Do not overwrite an existing `.env`; add only the settings you need. `uv run`
+loads this file only when `--env-file .env` (or `UV_ENV_FILE`) is supplied.
+Existing shell variables take precedence. Paths in the example are commented
+out: choose writable absolute paths on your machine, keeping the Hugging Face
+dataset cache path short on Windows. The same option works with pytest, for
+example `uv run --env-file .env --no-sync pytest tests/unit/cache/ --no-cov`.
+
+The WinML CLI does not load `.env` itself. VS Code's Python debugger, however,
+uses `${workspaceFolder}/.env` by default (the `python.envFile` setting).
+After copying the template, check your cache and rule paths before debugging:
+they can apply even without `uv --env-file`.
+
+These settings configure the launched command, not dependency installation.
+Microsoft-managed machines that need `UV_DEFAULT_INDEX` must still set it in
+the shell before running uv, following the package-source instructions above.
+External contributors keep the default public package sources.
+
 ### Visual Studio Code
 
 Open the repository root after installing the dependencies above. Install the
