@@ -81,7 +81,7 @@ uv pip install --python .venv-x64\Scripts\python.exe --only-binary winml-cli win
 
 #### Native Windows ARM64 runtime preview
 
-The [ARM project](../../_envs/arm64/pyproject.toml) owns its interpreter pin
+The [ARM project](https://github.com/microsoft/winml-cli/blob/main/_envs/arm64/pyproject.toml) owns its interpreter pin
 and dependencies. From the repository root:
 
 ```powershell
@@ -105,7 +105,7 @@ uv run --no-sync winml perf -m ..\..\tests\assets\resnet_fp32\model.onnx `
 ```
 
 The ARM64 preview has been tested with ONNX inference on CPU, DirectML and
-QNN, and GGUF CPU generation. See the [wheel validation guide](../../_envs/arm64/README.md)
+QNN, and GGUF CPU generation. See the [wheel validation guide](https://github.com/microsoft/winml-cli/blob/main/_envs/arm64/README.md)
 for release artifacts and how to compare real workloads on both architectures.
 
 ### Python 3.14 runtime policy

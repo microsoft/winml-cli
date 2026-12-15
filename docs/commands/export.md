@@ -4,8 +4,8 @@
 
 ## When to use this
 
-Use `winml export` when you have a Hugging Face model ID or a local PyTorch
-checkpoint and need an ONNX file as the first step of the optimization
+Use `winml export` when you have a Hugging Face model ID
+and need an ONNX file as the first step of the optimization
 pipeline. This is the entry point before `winml quantize` or `winml compile`.
 
 ## Synopsis
@@ -18,8 +18,11 @@ $ winml export [options]
 
 | Flag | Short | Type | Default | Description |
 |---|---|---|---|---|
-| `--model` | `-m` | string | *(required)* | Hugging Face model name or local path (e.g., `prajjwal1/bert-tiny`). |
+| `--model` | `-m` | string | *(required)* | Hugging Face model ID (e.g., `prajjwal1/bert-tiny`). |
 | `--output` | `-o` | path | *(required)* | Output model file path (e.g., `model.onnx`). |
+| `--overwrite/--no-overwrite` | | flag | `false` | Allow replacing an existing output. |
+| `--config` | `-c` | path | `None` | Read defaults from a [build configuration](config.md). Explicit CLI options take precedence. |
+| `--submodel` | | string | `None` | Export one component of a composite model to `{stem}_{name}.onnx`. Omit to export all components. |
 | `--target` | | `onnx\|cgir` | `onnx` | Export format: ONNX or CGC Input IR. |
 | `--cgc-options` | | `KEY=VALUE` | *(none)* | CGIR conversion options (repeatable). Overrides config values per key; requires `--target cgir`. |
 | `--batch-size` | | integer | `1` | Static batch size for generated model inputs. |
@@ -32,8 +35,6 @@ $ winml export [options]
 | `--export-config` | | path | `None` | JSON file with ONNX export parameters such as `opset_version` and `do_constant_folding`. |
 | `--shape-config` | | path | `None` | JSON object mapping symbolic dimension names to concrete sizes (e.g., `{"sequence_length": 2048}`). Ignored when `--input-specs` is provided. |
 | `--dynamic-axes` | | path | `None` | JSON object mapping tensor names to dynamic axis names for ONNX export (e.g., `{"input_ids": {"0": "batch", "1": "sequence"}}`). |
-| `--trust-remote-code/--no-trust-remote-code` | | flag | `false` | Allow executing custom code from model repositories during export. Use only with trusted sources. |
-| `--allow-unsupported-nodes/--no-allow-unsupported-nodes` | | flag | `false` | Allow unsupported nodes to remain in the exported graph instead of failing export. |
 | `--help` | `-h` | flag | | Show this message and exit. |
 
 ## How it works

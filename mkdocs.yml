@@ -8,6 +8,7 @@ edit_uri: edit/main/docs/
 docs_dir: docs
 
 exclude_docs: |
+  /README.md
   /design/
   /naming-convention.md
   /pytest-best-practices.md

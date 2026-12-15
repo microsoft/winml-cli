@@ -1,6 +1,6 @@
 # Diagnose CI failures
 
-Use the repository [ci-triage skill](../.github/skills/ci-triage/SKILL.md) with a
+Use the repository [ci-triage skill](https://github.com/microsoft/winml-cli/blob/main/.github/skills/ci-triage/SKILL.md) with a
 specific GitHub Actions run URL. Tools that do not discover skills automatically
 can read that file explicitly.
 
