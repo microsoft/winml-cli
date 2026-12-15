@@ -1,6 +1,6 @@
 # Prepare a reviewable PR
 
-Use [pr-authoring](../.github/skills/pr-authoring/SKILL.md) to draft or update a
+Use [pr-authoring](https://github.com/microsoft/winml-cli/blob/main/.github/skills/pr-authoring/SKILL.md) to draft or update a
 PR description from its final diff and recorded validation. Agents without skill
 auto-discovery can read that file explicitly.
 
@@ -17,7 +17,7 @@ reviewer requests or merging. New requested PRs follow the repository's Draft po
 Keep small changes concise. Use Background, Changes, Acceptance criteria and
 Validation where useful; add Risks and limitations and Dependencies only when
 relevant. Never label proposed commands as tests already run. The detailed
-[guide](../.github/skills/pr-authoring/references/description-guide.md) provides
+[guide](https://github.com/microsoft/winml-cli/blob/main/.github/skills/pr-authoring/references/description-guide.md) provides
 examples and review-preparation checks.
 
 This skill does not replace code review. CI triage diagnoses failures, code review
