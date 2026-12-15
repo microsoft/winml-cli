@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..sysinfo import format_pdh_luid
+from ..utils import LLAMA_DEVICES
 from .task_generation import (
     TaskGenerationTiming,
     TaskSessionError,
@@ -68,8 +69,6 @@ _LLAMA_DISTRIBUTIONS: tuple[str, ...] = (
     "windowsml-llama-core",
     "windowsml-llama-cuda",
 )
-# Devices the llama.cpp backend can target through the Runtime.
-_LLAMA_DEVICES: tuple[str, ...] = ("cpu", "gpu")
 
 _LLAMA_CORE_DISTRIBUTION = "windowsml-llama-core"
 # Payload installed by windowsml-llama-core into ``windowsml/lib``.
@@ -429,8 +428,8 @@ class WinMLLlamaSession:
         path = Path(model_path)
         if path.suffix.lower() != ".gguf":
             raise ValueError(f"WinMLLlamaSession requires a .gguf file, got '{model_path}'.")
-        if device not in _LLAMA_DEVICES:
-            raise ValueError(f"GGUF models support devices {_LLAMA_DEVICES}, got {device!r}.")
+        if device not in LLAMA_DEVICES:
+            raise ValueError(f"GGUF models support devices {LLAMA_DEVICES}, got {device!r}.")
         self._model_path = path
         self._device = device
         self._wr: Any = runtime_api

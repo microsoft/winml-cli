@@ -38,6 +38,7 @@ from winml.modelkit.commands.perf import (
     generate_output_path,
     perf,
 )
+from winml.modelkit.session import resolve_device as real_resolve_device
 from winml.modelkit.utils.console import SafeConsole
 
 
@@ -691,7 +692,6 @@ class TestPerfUnifiedPipeline:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from winml.modelkit import session as session_module
-        from winml.modelkit.session.ep_device import resolve_device
 
         calls: list[str] = []
         fake_ep_device = MagicMock()
@@ -709,7 +709,7 @@ class TestPerfUnifiedPipeline:
                 "winml.modelkit.session._runtime_import.import_runtime",
                 import_runtime,
             )
-            local_patch.setattr(session_module, "resolve_device", resolve_device)
+            local_patch.setattr(session_module, "resolve_device", real_resolve_device)
             local_patch.setattr(
                 session_module.WinMLEPRegistry,
                 "instance",

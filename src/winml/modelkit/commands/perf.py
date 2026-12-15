@@ -31,6 +31,7 @@ import click
 from rich.markup import escape
 from rich.table import Table
 
+from ..utils import OPENVINO_TRACE_DEVICES
 from ..utils import cli as cli_utils
 from ..utils.console import SafeConsole
 from ..utils.constants import (
@@ -277,7 +278,7 @@ def _resolve_ep_monitor(
 
             if op_tracing != "basic":
                 raise RuntimeError("OpenVINO op-tracing currently supports only level 'basic'.")
-            if device_norm not in ("cpu", "npu"):
+            if device_norm not in OPENVINO_TRACE_DEVICES:
                 raise RuntimeError(
                     "OpenVINO op-tracing currently supports only --device cpu or --device npu."
                 )
@@ -290,7 +291,7 @@ def _resolve_ep_monitor(
             return OpenVinoMonitor(
                 level="basic",
                 output_dir=output_dir,
-                device=cast("Literal['cpu', 'npu']", device_norm),
+                device=device_norm,
             )
 
         if (ep_norm and ep_norm != "qnn") or (

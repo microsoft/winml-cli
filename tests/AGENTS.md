@@ -24,3 +24,7 @@ Reference: [pytest guide](../docs/pytest-best-practices.md)
 - Add a new top-level category under `tests/` without also adding it to the
   `.github/workflows/modelkit-ci.yml` path matrix — CI enumerates paths
   explicitly, so a new directory is invisible to CI until it's listed
+
+For unit, CLI, regression, or skill tests, check that each new module belongs to
+exactly one shard with `uv run --no-sync pytest tests/unit/packaging/test_ci_matrix.py`.
+Keep `tests/unit/build` explicit because pytest excludes `build` during recursion.
