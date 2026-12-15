@@ -4,14 +4,19 @@
 # --------------------------------------------------------------------------
 """Unit tests for configure_logging — third-party logger noise control."""
 
+import io
+import json
 import logging
 import os
+import subprocess
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from winml.modelkit.utils.logging import (
+    _HANDLER_MARKER,
     _HUGGINGFACE_WARNING_LOGGERS,
     _NOISY_LIBRARY_LOGGERS,
     configure_logging,
@@ -356,6 +361,232 @@ def test_show_all_warnings_env_preserves_third_party_progress(monkeypatch):
 
     assert datasets_state.enabled
     assert not hub_state.disabled
+
+
+# Runs in a child process that owns a real (windowless) console, so sys.stderr is
+# backed by _WindowsConsoleIO exactly as in a terminal. Inside a native stderr
+# redirect window it writes a native line to fd 2, logs a warning and raises a Python
+# warning, then reads the console screen back through CONOUT$ (unaffected by the fd 2
+# redirect) as soon as the window closes. Messages stay short so no line wraps.
+# The child imports winml from this checkout's src (-I ignores PYTHONPATH) and reports
+# through the result file, because its own stderr is that hidden console.
+_SOURCE = Path(__file__).resolve().parents[3] / "src"
+_CONSOLE_PROBE = r"""
+import contextlib
+import ctypes
+import ctypes.wintypes as wt
+import json
+import logging
+import os
+import sys
+import traceback
+import warnings
+
+source, result_path, window = sys.argv[1:4]
+sys.path.insert(0, source)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+
+class _Coord(ctypes.Structure):
+    _fields_ = [("X", wt.SHORT), ("Y", wt.SHORT)]
+
+
+class _SmallRect(ctypes.Structure):
+    _fields_ = [("Left", wt.SHORT), ("Top", wt.SHORT), ("Right", wt.SHORT), ("Bottom", wt.SHORT)]
+
+
+class _ScreenBufferInfo(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", _Coord),
+        ("dwCursorPosition", _Coord),
+        ("wAttributes", wt.WORD),
+        ("srWindow", _SmallRect),
+        ("dwMaximumWindowSize", _Coord),
+    ]
+
+
+kernel32.CreateFileW.argtypes = [
+    wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID, wt.DWORD, wt.DWORD, wt.HANDLE
+]
+kernel32.CreateFileW.restype = wt.HANDLE
+kernel32.GetConsoleScreenBufferInfo.argtypes = [wt.HANDLE, ctypes.POINTER(_ScreenBufferInfo)]
+kernel32.ReadConsoleOutputCharacterW.argtypes = [
+    wt.HANDLE, wt.LPWSTR, wt.DWORD, _Coord, ctypes.POINTER(wt.DWORD)
+]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+_GENERIC_READ_WRITE = 0x80000000 | 0x40000000
+_SHARE_READ_WRITE = 0x1 | 0x2
+_OPEN_EXISTING = 3
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+def console_lines():
+    handle = kernel32.CreateFileW(
+        "CONOUT$", _GENERIC_READ_WRITE, _SHARE_READ_WRITE, None, _OPEN_EXISTING, 0, None
+    )
+    if handle in (None, _INVALID_HANDLE_VALUE):
+        raise OSError(ctypes.get_last_error(), "CONOUT$ is unavailable")
+    try:
+        info = _ScreenBufferInfo()
+        if not kernel32.GetConsoleScreenBufferInfo(handle, ctypes.byref(info)):
+            raise OSError(ctypes.get_last_error(), "GetConsoleScreenBufferInfo failed")
+        width = info.dwSize.X
+        cells = width * (info.dwCursorPosition.Y + 1)
+        buffer = ctypes.create_unicode_buffer(cells + 1)
+        read = wt.DWORD()
+        if not kernel32.ReadConsoleOutputCharacterW(
+            handle, buffer, cells, _Coord(0, 0), ctypes.byref(read)
+        ):
+            raise OSError(ctypes.get_last_error(), "ReadConsoleOutputCharacterW failed")
+        text = buffer.value[: read.value]
+        rows = (text[start : start + width] for start in range(0, len(text), width))
+        return [row.rstrip() for row in rows if row.strip()]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+stderr_raw = getattr(getattr(sys.stderr, "buffer", None), "raw", None)
+result = {"stderr_raw": type(stderr_raw).__name__}
+try:
+    from winml.modelkit.utils.logging import configure_logging
+    from winml.modelkit.utils.native_stderr import (
+        capture_native_stderr,
+        suppress_native_stderr,
+        suppress_native_warnings,
+    )
+
+    windows = {
+        "spool": lambda: suppress_native_warnings(enabled=True),
+        "devnull": suppress_native_stderr,
+        "pipe": capture_native_stderr,
+    }
+    configure_logging(verbosity=0)
+    with windows[window]():
+        os.write(2, b"probe native line\n")
+        logging.getLogger("winml.modelkit.probe").warning("probe record")
+        warnings.warn("probe python warning", stacklevel=1)
+    result["after"] = console_lines()
+except BaseException:
+    result["error"] = traceback.format_exc()
+    with contextlib.suppress(Exception):
+        result["after"] = console_lines()
+with open(result_path, "w", encoding="utf-8") as result_file:
+    json.dump(result, result_file)
+sys.exit(1 if "error" in result else 0)
+"""
+
+
+@pytest.mark.parametrize("window", ["spool", "devnull", "pipe"])
+def test_warning_inside_native_stderr_redirect_prints_cleanly_in_console(
+    tmp_path, monkeypatch, window
+):
+    # Issue 1575: in a console, sys.stderr writes through WriteConsoleW on whatever
+    # handle fd 2 holds. The native_stderr helpers point fd 2 at a spool file
+    # (WinError 6), devnull or a pipe (WinError 1) around ORT calls, so a warning
+    # logged inside that window used to come out at some later write, followed by
+    # "--- Logging error ---". It must now print once, cleanly, when the window closes.
+    monkeypatch.delenv("WINMLCLI_SHOW_ALL_WARNINGS", raising=False)
+    result_path = tmp_path / "console.json"
+
+    completed = subprocess.run(  # noqa: S603 -- fixed interpreter and test-owned probe
+        [sys.executable, "-I", "-c", _CONSOLE_PROBE, str(_SOURCE), str(result_path), window],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+        timeout=120,
+    )
+
+    assert result_path.is_file(), f"probe exited with {completed.returncode} and wrote no result"
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    assert result["stderr_raw"] == "_WindowsConsoleIO", f"the probe needs a real console: {result}"
+    assert "error" not in result, result["error"]
+    assert completed.returncode == 0, result
+    screen = "\n".join(result["after"])
+    assert screen.count("probe record") == 1, screen
+    assert "--- Logging error ---" not in screen, screen
+    # Other Python stderr text buffered during the window is delivered with it.
+    assert "probe python warning" in screen, screen
+    if window == "spool":
+        # Kept native lines are replayed before the Python text buffered in the window.
+        assert "probe native line" in screen, screen
+        assert screen.index("probe native line") < screen.index("probe record"), screen
+
+
+class _FailingStream(io.StringIO):
+    """Text stream whose write or flush raises a scripted error; counts writes."""
+
+    def __init__(self, *, write_error=None, flush_error=None):
+        super().__init__()
+        self._write_error = write_error
+        self._flush_error = flush_error
+        self.write_calls = 0
+
+    def write(self, text):
+        self.write_calls += 1
+        if self._write_error is not None:
+            raise self._write_error
+        return super().write(text)
+
+    def flush(self):
+        if self._flush_error is not None:
+            raise self._flush_error
+
+
+def _console_write_error(winerror):
+    # What a console-backed sys.stderr raises while native_stderr has fd 2 pointed
+    # at a file (WinError 6) or at devnull or a pipe (WinError 1).
+    return OSError(0, "console write failed", None, winerror)
+
+
+@pytest.fixture
+def cli_handler():
+    """Install the CLI handler, then restore the root logger's previous CLI handlers."""
+    root = logging.getLogger()
+    previous = [h for h in root.handlers if getattr(h, _HANDLER_MARKER, False)]
+    configure_logging(verbosity=0)
+    handler = next(h for h in root.handlers if getattr(h, _HANDLER_MARKER, False))
+    yield handler
+    root.removeHandler(handler)
+    for old_handler in previous:
+        root.addHandler(old_handler)
+
+
+@pytest.mark.parametrize("winerror", [1, 6])
+def test_cli_handler_ignores_console_write_error(cli_handler, capsys, winerror):
+    cli_handler.setStream(_FailingStream(write_error=_console_write_error(winerror)))
+
+    logging.getLogger("winml.modelkit.test").warning("inside native redirect")
+
+    assert "--- Logging error ---" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("winerror", [1, 6])
+def test_cli_handler_ignores_console_flush_error(cli_handler, capsys, winerror):
+    stream = _FailingStream(flush_error=_console_write_error(winerror))
+    cli_handler.setStream(stream)
+
+    logging.getLogger("winml.modelkit.test").warning("inside native redirect")
+
+    assert "inside native redirect" in stream.getvalue()
+    assert "--- Logging error ---" not in capsys.readouterr().err
+
+
+def test_cli_handler_still_reports_other_write_errors(cli_handler, capsys):
+    cli_handler.setStream(_FailingStream(write_error=OSError(28, "No space left on device")))
+
+    logging.getLogger("winml.modelkit.test").warning("disk full")
+
+    assert "--- Logging error ---" in capsys.readouterr().err
+
+
+def test_cli_handler_does_not_log_while_ignoring_console_errors(cli_handler):
+    # Logging from the handler's error path would re-enter the failing handler.
+    logging.getLogger().setLevel(logging.DEBUG)
+    stream = _FailingStream(write_error=_console_write_error(6))
+    cli_handler.setStream(stream)
+
+    logging.getLogger("winml.modelkit.test").warning("inside native redirect")
+
+    assert stream.write_calls == 1
 
 
 def _install_fake_huggingface_logging(

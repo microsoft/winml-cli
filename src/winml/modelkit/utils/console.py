@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -26,6 +25,8 @@ from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.markup import escape
 from rich.text import Text
+
+from .native_stderr import _is_expected_windows_console_oserror
 
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
     from .constants import EPName
 
 logger = logging.getLogger(__name__)
-_WINDOWS_CONSOLE_OSERROR_CODES = frozenset({1, 6})
 
 HEAVY_SEP = "\u2550" * 60  # ═
 LIGHT_SEP = "\u2500" * 60  # ─
@@ -66,17 +66,6 @@ class SafeConsole(Console):
                 logger.debug("Ignoring Windows console OSError from Console.print", exc_info=True)
                 return
             raise
-
-
-def _is_expected_windows_console_oserror(exc: OSError) -> bool:
-    if sys.platform != "win32":
-        return False
-    code = getattr(exc, "winerror", None)
-    if isinstance(code, int):
-        return code in _WINDOWS_CONSOLE_OSERROR_CODES
-    if isinstance(exc.errno, int):
-        return exc.errno in _WINDOWS_CONSOLE_OSERROR_CODES
-    return False
 
 
 # ══════════════════════════════════════════════════════════════════════════

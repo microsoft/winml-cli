@@ -14,6 +14,11 @@ Three context managers are provided:
 
 The first two are no-ops on non-Windows. ``suppress_native_warnings`` works via
 fd 2 on all platforms and also keeps the Win32 stderr handle in sync on Windows.
+
+Each helper flushes Python's stderr after restoring fd 2. In a Windows console,
+``sys.stderr`` cannot write while fd 2 points at a file, devnull or a pipe, so
+text written during the redirect (such as a log record) stays buffered until
+then.
 """
 
 from __future__ import annotations
@@ -43,6 +48,10 @@ _NATIVE_PREFIX_SEVERITY_RE = re.compile(
 _NATIVE_HIDDEN_PREFIX_SEVERITIES = {b"trace", b"debug", b"info", b"warning", b"warn"}
 _NATIVE_READER_JOIN_TIMEOUT_SECONDS = 1.0
 _NATIVE_FD_REDIRECT_LOCK = threading.RLock()
+# WriteConsoleW errors when a console stream's fd is not a usable console:
+# ERROR_INVALID_FUNCTION (1) for devnull or a pipe, ERROR_INVALID_HANDLE (6) for
+# a disk file or a stale handle.
+_WINDOWS_CONSOLE_OSERROR_CODES = frozenset({1, 6})
 
 # ---------------------------------------------------------------------------
 # Win32 kernel32 (configured once)
@@ -99,6 +108,7 @@ def suppress_native_stderr(*, enabled: bool = True) -> Iterator[None]:
             _set_win32_std_handle_to_current_fd(2)
             _refresh_click_windows_console_stream(2)
             _close_fd(old_fd)
+            _flush_python_stderr()
 
 
 @contextmanager
@@ -185,6 +195,7 @@ def capture_native_stderr(level: int = logging.INFO) -> Iterator[None]:
                 line = _ansi_re.sub("", raw).strip()
                 if line:
                     logger.log(level, "[ORT] %s", line)
+            _flush_python_stderr()
 
 
 @contextmanager
@@ -269,6 +280,7 @@ def suppress_native_warnings(
                         )
                     capture_stack.close()
                     _close_fd(old_fd)
+                    _flush_python_stderr()
     if redirect_failed:
         yield
 
@@ -284,6 +296,39 @@ def _show_native_warnings_requested() -> bool:
     return env_flag_enabled("WINMLCLI_SHOW_ALL_WARNINGS") or logging.getLogger().isEnabledFor(
         logging.INFO
     )
+
+
+def _is_expected_windows_console_oserror(exc: OSError) -> bool:
+    if sys.platform != "win32":
+        return False
+    code = getattr(exc, "winerror", None)
+    if isinstance(code, int):
+        return code in _WINDOWS_CONSOLE_OSERROR_CODES
+    if isinstance(exc.errno, int):
+        return exc.errno in _WINDOWS_CONSOLE_OSERROR_CODES
+    return False
+
+
+def _flush_python_stderr() -> None:
+    """Write out Python stderr text buffered while fd 2 was redirected.
+
+    Call this after fd 2 is restored, so log records emitted during the redirect
+    appear now instead of at some later, unrelated flush. ``sys.__stderr__`` is
+    flushed too because a Rich Live display may have replaced ``sys.stderr`` with
+    a proxy whose flush does not reach the real stream.
+    """
+    seen: set[int] = set()
+    for stream in (sys.stderr, sys.__stderr__):
+        if stream is None or id(stream) in seen:
+            continue
+        seen.add(id(stream))
+        try:
+            stream.flush()
+        except Exception as exc:
+            # An enclosing redirect may still hold fd 2; its exit flushes again.
+            if isinstance(exc, OSError) and _is_expected_windows_console_oserror(exc):
+                continue
+            logger.debug("Could not flush Python stderr after native redirect", exc_info=True)
 
 
 def _restore_redirected_fd(fd: int, old_fd: int | None) -> None:

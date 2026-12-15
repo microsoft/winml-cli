@@ -32,9 +32,10 @@ import sys
 import warnings
 from contextlib import contextmanager
 from importlib import import_module
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO, override
 
 from .._env import env_flag_enabled
+from .native_stderr import _is_expected_windows_console_oserror
 
 
 if TYPE_CHECKING:
@@ -73,6 +74,26 @@ _PROGRESS_ENV_OVERRIDES = {
 }
 
 
+class _ConsoleSafeStreamHandler(logging.StreamHandler[TextIO]):
+    """CLI log handler that tolerates console write errors during a native redirect.
+
+    While a native stderr redirect points fd 2 at a file, devnull or a pipe, a
+    Windows console ``sys.stderr`` fails to write with WinError 1 or 6. The text
+    stays buffered and is written once the redirect restores fd 2, so the error
+    needs no report. The default report would also stay buffered and later print
+    as "--- Logging error ---". Never log from here: the record would come back
+    to this handler.
+    """
+
+    @override
+    def handleError(self, record: logging.LogRecord) -> None:
+        """Ignore expected Windows console write errors; report all others."""
+        exc = sys.exception()
+        if isinstance(exc, OSError) and _is_expected_windows_console_oserror(exc):
+            return
+        super().handleError(record)
+
+
 def configure_logging(
     verbosity: int = 0,
     quiet: bool = False,
@@ -106,7 +127,7 @@ def configure_logging(
     for h in list(root.handlers):
         if getattr(h, _HANDLER_MARKER, False):
             root.removeHandler(h)
-    own_handler = logging.StreamHandler(sys.stderr)
+    own_handler = _ConsoleSafeStreamHandler(sys.stderr)
     own_handler.setFormatter(logging.Formatter(_LOG_FORMAT, datefmt=_DATE_FORMAT))
     setattr(own_handler, _HANDLER_MARKER, True)
     root.addHandler(own_handler)

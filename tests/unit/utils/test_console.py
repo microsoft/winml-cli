@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import errno
+import sys
 from io import StringIO
 
 import pytest
@@ -86,7 +87,7 @@ def test_safe_console_print_helper_is_not_part_of_console_api():
 
 
 def test_safe_console_ignores_expected_windows_console_errors(monkeypatch):
-    monkeypatch.setattr(console_module.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
 
     def fail_print(self: object, *args: object, **kwargs: object) -> None:
         raise OSError(1, "Incorrect function")
@@ -97,7 +98,7 @@ def test_safe_console_ignores_expected_windows_console_errors(monkeypatch):
 
 
 def test_safe_console_reraises_non_console_oserror(monkeypatch):
-    monkeypatch.setattr(console_module.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
 
     def fail_print(self: object, *args: object, **kwargs: object) -> None:
         raise OSError(errno.ENOSPC, "No space")
@@ -109,7 +110,7 @@ def test_safe_console_reraises_non_console_oserror(monkeypatch):
 
 
 def test_safe_live_ignores_expected_windows_console_errors(monkeypatch):
-    monkeypatch.setattr(console_module.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
 
     def fail_start(self: object, refresh: bool = False) -> None:
         raise OSError(1, "Incorrect function")
@@ -124,7 +125,7 @@ def test_safe_live_has_no_private_alias():
 
 
 def test_safe_live_reraises_non_console_oserror_from_wrapped_methods(monkeypatch):
-    monkeypatch.setattr(console_module.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
 
     def fail_start(self: object, refresh: bool = False) -> None:
         raise OSError(errno.ENOSPC, "No space")
@@ -136,7 +137,7 @@ def test_safe_live_reraises_non_console_oserror_from_wrapped_methods(monkeypatch
 
 
 def test_safe_live_reraises_non_console_oserror_from_refresh(monkeypatch):
-    monkeypatch.setattr(console_module.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
 
     def fail_refresh(self: object) -> None:
         raise OSError(errno.ENOSPC, "No space")
