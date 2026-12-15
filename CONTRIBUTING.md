@@ -6,6 +6,15 @@ Agent-assisted contributions follow [AGENTS.md](AGENTS.md), with additional
 [test instructions](tests/AGENTS.md) for changes under `tests/`. Tools that do not
 discover AGENTS.md automatically should load these files explicitly.
 
+The [x64 checkout checks](AGENTS.md#verify-the-x64-checkout) also run on fresh
+Windows runners in [Development environments](.github/workflows/development-environments.yml)
+for setup and command reference PRs, on manual dispatch and Mondays at 05:17 UTC.
+For a scheduled failure, identify the first failing step and reproduce it at
+the run's commit with the matching architecture and retained lockfile. If the
+x64 pytest step started, check the `checkout-x64-<sha>-<attempt>` JUnit artifact
+for individual failures. Include the failed run and the passing fix run in the
+PR. A missing report does not certify a successful checkout.
+
 ## Contribute a code change
 
 * Start by reading the project [README](./README.md) to understand the scope and goals of WinML CLI.
@@ -233,10 +242,10 @@ This project uses the following tools to maintain code quality:
 Before submitting a pull request, please ensure:
 
 ```bash
-uv run ruff check src/ tests/
-uv run ruff format src/ tests/
-uv run mypy -p winml.modelkit
-uv run pytest tests/
+uv run --no-sync ruff check src/ tests/ scripts/ci/
+uv run --no-sync ruff format --check src/ tests/
+uv run --no-sync mypy -p winml.modelkit
+uv run --no-sync pytest tests/
 ```
 
 ### Testing
@@ -254,8 +263,8 @@ datasets, execution providers, and hardware; a default test run does not certify
 every provider. See the [pytest guide](docs/pytest-best-practices.md) for markers.
 
 ```bash
-uv run pytest tests/ skills/adding-model-support/tests/ skills/auto-optimize/tests/
-uv run pytest tests/unit/build/
+uv run --no-sync pytest tests/ skills/adding-model-support/tests/ skills/auto-optimize/tests/
+uv run --no-sync pytest tests/unit/build/
 ```
 
 #### Network integration tests on Windows
