@@ -111,11 +111,15 @@ out: choose writable absolute paths on your machine, keeping the Hugging Face
 dataset cache path short on Windows. The same option works with pytest, for
 example `uv run --env-file .env --no-sync pytest tests/unit/cache/ --no-cov`.
 
+The WinML CLI does not load `.env` itself. VS Code's Python debugger, however,
+uses `${workspaceFolder}/.env` by default (the `python.envFile` setting).
+After copying the template, check your cache and rule paths before debugging:
+they can apply even without `uv --env-file`.
+
 These settings configure the launched command, not dependency installation.
 Microsoft-managed machines that need `UV_DEFAULT_INDEX` must still set it in
 the shell before running uv, following the package-source instructions above.
-External contributors keep the default public package sources. The CLI and
-VS Code do not automatically load `.env` through this change.
+External contributors keep the default public package sources.
 
 ### Visual Studio Code
 
