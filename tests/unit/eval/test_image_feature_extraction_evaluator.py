@@ -256,6 +256,96 @@ class TestCompute:
         # Perfectly separable clusters -> 100% top-1.
         assert result["knn_top1_accuracy"] == 100.0
 
+    def test_retrieval_metrics_reported_alongside_knn(self):
+        """compute() emits Recall@K and MRR keys next to KNN accuracies."""
+        ev = make_evaluator()
+
+        cluster_a = [1.0, 0.0, 0.0]
+        cluster_b = [0.0, 1.0, 0.0]
+        ev.data = [
+            {"image": "img1", "label": 0},
+            {"image": "img2", "label": 0},
+            {"image": "img3", "label": 1},
+            {"image": "img4", "label": 1},
+        ]
+        outputs = iter(
+            [
+                self._token_sequence(cluster_a),
+                self._token_sequence([0.99, 0.01, 0.0]),
+                self._token_sequence(cluster_b),
+                self._token_sequence([0.01, 0.99, 0.0]),
+            ]
+        )
+        ev.pipe = MagicMock(side_effect=lambda _img: next(outputs))
+
+        result = ev.compute()
+
+        # Backward-compat: existing keys unchanged.
+        assert "knn_top1_accuracy" in result
+        assert "knn_top5_accuracy" in result
+        # New retrieval metrics reported.
+        assert set(result) >= {
+            "knn_top1_accuracy",
+            "knn_top5_accuracy",
+            "recall_at_1",
+            "recall_at_5",
+            "recall_at_10",
+            "mrr",
+        }
+
+    def test_perfect_clusters_score_max_retrieval(self):
+        """Well-separated same-class pairs -> recall@1 = mrr = 1.0."""
+        ev = make_evaluator()
+
+        cluster_a = [1.0, 0.0, 0.0]
+        cluster_b = [0.0, 1.0, 0.0]
+        ev.data = [
+            {"image": "img1", "label": 0},
+            {"image": "img2", "label": 0},
+            {"image": "img3", "label": 1},
+            {"image": "img4", "label": 1},
+        ]
+        outputs = iter(
+            [
+                self._token_sequence(cluster_a),
+                self._token_sequence([0.99, 0.01, 0.0]),
+                self._token_sequence(cluster_b),
+                self._token_sequence([0.01, 0.99, 0.0]),
+            ]
+        )
+        ev.pipe = MagicMock(side_effect=lambda _img: next(outputs))
+
+        result = ev.compute()
+        assert result["recall_at_1"] == 1.0
+        assert result["mrr"] == 1.0
+
+    def test_compute_retrieval_metrics_static_helper(self):
+        """Static helper returns retrieval-only dict without n_samples noise."""
+        # Two two-sample clusters -> each query's nearest neighbour is same-class.
+        embeddings = np.array(
+            [
+                [1.0, 0.0, 0.0],
+                [0.9, 0.1, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.1, 0.9],
+            ]
+        )
+        labels = np.array([0, 0, 1, 1])
+        result = WinMLImageFeatureExtractionEvaluator._compute_retrieval_metrics(embeddings, labels)
+        assert set(result) == {"recall_at_1", "recall_at_5", "recall_at_10", "mrr"}
+        assert result["recall_at_1"] == 1.0
+        assert result["mrr"] == 1.0
+
+    def test_no_same_class_neighbours_scores_zero(self):
+        """When every sample is a singleton class, recall@1 and mrr are 0."""
+        # Each sample is its own class -> no same-class neighbour exists.
+        embeddings = np.eye(4, dtype=np.float64)
+        labels = np.array([0, 1, 2, 3])
+        result = WinMLImageFeatureExtractionEvaluator._compute_retrieval_metrics(embeddings, labels)
+        assert result["recall_at_1"] == 0.0
+        assert result["recall_at_5"] == 0.0
+        assert result["mrr"] == 0.0
+
     def test_skips_samples_with_none_image_or_label(self):
         """Samples missing image or label are dropped before embedding."""
         ev = make_evaluator()
