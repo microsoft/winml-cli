@@ -65,7 +65,10 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: uv sync --locked --python 3.14 --all-extras
+        env:
+          TEST_GROUP: ${{ matrix.group }}
+          RESULTS_DIR: ${{ runner.temp }}/pytest-results
+        run: uv run --no-project --python 3.14 python scripts/ci/install_dependencies.py
 
       - name: Run tests (${{ matrix.group }})
         id: pytest
