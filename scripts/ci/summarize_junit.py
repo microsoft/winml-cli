@@ -20,6 +20,28 @@ class NoDoctypeBuilder(ElementTree.TreeBuilder):
         raise ValueError("DTD declarations are not allowed")
 
 
+def _iter_cases(root, counts, mismatches):
+    """Compare each suite's counters with the change in totals across its subtree."""
+    fields = {"tests": "total", "failures": "failed", "errors": "errors", "skipped": "skipped"}
+    stack = [(root, None)]
+    while stack:
+        node, before = stack.pop()
+        if before is not None:
+            for field, key in fields.items():
+                declared = node.get(field)
+                if declared is None:
+                    continue
+                actual = counts[key] - before[key]
+                if not declared.isdecimal() or int(declared) != actual:
+                    mismatches.add(field)
+            continue
+        if node.tag in {"testsuites", "testsuite"}:
+            stack.append((node, counts.copy()))
+        elif node.tag == "testcase":
+            yield node
+        stack.extend((child, None) for child in reversed(node))
+
+
 def summarize(directory: Path) -> dict:
     """Read bounded JUnit input and return diagnostic facts only."""
     result = {
@@ -44,7 +66,8 @@ def summarize(directory: Path) -> dict:
         if root.tag not in {"testsuite", "testsuites"}:
             raise ValueError("Unexpected root")
         counts = {"total": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
-        for case in root.iter("testcase"):
+        mismatches = set()
+        for case in _iter_cases(root, counts, mismatches):
             counts["total"] += 1
             failure = next((child for child in case if child.tag in {"failure", "error"}), None)
             if failure is not None:
@@ -64,6 +87,8 @@ def summarize(directory: Path) -> dict:
             else:
                 counts["passed"] += 1
         result.update(status="parsed", counts=counts)
+        if mismatches:
+            result["counterMismatches"] = sorted(mismatches)
     except OSError, ValueError, ElementTree.ParseError:
         result.update(status="invalid", counts=None, failures=[], omittedFailures=0)
     return result
@@ -78,6 +103,9 @@ def check_integrity(directory: Path, result: dict, outcome: str | None) -> dict:
         problems.append(f"junit-{result['status']}")
     else:
         counts = result["counts"]
+        problems.extend(
+            f"junit-counter-mismatch:{field}" for field in result.get("counterMismatches", [])
+        )
         if counts["passed"] == 0:
             problems.append("no-passing-tests")
         if counts["failed"] or counts["errors"]:
