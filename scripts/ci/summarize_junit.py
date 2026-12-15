@@ -20,7 +20,7 @@ class NoDoctypeBuilder(ElementTree.TreeBuilder):
         raise ValueError("DTD declarations are not allowed")
 
 
-def _iter_cases(root, counts, mismatches):
+def _iter_cases(root, counts, mismatches, warnings):
     """Compare each suite's counters with the change in totals across its subtree."""
     fields = {"tests": "total", "failures": "failed", "errors": "errors", "skipped": "skipped"}
     stack = [(root, None)]
@@ -32,7 +32,11 @@ def _iter_cases(root, counts, mismatches):
                 if declared is None:
                     continue
                 actual = counts[key] - before[key]
-                if not declared.isdecimal() or int(declared) != actual:
+                value = int(declared) if declared.isdecimal() else None
+                if field == "tests" and value is not None and value > actual:
+                    # pytest can count passing subtests without emitting separate testcase nodes.
+                    warnings.add("junit-counter-mismatch:tests")
+                elif value != actual:
                     mismatches.add(field)
             continue
         if node.tag in {"testsuites", "testsuite"}:
@@ -67,7 +71,8 @@ def summarize(directory: Path) -> dict:
             raise ValueError("Unexpected root")
         counts = {"total": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0}
         mismatches = set()
-        for case in _iter_cases(root, counts, mismatches):
+        warnings = set()
+        for case in _iter_cases(root, counts, mismatches, warnings):
             counts["total"] += 1
             failure = next((child for child in case if child.tag in {"failure", "error"}), None)
             if failure is not None:
@@ -89,6 +94,8 @@ def summarize(directory: Path) -> dict:
         result.update(status="parsed", counts=counts)
         if mismatches:
             result["counterMismatches"] = sorted(mismatches)
+        if warnings:
+            result["warnings"] = sorted(warnings)
     except OSError, ValueError, ElementTree.ParseError:
         result.update(status="invalid", counts=None, failures=[], omittedFailures=0)
     return result
@@ -152,6 +159,15 @@ def main() -> int:
     directory.mkdir(parents=True, exist_ok=True)
     result = summarize(directory)
     result["integrity"] = check_integrity(directory, result, args.test_outcome)
+    warning = None
+    if args.test_outcome == "success" and "junit-counter-mismatch:tests" in result.get(
+        "warnings", []
+    ):
+        warning = (
+            "JUnit declares more tests than testcase elements. "
+            "Passing subtests can cause this difference; check the pytest summary."
+        )
+        print(f"::warning title=CI evidence check::{warning}")
     (directory / "diagnosis.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -169,6 +185,8 @@ def main() -> int:
             "See the artifact for full JUnit details."
         )
         lines.append(f"Evidence check: **{result['integrity']['status']}**")
+        if warning:
+            lines.append(f"- Warning: {warning}")
         lines.extend(f"- {problem}" for problem in result["integrity"]["problems"])
         with Path(summary).open("a", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")

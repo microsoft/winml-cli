@@ -73,6 +73,13 @@ def real_reports(tmp_path_factory):
     reports = {}
     for kind, source in {
         "passed": "def test_ok(): pass\n",
+        "subtests": (
+            "import unittest\n"
+            "class TestExample(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        with self.subTest():\n"
+            "            self.assertTrue(True)\n"
+        ),
         "failed": "import pytest\ndef test_bad(): pytest.fail('intentional')\n",
         "skipped": "import pytest\ndef test_hardware(): pytest.skip('simulated unavailable EP')\n",
         "empty": "",
@@ -109,6 +116,7 @@ def real_reports(tmp_path_factory):
     "scenario",
     [
         "passed",
+        "subtests",
         "missing",
         "malformed",
         "suite-tests",
@@ -201,13 +209,18 @@ def test_success_requires_valid_bound_evidence(tmp_path, real_reports, scenario)
         check=False,
         timeout=30,
     )
-    assert result.returncode == (0 if scenario == "passed" else 1), result.stderr
+    accepted = scenario in {"passed", "subtests", "suite-tests"}
+    assert result.returncode == (0 if accepted else 1), result.stderr
     diagnosis = json.loads((tmp_path / "diagnosis.json").read_text())
-    assert diagnosis["integrity"]["status"] == ("passed" if scenario == "passed" else "failed")
-    if scenario != "passed":
+    assert diagnosis["integrity"]["status"] == ("passed" if accepted else "failed")
+    if scenario in {"subtests", "suite-tests"}:
+        assert "::warning" in result.stdout
+        assert diagnosis["warnings"] == ["junit-counter-mismatch:tests"]
+        assert "subtests" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+    if not accepted:
         assert "::error" in result.stdout
         assert diagnosis["integrity"]["problems"]
-    if scenario.startswith(("suite-", "root-")) or scenario == "balanced-suites":
+    if not accepted and (scenario.startswith(("suite-", "root-")) or scenario == "balanced-suites"):
         field = "tests" if scenario == "balanced-suites" else scenario.split("-")[1]
         assert diagnosis["integrity"]["problems"] == [f"junit-counter-mismatch:{field}"]
 

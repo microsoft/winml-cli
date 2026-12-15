@@ -184,8 +184,11 @@ New code *must* be accompanied by unit tests. Code coverage should aim at mainta
 
 The CI matrix also checks evidence after a successful pytest step. Its JUnit
 report must parse, contain at least one passing test and no failures/errors.
-Any `tests`, `failures`, `errors` or `skipped` counts declared on a suite or
-the report root must match the test cases within that element.
+Declared `failures`, `errors` and `skipped` counts must match the test cases
+in each suite and the report root. An invalid or understated `tests` count
+fails the check. A higher total triggers a warning instead: pytest can count
+passing subtests without separate XML entries. Check the pytest log to
+distinguish subtests from missing results.
 `run.json` must agree with the job's run ID, attempt, matrix group and checkout
 SHA (`GITHUB_SHA`, including GitHub's synthetic PR merge commit). Missing,
 malformed, empty, skipped-only or mismatched evidence fails the evidence step
