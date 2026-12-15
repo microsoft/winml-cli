@@ -1,14 +1,21 @@
 # Agent review
 
-Repository conventions live in AGENTS.md and tests/AGENTS.md. Path-specific
-review concerns live in [.github/instructions](../.github/instructions); the
-[local review skill](../.github/skills/code-review/SKILL.md) defines the process
-without duplicating those rules. Tools without automatic discovery must load
-these files explicitly. A skill is not an automatic review trigger.
+For a read-only review, ask a skill-aware agent:
+
+> Use code-review to review the current diff against main. Report findings
+> with evidence and identify what you could not verify.
+
+If your tool does not discover skills, point it to the
+[review skill](https://github.com/microsoft/winml-cli/blob/main/.github/skills/code-review/SKILL.md)
+in your checkout. It selects relevant references from its `references/` directory.
+These are not path-based instructions for ordinary coding tasks. The repository
+Copilot instructions point only to `AGENTS.md` and `tests/AGENTS.md`.
 
 ## Suggested GitHub rollout
 
-1. A repository administrator verifies Copilot code-review availability and
+1. Do not assume GitHub's built-in reviewer loads the local skill or its
+   references. Verify this separately before relying on these checks.
+   A repository administrator verifies Copilot code-review availability and
    organization policy, then configures automatic review for non-draft PRs
    targeting main and review on new pushes where supported.
 2. Keep AI review advisory. Preserve the existing human approval, Code Owner

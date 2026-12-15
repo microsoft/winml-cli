@@ -1,7 +1,3 @@
----
-applyTo: "examples/**/*.json,src/winml/modelkit/data/**/*.json,src/winml/modelkit/models/**/*.py,src/winml/modelkit/config/**/*.py"
----
-
 # Model configuration review
 
 - Check recipe fields against current schemas and CLI consumers. Distinguish

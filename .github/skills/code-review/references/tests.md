@@ -1,7 +1,3 @@
----
-applyTo: "tests/**/*.py,skills/**/tests/**/*.py,_envs/arm64/tests/**/*.py"
----
-
 # Test evidence review
 
 Follow tests/AGENTS.md; use generated expectations and repository-native pytest.

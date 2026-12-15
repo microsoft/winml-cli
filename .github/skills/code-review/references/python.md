@@ -1,7 +1,3 @@
----
-applyTo: "src/**/*.py,_envs/arm64/**/*.py,scripts/**/*.py"
----
-
 # Python behavior review
 
 Follow the canonical import and validation rules in AGENTS.md.

@@ -1,7 +1,3 @@
----
-applyTo: "src/winml/modelkit/commands/**/*.py,docs/**/*.md,skills/**/*.md,README.md,CONTRIBUTING.md"
----
-
 # CLI contract and documentation review
 
 - For changed flags, defaults, output schemas or exit behavior, trace affected
