@@ -93,6 +93,34 @@ the public index in CI. The editable install has separate build dependencies;
 it does not re-resolve the locked runtime dependencies. If a locked version is
 missing from the proxy, request mirroring instead of disabling hash checks.
 
+### Optional local runtime settings
+
+The repository includes [.env.example](.env.example) for optional Python encoding,
+cache locations and download troubleshooting. After setting up the development
+environment, copy it once from the repository root and edit the ignored `.env`:
+
+```powershell
+Copy-Item .env.example .env
+uv run --env-file .env --no-sync winml --help
+```
+
+Do not overwrite an existing `.env`; add only the settings you need. `uv run`
+loads this file only when `--env-file .env` (or `UV_ENV_FILE`) is supplied.
+Existing shell variables take precedence. Paths in the example are commented
+out: choose writable absolute paths on your machine, keeping the Hugging Face
+dataset cache path short on Windows. The same option works with pytest, for
+example `uv run --env-file .env --no-sync pytest tests/unit/cache/ --no-cov`.
+
+The WinML CLI does not load `.env` itself. VS Code's Python debugger, however,
+uses `${workspaceFolder}/.env` by default (the `python.envFile` setting).
+After copying the template, check your cache and rule paths before debugging:
+they can apply even without `uv --env-file`.
+
+These settings configure the launched command, not dependency installation.
+Microsoft-managed machines that need `UV_DEFAULT_INDEX` must still set it in
+the shell before running uv, following the package-source instructions above.
+External contributors keep the default public package sources.
+
 ### Visual Studio Code
 
 Open the repository root after installing the dependencies above. Install the
@@ -193,6 +221,36 @@ every provider. See the [pytest guide](docs/pytest-best-practices.md) for marker
 uv run pytest tests/ skills/adding-model-support/tests/ skills/auto-optimize/tests/
 uv run pytest tests/unit/build/
 ```
+
+#### Network integration tests on Windows
+
+Integration tests can download real models and datasets. A full `pytest tests/`
+run includes these tests; the unit-test CI matrix does not run every integration
+test. Report the exact scope executed when describing validation.
+
+If Hugging Face dataset loading fails with `WinError 206`, use a short writable
+dataset cache path before starting pytest. Dataset lock filenames can repeat
+the cache path, so a deeply nested checkout or campaign cache can exceed Windows
+path limits even when the dataset files themselves fit:
+
+```powershell
+$env:HF_DATASETS_CACHE = Join-Path $HOME '.cache/hfds'
+```
+
+If model downloads stall inside `huggingface_hub.file_download.xet_get`, try the
+HTTP download fallback in the same shell and rerun the failing tests:
+
+```powershell
+$env:HF_HUB_DISABLE_XET = '1'
+uv run --no-sync pytest tests/integration/eval/test_depth_estimation.py tests/integration/eval/test_zero_shot_classification.py --no-cov -q
+```
+
+These are session-local troubleshooting settings, not repository defaults. Keep
+the existing test timeout and assertions; a download failure is not a passing
+test. Neither setting changes the locked dependencies or enables legacy dataset
+scripts. For script-based datasets with a Parquet conversion, explicitly select
+the supported dataset revision (for example, `refs/convert/parquet`); stream the
+requested sample count when the test does not need the complete dataset.
 
 ### License header
 
