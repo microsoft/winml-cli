@@ -8,6 +8,9 @@ discover AGENTS.md automatically should load these files explicitly.
 
 ## Contribute a code change
 
+See the [PR authoring guide](docs/pr-authoring.md) for concise descriptions,
+observable acceptance criteria and revision-specific validation evidence.
+
 For AI-assisted PR reviews, see the [agent review guide](docs/agent-review.md).
 
 * Start by reading the project [README](./README.md) to understand the scope and goals of WinML CLI.
