@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import sys
@@ -531,6 +532,94 @@ class TestSuppressNativeWarnings:
             pass
 
         assert time.monotonic() - started < 1.0
+
+
+_REDIRECT_WINDOWS = {
+    "spool": lambda: native_stderr_module.suppress_native_warnings(enabled=True),
+    "devnull": suppress_native_stderr,
+    "pipe": capture_native_stderr,
+}
+
+
+class _ConsoleLikeStderr(io.StringIO):
+    """Mimic a console-backed sys.stderr: flushing fails while fd 2 is redirected.
+
+    Tests using it request capfd, so fd 2 starts as a disk file that os.fstat can
+    tell apart from devnull, a pipe or the spool file.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._original_fd2 = os.fstat(2)
+        self.flushes: list[bool] = []
+
+    def flush(self) -> None:
+        restored = os.path.samestat(os.fstat(2), self._original_fd2)
+        self.flushes.append(restored)
+        if not restored:
+            raise OSError(0, "The handle is invalid", None, 6)
+
+
+class _BrokenFlushStderr(io.StringIO):
+    def flush(self) -> None:
+        raise RuntimeError("flush failed")
+
+
+class TestPythonStderrFlushAfterRestore:
+    """Python stderr text buffered during a redirect is written once fd 2 is restored.
+
+    In a console, sys.stderr cannot write while fd 2 points at a spool file, devnull
+    or a pipe, so log records emitted inside a window stay buffered (issue 1575).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _default_verbosity(self, monkeypatch):
+        monkeypatch.delenv("WINMLCLI_SHOW_ALL_WARNINGS", raising=False)
+        logging.getLogger().setLevel(logging.WARNING)
+
+    @pytest.mark.parametrize("window", sorted(_REDIRECT_WINDOWS))
+    def test_flushes_python_stderr_after_restoring_fd2(self, monkeypatch, capfd, window):
+        stderr = _ConsoleLikeStderr()
+        monkeypatch.setattr(sys, "stderr", stderr)
+
+        with _REDIRECT_WINDOWS[window]():
+            pass
+
+        assert stderr.flushes[-1:] == [True]
+
+    def test_nested_window_flushes_again_after_outer_restore(self, monkeypatch, capfd):
+        stderr = _ConsoleLikeStderr()
+        monkeypatch.setattr(sys, "stderr", stderr)
+
+        with native_stderr_module.suppress_native_warnings(enabled=True):
+            with suppress_native_stderr():
+                pass
+            inner_flushes = list(stderr.flushes)
+
+        # The inner flush fails because the outer window still holds fd 2.
+        assert inner_flushes == [False]
+        assert stderr.flushes[-1:] == [True]
+
+    def test_flushes_original_stderr_behind_a_proxy(self, monkeypatch, capfd):
+        # A Rich Live display swaps sys.stderr for a proxy whose flush does not reach
+        # the stream the CLI log handler was bound to.
+        original = _ConsoleLikeStderr()
+        monkeypatch.setattr(sys, "__stderr__", original)
+        monkeypatch.setattr(sys, "stderr", io.StringIO())
+
+        with native_stderr_module.suppress_native_warnings(enabled=True):
+            pass
+
+        assert original.flushes[-1:] == [True]
+
+    @pytest.mark.parametrize("window", sorted(_REDIRECT_WINDOWS))
+    def test_flush_failure_is_contained(self, monkeypatch, window):
+        monkeypatch.setattr(sys, "stderr", _BrokenFlushStderr())
+
+        with _REDIRECT_WINDOWS[window]():
+            pass
+        with pytest.raises(ValueError, match="native call failed"), _REDIRECT_WINDOWS[window]():
+            raise ValueError("native call failed")
 
 
 def _write_win32_stderr(data: bytes) -> None:

@@ -39,6 +39,9 @@ def test_depth_estimation_end_to_end(model_id: str) -> None:
         task="depth-estimation",
         dataset=DatasetConfig(
             path="sayakpaul/nyu_depth_v2",
+            # Match the CLI default: datasets 4+ cannot execute legacy loaders.
+            revision="refs/convert/parquet",
+            streaming=True,
             split="validation",
             samples=3,
             shuffle=False,

@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = [ "onnx", "winml" ]
 license = { text = "MIT" }
 authors = [ { name = "WinML Team" } ]
-requires-python = ">=3.14"
+requires-python = ">=3.14,<3.15"
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -80,6 +80,9 @@ dependencies = [
   "transformers>=4.57",
   "uvicorn[standard]>=0.42.0",
   "windowsml==2.9.36a0 ; sys_platform == 'win32'",
+  # Enumerating installed MSIX EPs needs both PackageManager and its Package objects.
+  "winrt-Windows.ApplicationModel ; sys_platform == 'win32'",
+  "winrt-Windows.Management.Deployment ; sys_platform == 'win32'",
 ]
 
 optional-dependencies.audio = [ "soundfile>=0.13" ]
