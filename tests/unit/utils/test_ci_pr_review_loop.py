@@ -151,6 +151,13 @@ def test_pr_review_loop_workflow_and_instructions_contract() -> None:
     assert steps[0]["with"]["ref"] == steps[2]["env"]["HEAD_SHA"]
     assert "pull_request.base.sha" in steps[1]["with"]["ref"]
     assert "policy/scripts/ci/pr_review_loop.py --repo-root subject" in steps[2]["run"]
+    review = steps[2]["run"]
+    assert '"$GITHUB_EVENT_NAME" == pull_request' in review
+    assert "! -e policy/.github/workflows/pr-review-loop.yml" in review
+    assert "! -e policy/scripts/ci/pr_review_loop.py" in review
+    assert "! -e policy/.github/review-rules.json" in review
+    assert "Advisory review not run" in review
+    assert "steps.review.outputs.bootstrap != 'true'" in steps[3]["if"]
     assert any("scripts/ci/pr_review_loop.py" in step.get("run", "") for step in steps)
 
     instructions = (
