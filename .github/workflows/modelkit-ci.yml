@@ -23,15 +23,16 @@ jobs:
         group: [analyze, models, optim, commands, remaining]
         include:
           - group: analyze
-            paths: tests/unit/analyze
+            paths: tests/unit/analyze tests/unit/architecture
           - group: models
             paths: >-
               tests/unit/models tests/unit/loader tests/unit/datasets
-              tests/unit/export
+              tests/unit/export tests/unit/inference tests/unit/recipes
+              tests/unit/scripts tests/unit/test_build_registry.py tests/unit/test_mask_generation_eval.py
           - group: optim
             paths: >-
               tests/unit/optim tests/unit/test_quant_passes.py tests/unit/test_quantizer.py
-              tests/unit/pattern
+              tests/unit/pattern tests/unit/quant
           - group: commands
             paths: >-
               tests/unit/commands tests/unit/config tests/unit/build
@@ -41,7 +42,10 @@ jobs:
               tests/unit/core tests/unit/onnx tests/unit/cache
               tests/unit/utils tests/unit/test_helpers tests/unit/sysinfo tests/unit/inspect
               tests/unit/optracing tests/unit/serve tests/unit/packaging tests/regression tests/cli
-              tests/unit/ep_path
+              tests/unit/ep_path tests/unit/cli tests/unit/telemetry tests/unit/winml
+              tests/unit/test_e2e_retry.py tests/unit/test_env.py tests/unit/test_init_encoding.py
+              tests/unit/test_pytorch_warning_suppression.py tests/unit/test_uv_lock.py
+              tests/unit/test_warnings_configure.py
               skills/adding-model-support/tests skills/auto-optimize/tests
 
     name: test (${{ matrix.group }})

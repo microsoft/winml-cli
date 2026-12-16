@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from packaging.version import InvalidVersion, Version
 
+from ...utils import OPENVINO_TRACE_DEVICES, OpenVINOTraceDevice
 from .ep_monitor import EPMonitor
 from .op_metrics import OperatorMetrics, OpTraceResult
 
@@ -42,12 +43,12 @@ class OpenVinoMonitor(EPMonitor):
         self,
         level: Literal["basic"] = "basic",
         output_dir: Path | None = None,
-        device: Literal["cpu", "npu"] = "npu",
+        device: OpenVINOTraceDevice = "npu",
     ) -> None:
         if level != "basic":
             raise ValueError(f"OpenVINO profiling only supports level 'basic', got {level!r}")
         normalized_device = device.lower()
-        if normalized_device not in ("cpu", "npu"):
+        if normalized_device not in OPENVINO_TRACE_DEVICES:
             raise ValueError(
                 f"OpenVINO profiling only supports device 'cpu' or 'npu', got {device!r}"
             )

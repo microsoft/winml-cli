@@ -5,7 +5,7 @@
 """Utility modules for ModelExport."""
 
 from .config_utils import merge_config
-from .constants import normalize_ep_name
+from .constants import LLAMA_DEVICES, OPENVINO_TRACE_DEVICES, OpenVINOTraceDevice, normalize_ep_name
 from .hub_utils import (
     get_pipeline_tag,
     inject_hub_metadata,
@@ -23,10 +23,13 @@ from .model_input import (
 
 
 __all__ = [
+    "LLAMA_DEVICES",
     "MANIFEST_FILENAME",
+    "OPENVINO_TRACE_DEVICES",
     "ManifestStage",
     "ModelInput",
     "ModelInputKind",
+    "OpenVINOTraceDevice",
     "WinMLManifest",
     "classify_model_input",
     "get_pipeline_tag",

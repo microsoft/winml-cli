@@ -21,6 +21,8 @@ __all__ = [
     "EP_NAMES",
     "EP_SUPPORTED_DEVICES",
     "EXPORT_TARGETS",
+    "LLAMA_DEVICES",
+    "OPENVINO_TRACE_DEVICES",
     "ORT_SESSION_COMPILER",
     "RUNTIME_BACKENDS",
     "RUNTIME_NAMES",
@@ -32,6 +34,7 @@ __all__ = [
     "EPName",
     "EPNameOrAlias",
     "ExportTarget",
+    "OpenVINOTraceDevice",
     "RuntimeBackend",
     "RuntimeName",
     "extract_ep_options",
@@ -232,6 +235,9 @@ def extract_ep_options(kwargs: dict) -> dict[str, str]:
 
 # Device priority is shared by auto-selection and hardware monitoring.
 DeviceType = Literal["npu", "gpu", "cpu"]
+LLAMA_DEVICES: tuple[DeviceType, ...] = ("cpu", "gpu")
+OpenVINOTraceDevice = Literal["cpu", "npu"]
+OPENVINO_TRACE_DEVICES: tuple[OpenVINOTraceDevice, ...] = get_args(OpenVINOTraceDevice)
 DEVICE_PRIORITY = cast("tuple[DeviceType, ...]", get_args(DeviceType))
 ACCELERATOR_DEVICE_TYPES = DEVICE_PRIORITY[:-1]
 
