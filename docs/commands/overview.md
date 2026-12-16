@@ -1,6 +1,6 @@
 # Commands
 
-winml-cli exposes a CLI named `winml` with 12 subcommands covering the full
+winml-cli exposes a CLI named `winml` with subcommands covering the full
 journey from model discovery to a deployment-ready artifact. Every subcommand
 shares a consistent invocation style — `winml <command> [flags]` — and the
 same global flags are available on the root `winml` group.
@@ -53,18 +53,18 @@ measure speed and accuracy.
 
 ## Global flags
 
-`-v` / `--verbose`, `-q` / `--quiet`, `--version`, and `-h` /
-`--help` live on the root `winml` group only. Subcommands access them through
-`ctx.obj` and do not redefine them. See
-`src/winml/modelkit/cli.py` for the canonical contract.
+Use `winml --version` for the installed version, `winml --help` for the command
+list, and `winml <command> --help` for command-specific options. The root
+group accepts `-v` / `--verbose` and `-q` / `--quiet` before the command name.
+Commands such as `sys` also accept verbosity options after the command name.
 
 ## Shared flags
 
 Several flags share semantics across the commands that accept them:
 `-m` / `--model`, `-d` / `--device`, `--ep`, `-o` / `--output`,
 `-t` / `--task`, and `--precision`. Defaults and accepted values can
-differ per command (e.g., `-p` is a short form for `--precision` only on
-`config` and `quantize`); check the **Flags** section of each command page
+differ per command (e.g., `build` accepts `-p` for `--precision` but `perf`
+uses the long form); check the **Flags** section of each command page
 rather than assuming they transfer.
 
 `--no-color` is accepted by every command and disables colored output for

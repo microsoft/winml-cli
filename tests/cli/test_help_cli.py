@@ -34,9 +34,10 @@ These tests run under the default CI filter (no special marker required).
 
 from __future__ import annotations
 
+import re
 import textwrap
 from io import StringIO
-from typing import TYPE_CHECKING
+from pathlib import Path
 from unittest.mock import patch
 
 import click
@@ -54,10 +55,6 @@ from winml.modelkit.cli import (
 )
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-
 # ---------------------------------------------------------------------------
 # Expected command sets — derived from production code, stay in sync
 # ---------------------------------------------------------------------------
@@ -73,6 +70,7 @@ assert ENABLED_COMMANDS, (
 )
 
 _DISABLED_LIST: list[str] = sorted(_DISABLED_COMMANDS)
+COMMAND_DOCS = Path(__file__).resolve().parents[2] / "docs" / "commands"
 
 
 # ---------------------------------------------------------------------------
@@ -255,6 +253,45 @@ class TestWinmlHelp:
 
 class TestCommandList:
     """The Commands section of ``winml --help`` lists exactly the right set."""
+
+    def test_command_map_matches_public_commands(self) -> None:
+        overview = (COMMAND_DOCS / "overview.md").read_text(encoding="utf-8")
+        table = overview.split("## Command map\n", 1)[1].split("\n## ", 1)[0]
+        links = re.findall(r"^\|\s*\[`([^`]+)`\]\(([^)]+)\)", table, re.MULTILINE)
+        assert sorted(links) == [(name, f"{name}.md") for name in ENABLED_COMMANDS]
+
+    @pytest.mark.parametrize("cmd", ENABLED_COMMANDS)
+    def test_documented_flags_match_click_options(self, cmd: str) -> None:
+        """Each documented flag and its aliases must belong to the same option."""
+        root = click.Context(main, **main.context_settings)
+        command = main.get_command(root, cmd)
+        assert command is not None
+        context = click.Context(command, parent=root, **command.context_settings)
+        contexts = [context]
+        if isinstance(command, click.Group):
+            contexts.extend(
+                click.Context(child, parent=context, **child.context_settings)
+                for child in command.commands.values()
+            )
+        options = [
+            set(param.opts + param.secondary_opts)
+            for ctx in contexts
+            for param in ctx.command.params
+            if isinstance(param, click.Option)
+        ]
+        # Standalone invocations can cache a help option without the root's aliases.
+        options.extend(
+            set(ctx.command.get_help_option_names(ctx))
+            for ctx in contexts
+            if ctx.command.add_help_option
+        )
+        page = (COMMAND_DOCS / f"{cmd}.md").read_text(encoding="utf-8")
+        section = page.split("## Flags\n", 1)[1].split("\n## ", 1)[0]
+        rows = re.findall(r"^\|\s*(`--[^|\n]+)\|([^|\n]*)\|", section, re.MULTILINE)
+        assert rows, f"No flag rows found in {cmd}.md"
+        for flags, aliases in rows:
+            names = set(re.findall(r"(?<!\w)--?[\w-]+", flags + " " + aliases))
+            assert any(names <= option for option in options), f"{cmd}.md: {flags} {aliases}"
 
     @pytest.mark.parametrize("cmd", ENABLED_COMMANDS)
     def test_enabled_command_listed(self, cmd: str) -> None:

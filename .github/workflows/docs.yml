@@ -1,6 +1,11 @@
 name: Build & Publish Docs
 
 on:
+  pull_request:
+    branches: [main]
+    paths: ["docs/**", "mkdocs.yml", "pyproject.toml", "uv.lock", ".github/workflows/docs.yml"]
+  schedule:
+    - cron: "23 6 * * 1"
   push:
     branches: [main]
     paths: ["docs/**", "mkdocs.yml"]
@@ -13,11 +18,26 @@ on:
         required: false
 
 permissions:
-  contents: write
-  pages: write
+  contents: read
 
 jobs:
+  validate:
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+      - run: uv sync --locked --python 3.14 --only-group docs
+      - run: uv run --no-sync mkdocs build --strict
+
   deploy:
+    if: github.event_name == 'push' || github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      pages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

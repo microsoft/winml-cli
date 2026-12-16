@@ -6,9 +6,9 @@ This folder hosts the source for the [winml-cli](https://github.com/microsoft/wi
 
 | Task | Command |
 |---|---|
-| Install dev deps | `uv sync` |
-| Live preview | `uv run mkdocs serve` |
-| Build for CI | `uv run mkdocs build --strict` |
+| Install dev deps | `uv sync --locked --all-extras --all-groups` |
+| Live preview | `uv run --no-sync mkdocs serve` |
+| Build for CI | `uv run --no-sync mkdocs build --strict` |
 | Publish (one-shot from laptop) | `uv run mkdocs gh-deploy --force` |
 | Publish (CI workflow) | GitHub Actions → "Build & Publish Docs" → Run workflow |
 
@@ -23,7 +23,7 @@ docs/
 │   │     eps-and-devices.md, quantization.md         (Fundamentals)
 │   └── primitives-and-pipeline.md, config-and-build.md, load-and-export.md, analyze-and-optimize.md,
 │         compile-and-epcontext.md, perf-and-monitoring.md, eval-and-datasets.md                         (WinML CLI workflows)
-├── commands/                         ← per-command reference (overview + 12 commands)
+├── commands/                         ← command map and per-command reference
 ├── samples/                          ← reference-style walkthroughs
 ├── tutorials/                        ← classroom-style walkthroughs
 ├── reference/                        ← P2 stubs
@@ -48,21 +48,32 @@ Python 3.14 and [uv](https://github.com/astral-sh/uv).
 
 ```bash
 # from the repo root
-uv sync
-uv run mkdocs serve
+uv sync --locked --all-extras --all-groups
+uv run --no-sync mkdocs serve
 ```
 
 Open http://127.0.0.1:8000/ in a browser. The server auto-reloads when you edit any `.md` file under `docs/`. Changes to `mkdocs.yml` (nav, theme, plugins) require a manual server restart.
 
 ### Validate before pushing
 
+For changes to public commands, update the [command map](commands/overview.md)
+and the `## Flags` table on the command page. From the x64 development
+environment, run `uv run --no-sync pytest tests/cli/test_help_cli.py --no-cov`.
+It checks that each documented long flag, short alias and negative form in a
+row belongs to one registered Click option. It does not verify default values
+or execute the examples.
+
 ```bash
-uv run mkdocs build --strict
+uv run --no-sync mkdocs build --strict
 ```
+
+The read-only `validate` job runs this check on documentation, dependency and
+docs workflow PRs to `main`, and weekly on Monday at 06:23 UTC. Neither trigger
+publishes the site. For a scheduled failure, reproduce at the failing SHA with
+the locked dependencies and include the warning and successful rerun in the fix PR.
 
 `--strict` must exit 0 with no `WARNING` lines. Common causes of strict-mode failures:
 
-- A new page added without an entry in `nav:` (gives a "not included in nav" warning)
 - A nav entry pointing at a file that doesn't exist
 - A relative link like `[text](other-page.md)` whose target file is missing
 - A markdown anchor like `[link](#section-heading)` that doesn't match any heading slug
