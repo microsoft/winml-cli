@@ -221,6 +221,24 @@ This workflow only uploads artifacts. It has read-only repository permissions
 and does not commit, create a PR, merge, or release dependencies automatically.
 Artifacts expire after 14 days. No separate machine is required.
 
+### CI dependency failures
+
+The Windows test matrix runs [locked dependency setup](scripts/ci/install_dependencies.py)
+before pytest. A download timeout, connection reset or HTTP 503 gets one retry
+after five seconds. A recognized cache read error gets one restore with
+`--no-cache`, without deleting the shared cache. Both recovery paths require
+`uv sync --locked --python 3.14 --all-extras --check` before pytest can start.
+Other failures stop the job. No test is retried or removed by this step.
+
+For a failed shard, open the job summary and the `test-results-<group>` artifact.
+Match the run ID, attempt, group and SHA in `dependencies.json` to `run.json`.
+Each dependency step records its action, classification and exit code; detailed
+uv diagnostics stay in the job log. A missing receipt is not proof of success.
+If the retry fails, check the package source or lock change before rerunning.
+For a regression in the recovery logic, restore the direct
+`uv sync --locked --python 3.14 --all-extras` step through a reviewed PR and
+verify the same matrix checks. Do not relax the lock or skip failing tests.
+
 ### Runtime check rules
 
 When running WinML CLI from a source tree (`uv run winml ...`), you need to populate the runtime check rule zips locally. See [`src/winml/modelkit/analyze/rules/runtime_check_rules/README.md`](./src/winml/modelkit/analyze/rules/runtime_check_rules/README.md) for setup options (GitHub release for external contributors, `gim-home` script for Microsoft internal, `WINMLCLI_RULES_DIR` override).
