@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
 
@@ -35,6 +36,76 @@ def _load_bounded_json(path: Path) -> dict[str, object] | None:
         return parsed if isinstance(parsed, dict) else None
     except ARTIFACT_READ_ERRORS:
         return None
+
+
+def _valid_hosted_outcome(data: dict[str, object]) -> bool:
+    attempts = data.get("attempts")
+    if not isinstance(attempts, list) or not 1 <= len(attempts) <= 3:
+        return False
+    if type(data.get("schemaVersion")) is not int or data["schemaVersion"] != 1:
+        return False
+    if not isinstance(data.get("recordedAt"), str):
+        return False
+    try:
+        datetime.fromisoformat(str(data["recordedAt"]))
+    except ValueError:
+        return False
+    logs = {
+        "initial": "attempt-1.log",
+        "transient-retry": "attempt-2.log",
+        "dependency-restore": "attempt-2-restore.log",
+        "revalidation": "attempt-3-revalidate.log",
+    }
+    for number, step in enumerate(attempts, 1):
+        if (
+            not isinstance(step, dict)
+            or type(step.get("attempt")) is not int
+            or step["attempt"] != number
+        ):
+            return False
+        command = step.get("command")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(arg, str) for arg in command)
+        ):
+            return False
+        kind = step.get("kind")
+        if not isinstance(kind, str) or kind not in logs or step.get("logFile") != logs[kind]:
+            return False
+        code = step.get("exitCode")
+        if type(code) is not int or step.get("failureClass") not in (
+            ("success",) if code == 0 else ("dependency", "transient", "regression", "deployment")
+        ):
+            return False
+    first, last = attempts[0], attempts[-1]
+    failure = first["failureClass"]
+    final = last["exitCode"]
+    if (
+        data.get("failureClass") != failure
+        or type(data.get("finalExitCode")) is not int
+        or data["finalExitCode"] != final
+    ):
+        return False
+    kinds = [step["kind"] for step in attempts]
+    if kinds == ["initial"]:
+        action = "none" if final == 0 else "fail-fast-escalate"
+    elif failure == "transient" and kinds == ["initial", "transient-retry"]:
+        action = "transient-retry-with-quarantine"
+    elif failure == "dependency" and kinds[:2] == ["initial", "dependency-restore"]:
+        action = "dependency-restore-and-revalidate"
+        if kinds[2:] != (["revalidation"] if attempts[1]["exitCode"] == 0 else []):
+            return False
+    else:
+        return False
+    return (
+        data.get("actionTaken") == action
+        and data.get("remediated") is (len(attempts) > 1 and final == 0)
+        and data.get("escalationPath", "") == ("escalation.json" if final else None)
+        and data.get("quarantinePath", "")
+        == ("quarantine.json" if kinds[-1] == "transient-retry" else None)
+        and (kinds[-1] == "dependency-restore" or first["command"] == last["command"])
+    )
 
 
 def aggregate_ci_receipts(
@@ -94,8 +165,9 @@ def aggregate_ci_receipts(
                 key: parent.get(key) for key in ("runId", "runAttempt", "group", "workflowSha")
             }
             identity["sourceCommit"] = parent.get("commit")
-            if data.get("schemaVersion") != 1 or any(
-                not value or data.get(key) != value for key, value in identity.items()
+            if not _valid_hosted_outcome(data) or any(
+                not isinstance(value, str) or not value or data.get(key) != value
+                for key, value in identity.items()
             ):
                 continue
             verified.add(receipt_path.parent)

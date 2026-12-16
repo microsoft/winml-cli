@@ -65,7 +65,8 @@ def test_active_rules_detect_defects_and_exclude_retired_rules(tmp_path: Path) -
     test_file = tmp_path / "tests" / "unit" / "test_bad.py"
     test_file.write_text(
         "import time\nimport pytest\nexample = '@pytest.mark.skip'\n"
-        "@pytest.mark.skip\ndef test_a():\n    time.sleep(1)\n",
+        "@pytest.mark.skip\ndef test_a():\n    time.sleep(1)\n"
+        "sample = '''Example:\n@pytest.mark.skip(reason='example')\n'''\n",
         encoding="utf-8",
     )
 

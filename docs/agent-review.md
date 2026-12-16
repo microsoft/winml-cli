@@ -36,6 +36,18 @@ Do not assume the same loading rules apply to Agency or another review engine.
 
 ## Governed advisory review loop
 
+The full scan at `bd2b8553` reproduced 36 findings from `ddbe46fb`.
+The import rule matched public usage examples, and the skip rule matched a
+quoted decorator in the activation graph builder. For parseable Python, check
+`src-relative-imports-only` against import statements and
+`pytest-no-unjustified-skip` against decorator locations. Keep text checks
+when parsing fails. Do not convert public examples to relative imports.
+
+For changes to these rules, run `tests/unit/utils/test_ci_pr_review_loop.py`
+and compare the full reports by rule, path, line and excerpt. Retain real
+imports and unsupported skips for owner review, even when the PR diff is clean.
+The hosted PR review uses the base policy until the change lands.
+
 - `.github/review-rules.json` stores versioned learned review rules with
   `status: "active"` or `status: "retired"`, origin provenance, and retirement
   reasons. Retired rules are preserved for auditability and excluded from

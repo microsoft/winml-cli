@@ -99,16 +99,24 @@ def evaluate_files(
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
         decorators: dict[int, int] = {}
-        if "@pytest.mark." in text:
+        code_lines: dict[str, set[int]] = {}
+        if posix_rel.endswith(".py") and (
+            "@pytest.mark." in text or "from winml.modelkit." in text
+        ):
             try:
                 tree = ast.parse(text)
             except PARSE_ERRORS:
                 pass
             else:
+                imports: set[int] = set()
                 for node in ast.walk(tree):
+                    if isinstance(node, ast.ImportFrom):
+                        imports.add(node.lineno)
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                         for decorator in node.decorator_list:
                             decorators[decorator.lineno] = decorator.end_lineno or decorator.lineno
+                code_lines["pytest-no-unjustified-skip"] = set(decorators)
+                code_lines["src-relative-imports-only"] = imports
         for rule, pattern, exempt in compiled:
             path_globs = [str(g) for g in rule.get("pathGlobs", ["*"])]
             exclude_globs = [str(g) for g in rule.get("excludeGlobs", [])]
@@ -116,7 +124,10 @@ def evaluate_files(
                 continue
             if exclude_globs and _matches_any_glob(posix_rel, exclude_globs):
                 continue
+            candidates = code_lines.get(str(rule["id"]))
             for line_no, line in enumerate(lines, start=1):
+                if candidates is not None and line_no not in candidates:
+                    continue
                 if not pattern.search(line):
                     continue
                 statement = " ".join(lines[line_no - 1 : decorators.get(line_no, line_no)])

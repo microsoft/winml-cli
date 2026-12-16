@@ -28,7 +28,20 @@ def isolate_summary(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "field", ["runId", "runAttempt", "sourceCommit", "workflowSha", "group", "schemaVersion"]
+    "field",
+    [
+        "runId",
+        "runAttempt",
+        "sourceCommit",
+        "workflowSha",
+        "group",
+        "schemaVersion",
+        "attempts",
+        "actionTaken",
+        "finalExitCode",
+        "remediated",
+        "escalationPath",
+    ],
 )
 def test_reject_unrelated_receipt(tmp_path: Path, field: str) -> None:
     identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
@@ -40,7 +53,45 @@ def test_reject_unrelated_receipt(tmp_path: Path, field: str) -> None:
     run_maintenance(repo_root=tmp_path, artifacts_dir=tmp_path, output_dir=output)
     assert "recovery is unknown" in (output / "maintenance-summary.md").read_text(encoding="utf-8")
     path = tmp_path / "self-heal-receipt.json"
-    receipt = {**identity, "schemaVersion": 1, "sourceCommit": "checkout", "remediated": True}
+    initial = {
+        "attempt": 1,
+        "kind": "initial",
+        "command": ["pytest"],
+        "exitCode": 1,
+        "failureClass": "dependency",
+        "logFile": "attempt-1.log",
+    }
+    restore = {
+        "attempt": 2,
+        "kind": "dependency-restore",
+        "command": ["uv", "sync"],
+        "exitCode": 0,
+        "failureClass": "success",
+        "logFile": "attempt-2-restore.log",
+    }
+    retry = {
+        **initial,
+        "attempt": 3,
+        "kind": "revalidation",
+        "exitCode": 0,
+        "failureClass": "success",
+        "logFile": "attempt-3-revalidate.log",
+    }
+    receipt = {
+        **identity,
+        "schemaVersion": 1,
+        "sourceCommit": "checkout",
+        "remediated": True,
+        "failureClass": "dependency",
+        "actionTaken": "dependency-restore-and-revalidate",
+        "attempts": [initial, restore, retry],
+        "finalExitCode": 0,
+        "recordedAt": "2026-01-01T00:00:00Z",
+        "escalationPath": None,
+        "quarantinePath": None,
+    }
+    path.write_text(json.dumps({**receipt, "attempts": [initial, restore]}), encoding="utf-8")
+    assert aggregate(tmp_path, "12")["unverifiedGroups"] == ["commands"]
     path.write_text(json.dumps({**receipt, field: "other"}), encoding="utf-8")
     result = aggregate(tmp_path, "12")
     assert result["receiptCount"] == result["remediatedCount"] == 0
