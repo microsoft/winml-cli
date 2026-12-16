@@ -276,9 +276,15 @@ class TestCommandList:
         options = [
             set(param.opts + param.secondary_opts)
             for ctx in contexts
-            for param in ctx.command.get_params(ctx)
+            for param in ctx.command.params
             if isinstance(param, click.Option)
         ]
+        # Standalone invocations can cache a help option without the root's aliases.
+        options.extend(
+            set(ctx.command.get_help_option_names(ctx))
+            for ctx in contexts
+            if ctx.command.add_help_option
+        )
         page = (COMMAND_DOCS / f"{cmd}.md").read_text(encoding="utf-8")
         section = page.split("## Flags\n", 1)[1].split("\n## ", 1)[0]
         rows = re.findall(r"^\|\s*(`--[^|\n]+)\|([^|\n]*)\|", section, re.MULTILINE)
