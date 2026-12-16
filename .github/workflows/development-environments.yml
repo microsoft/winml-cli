@@ -4,13 +4,19 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - AGENTS.md
       - CONTRIBUTING.md
+      - docs/commands/**
+      - tests/cli/test_help_cli.py
+      - tests/unit/test_uv_lock.py
       - pyproject.toml
       - uv.lock
       - .python-version
       - _envs/arm64/**
       - .github/workflows/development-environments.yml
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -56,19 +62,36 @@ jobs:
         if: matrix.architecture == 'arm64'
         working-directory: _envs/arm64
         run: uv sync --locked
-      - name: Verify interpreter architecture
+      - name: Verify interpreter architecture and GIL
         working-directory: ${{ matrix.project }}
-        run: uv run --no-sync python -c "import sysconfig; assert sysconfig.get_platform() == '${{ matrix.platform }}', sysconfig.get_platform()"
+        run: >-
+          uv run --no-sync python -c "import sys, sysconfig;
+          print(sys.version, sysconfig.get_platform(), sysconfig.get_config_var('Py_GIL_DISABLED'));
+          assert sysconfig.get_platform() == '${{ matrix.platform }}';
+          assert not sysconfig.get_config_var('Py_GIL_DISABLED')"
       - name: Check dependency consistency
         working-directory: ${{ matrix.project }}
         run: uv pip check --python .venv/Scripts/python.exe
       - name: Verify CLI startup
         working-directory: ${{ matrix.project }}
         run: uv run --no-sync winml --help
-      - name: Verify resolved dependencies
+      - name: Verify lockfile and CLI help
         if: matrix.architecture == 'x64'
-        run: uv run --no-sync python -m pytest tests/unit/test_uv_lock.py --no-cov -q
+        id: smoke
+        run: >-
+          uv run --no-sync python -m pytest tests/unit/test_uv_lock.py
+          tests/cli/test_help_cli.py
+          --no-cov -q --junitxml="${{ runner.temp }}/checkout.xml"
+      - name: Retain checkout diagnostics
+        if: always() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checkout-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.xml
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain the resolved lockfile
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bootstrap-lock-${{ matrix.architecture }}

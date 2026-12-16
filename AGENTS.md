@@ -13,7 +13,7 @@ All testing uses pytest with code-generated results. Never create standalone tes
 ### 3. Mandatory Test Verification
 
 Run the **necessary pytest scope** after every implementation or test revision (for example, affected test files/modules/cases).
-Run full suite `uv run pytest tests/` only when explicitly requested, before merge/release, or when impact is broad/unclear.
+Run full suite `uv run --no-sync pytest tests/` only when explicitly requested, before merge/release, or when impact is broad/unclear.
 Never assume tests pass without verification.
 
 ### 4. Never Skip Failing Tests
@@ -22,7 +22,7 @@ Investigate root cause and fix the underlying issue. Never use `pytest.mark.skip
 
 ## Development Commands
 
-- **Python**: Always use `uv run` or activate venv first. Never run bare python commands.
+- **Python**: After setup, use `uv run --no-sync` to preserve the environment. Never run bare Python commands.
 - **Temp files**: Use `temp/` folder in project root.
 - **Node.js**: Available via fnm. Use `eval "$(fnm env)"` before npm/npx commands.
 
@@ -48,7 +48,7 @@ Investigate root cause and fix the underlying issue. Never use `pytest.mark.skip
 
 ## Code Quality
 
-- Run `uv run ruff check --fix` after revising Python code
+- Run `uv run --no-sync ruff check --fix` on changed Python files after revising them.
 - Follow naming rules in [`/docs/naming-convention.md`](/docs/naming-convention.md) (ONNX, EP, QDQ, Op acronym casing)
 - Always ask clarifying questions before planning if requirements are ambiguous
 - Critically evaluate proposals — challenge design decisions when warranted
@@ -76,7 +76,25 @@ Investigate root cause and fix the underlying issue. Never use `pytest.mark.skip
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md#getting-started), including runtime
 check rules when required. Development uses standard-GIL x64 Python 3.14;
-Use the separate `_envs/arm64` project for the native ARM64 preview when available. Use `uv run` for Python tools.
+use the separate `_envs/arm64` project for the native ARM64 preview when available.
+
+### Verify the x64 checkout
+
+From the root after setup, run these checks before diagnosing a startup or
+command discovery failure. They need no model downloads or accelerator.
+
+```powershell
+uv run --no-sync python -c "import sys, sysconfig; print(sys.version, sysconfig.get_platform(), sysconfig.get_config_var('Py_GIL_DISABLED'))"
+uv run --no-sync winml --help
+uv run --no-sync python -m pytest tests/unit/test_uv_lock.py tests/cli/test_help_cli.py --no-cov -q
+```
+
+Stop on failure. Expect Python 3.14, `win-amd64`, and a disabled-GIL flag of
+`0` or `None`. If the interpreter differs, check the project directory and
+`UV_PROJECT_ENVIRONMENT` before changing any dependencies. Do not replace a
+developer's environment to fix a mismatch. For a command reference mismatch,
+compare `winml <command> --help` with the [command map](docs/commands/overview.md)
+and the command's flag table. These checks do not replace affected tests.
 
 ## Make and verify a change
 
@@ -85,7 +103,7 @@ Use the separate `_envs/arm64` project for the native ARM64 preview when availab
    [model-support skill](skills/adding-model-support/SKILL.md) or
    [optimization skill](skills/auto-optimize/SKILL.md) when the task calls for it.
 3. Run the affected pytest files, plus Ruff lint and format checks on changed
-   Python files. Use `uv run mypy -p winml.modelkit` for package typing checks.
+   Python files. Use `uv run --no-sync mypy -p winml.modelkit` for package typing checks.
    Follow the test-verification rules above for when a full suite is required; run `tests/unit/build/`
    separately if that scope is needed, as described in CONTRIBUTING.md.
 4. Report the exact commands and outcomes. Separate observed results from
