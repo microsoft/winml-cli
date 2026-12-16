@@ -2930,7 +2930,7 @@
 
 
 <h1 id="commands">Commands<a class="headerlink" href="#commands" title="Permanent link">&para;</a></h1>
-<p>winml-cli exposes a CLI named <code>winml</code> with 12 subcommands covering the full
+<p>winml-cli exposes a CLI named <code>winml</code> with subcommands covering the full
 journey from model discovery to a deployment-ready artifact. Every subcommand
 shares a consistent invocation style — <code>winml &lt;command&gt; [flags]</code> — and the
 same global flags are available on the root <code>winml</code> group.</p>
@@ -3038,16 +3038,16 @@ measure speed and accuracy.</p>
 <li><strong>I want to compare or save tensors from an exact CPU or GPU inference</strong> → <a href="../eval/#compare-a-whole-input-archive"><code>winml eval --mode compare --input-mode whole</code></a></li>
 </ul>
 <h2 id="global-flags">Global flags<a class="headerlink" href="#global-flags" title="Permanent link">&para;</a></h2>
-<p><code>-v</code> / <code>--verbose</code>, <code>-q</code> / <code>--quiet</code>, <code>--version</code>, and <code>-h</code> /
-<code>--help</code> live on the root <code>winml</code> group only. Subcommands access them through
-<code>ctx.obj</code> and do not redefine them. See
-<code>src/winml/modelkit/cli.py</code> for the canonical contract.</p>
+<p>Use <code>winml --version</code> for the installed version, <code>winml --help</code> for the command
+list, and <code>winml &lt;command&gt; --help</code> for command-specific options. The root
+group accepts <code>-v</code> / <code>--verbose</code> and <code>-q</code> / <code>--quiet</code> before the command name.
+Commands such as <code>sys</code> also accept verbosity options after the command name.</p>
 <h2 id="shared-flags">Shared flags<a class="headerlink" href="#shared-flags" title="Permanent link">&para;</a></h2>
 <p>Several flags share semantics across the commands that accept them:
 <code>-m</code> / <code>--model</code>, <code>-d</code> / <code>--device</code>, <code>--ep</code>, <code>-o</code> / <code>--output</code>,
 <code>-t</code> / <code>--task</code>, and <code>--precision</code>. Defaults and accepted values can
-differ per command (e.g., <code>-p</code> is a short form for <code>--precision</code> only on
-<code>config</code> and <code>quantize</code>); check the <strong>Flags</strong> section of each command page
+differ per command (e.g., <code>build</code> accepts <code>-p</code> for <code>--precision</code> but <code>perf</code>
+uses the long form); check the <strong>Flags</strong> section of each command page
 rather than assuming they transfer.</p>
 <p><code>--no-color</code> is accepted by every command and disables colored output for
 that invocation. Color is also auto-disabled when <code>NO_COLOR=1</code> or <code>CI=true</code>

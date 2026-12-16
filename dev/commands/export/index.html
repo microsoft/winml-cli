@@ -3024,8 +3024,8 @@
 <p>Convert a PyTorch / Hugging Face model to ONNX, preserving module hierarchy.</p>
 </blockquote>
 <h2 id="when-to-use-this">When to use this<a class="headerlink" href="#when-to-use-this" title="Permanent link">&para;</a></h2>
-<p>Use <code>winml export</code> when you have a Hugging Face model ID or a local PyTorch
-checkpoint and need an ONNX file as the first step of the optimization
+<p>Use <code>winml export</code> when you have a Hugging Face model ID
+and need an ONNX file as the first step of the optimization
 pipeline. This is the entry point before <code>winml quantize</code> or <code>winml compile</code>.</p>
 <h2 id="synopsis">Synopsis<a class="headerlink" href="#synopsis" title="Permanent link">&para;</a></h2>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>$<span class="w"> </span>winml<span class="w"> </span><span class="nb">export</span><span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
@@ -3047,7 +3047,7 @@ pipeline. This is the entry point before <code>winml quantize</code> or <code>wi
 <td><code>-m</code></td>
 <td>string</td>
 <td><em>(required)</em></td>
-<td>Hugging Face model name or local path (e.g., <code>prajjwal1/bert-tiny</code>).</td>
+<td>Hugging Face model ID (e.g., <code>prajjwal1/bert-tiny</code>).</td>
 </tr>
 <tr>
 <td><code>--output</code></td>
@@ -3055,6 +3055,27 @@ pipeline. This is the entry point before <code>winml quantize</code> or <code>wi
 <td>path</td>
 <td><em>(required)</em></td>
 <td>Output model file path (e.g., <code>model.onnx</code>).</td>
+</tr>
+<tr>
+<td><code>--overwrite/--no-overwrite</code></td>
+<td></td>
+<td>flag</td>
+<td><code>false</code></td>
+<td>Allow replacing an existing output.</td>
+</tr>
+<tr>
+<td><code>--config</code></td>
+<td><code>-c</code></td>
+<td>path</td>
+<td><code>None</code></td>
+<td>Read defaults from a <a href="../config/">build configuration</a>. Explicit CLI options take precedence.</td>
+</tr>
+<tr>
+<td><code>--submodel</code></td>
+<td></td>
+<td>string</td>
+<td><code>None</code></td>
+<td>Export one component of a composite model to <code>{stem}_{name}.onnx</code>. Omit to export all components.</td>
 </tr>
 <tr>
 <td><code>--target</code></td>
@@ -3139,20 +3160,6 @@ pipeline. This is the entry point before <code>winml quantize</code> or <code>wi
 <td>path</td>
 <td><code>None</code></td>
 <td>JSON object mapping tensor names to dynamic axis names for ONNX export (e.g., <code>{"input_ids": {"0": "batch", "1": "sequence"}}</code>).</td>
-</tr>
-<tr>
-<td><code>--trust-remote-code/--no-trust-remote-code</code></td>
-<td></td>
-<td>flag</td>
-<td><code>false</code></td>
-<td>Allow executing custom code from model repositories during export. Use only with trusted sources.</td>
-</tr>
-<tr>
-<td><code>--allow-unsupported-nodes/--no-allow-unsupported-nodes</code></td>
-<td></td>
-<td>flag</td>
-<td><code>false</code></td>
-<td>Allow unsupported nodes to remain in the exported graph instead of failing export.</td>
 </tr>
 <tr>
 <td><code>--help</code></td>
