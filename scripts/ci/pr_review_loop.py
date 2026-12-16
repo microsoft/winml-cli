@@ -13,6 +13,7 @@ promotion and retirement with auditable provenance.
 from __future__ import annotations
 
 import argparse
+import ast
 import fnmatch
 import hashlib
 import json
@@ -63,6 +64,9 @@ def _matches_any_glob(rel_path: str, globs: list[str]) -> bool:
     return False
 
 
+PARSE_ERRORS = (SyntaxError, RecursionError)
+
+
 def evaluate_files(
     repo_root: Path,
     rel_paths: list[str],
@@ -94,6 +98,17 @@ def evaluate_files(
             continue
         text = raw.decode("utf-8", errors="replace")
         lines = text.splitlines()
+        decorators: dict[int, int] = {}
+        if "@pytest.mark." in text:
+            try:
+                tree = ast.parse(text)
+            except PARSE_ERRORS:
+                pass
+            else:
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        for decorator in node.decorator_list:
+                            decorators[decorator.lineno] = decorator.end_lineno or decorator.lineno
         for rule, pattern, exempt in compiled:
             path_globs = [str(g) for g in rule.get("pathGlobs", ["*"])]
             exclude_globs = [str(g) for g in rule.get("excludeGlobs", [])]
@@ -102,7 +117,10 @@ def evaluate_files(
             if exclude_globs and _matches_any_glob(posix_rel, exclude_globs):
                 continue
             for line_no, line in enumerate(lines, start=1):
-                if pattern.search(line) and (exempt is None or not exempt.search(line)):
+                if not pattern.search(line):
+                    continue
+                statement = " ".join(lines[line_no - 1 : decorators.get(line_no, line_no)])
+                if exempt is None or not exempt.search(statement):
                     findings.append(
                         {
                             "ruleId": str(rule["id"]),

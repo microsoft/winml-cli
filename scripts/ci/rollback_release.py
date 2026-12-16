@@ -46,7 +46,7 @@ def build_rollback_plan(component: str, target_ref: str, results_dir: Path) -> l
         ["git", "rev-parse", "--verify", target],
         ["git", "merge-base", "--is-ancestor", target, "HEAD"],
         ["git", "diff", "--binary", f"--output={patch}", "HEAD", target, "--", *paths],
-        ["git", "apply", "--check", patch],
+        ["git", "apply", "--check", "--allow-empty", patch],
     ]
 
 

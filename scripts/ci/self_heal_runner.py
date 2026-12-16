@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -94,7 +95,7 @@ def _extract_failed_test_ids(output: str, limit: int = 20) -> list[str]:
     """Extract pytest FAILED node IDs from command output for quarantine/escalation receipts."""
     failed: list[str] = []
     for raw_line in output.splitlines():
-        line = raw_line.strip()
+        line = re.sub(r"\x1b\[[0-9;]*m", "", raw_line).strip()
         if line.startswith("FAILED "):
             node_id = line[len("FAILED ") :].split(" - ", 1)[0].strip()
             if node_id and node_id not in failed:
@@ -137,7 +138,20 @@ def _run_step(
     cwd: Path | None = None,
 ) -> tuple[int, str]:
     """Execute a command, stream output, and persist a bounded attempt log."""
+    try:
+        return _capture_step(command, log_path, cwd)
+    except OSError as error:
+        message = f"Command execution failed: {error}"
+        log_path.write_text(message, encoding="utf-8")
+        return 127, message
+
+
+def _capture_step(command: list[str], log_path: Path, cwd: Path | None) -> tuple[int, str]:
     tail = bytearray()
+    markers = NON_RETRYABLE_MARKERS + DEPLOYMENT_MARKERS + DEPENDENCY_MARKERS + TRANSIENT_MARKERS
+    observed: set[str] = set()
+    overlap = ""
+    width = max(map(len, markers))
     with subprocess.Popen(  # noqa: S603 - explicit caller-configured CI argv list
         command,
         cwd=cwd,
@@ -149,6 +163,9 @@ def _run_step(
         if proc.stdout is None:
             raise RuntimeError("Missing process output pipe")
         while chunk := proc.stdout.read(65536):
+            sample = overlap + chunk.lower()
+            observed.update(marker for marker in markers if marker in sample)
+            overlap = sample[-width:]
             try:
                 sys.stdout.write(chunk)
             except UnicodeEncodeError as error:
@@ -160,7 +177,7 @@ def _run_step(
             del tail[:-MAX_LOG_BYTES]
     bounded = tail.decode("utf-8", errors="ignore")
     log_path.write_bytes(bounded.encode("utf-8"))
-    return proc.returncode, bounded
+    return proc.returncode, "\n".join([*sorted(observed), bounded])
 
 
 def _append_step_summary(receipt: dict[str, object]) -> None:

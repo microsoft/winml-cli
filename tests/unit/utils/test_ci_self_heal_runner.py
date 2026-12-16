@@ -269,6 +269,19 @@ def test_cli_reads_env_vars_and_writes_step_summary(tmp_path: Path) -> None:
     assert "Self-healing CI runner" in summary_file.read_text(encoding="utf-8")
 
 
+def test_missing_command_escalates(tmp_path: Path) -> None:
+    code, receipt = run_with_self_healing([str(tmp_path / "missing.exe")], tmp_path)
+    assert code == 127
+    assert receipt["actionTaken"] == "fail-fast-escalate"
+    assert (tmp_path / "escalation.json").exists()
+
+
+def test_colored_failure_summary() -> None:
+    assert MODULE["_extract_failed_test_ids"]("\x1b[31mFAILED\x1b[0m test.py::case") == [
+        "test.py::case"
+    ]
+
+
 def test_long_output_retains_final_diagnostic(tmp_path: Path) -> None:
     limit = MODULE["MAX_LOG_BYTES"]
     log = tmp_path / "long.log"

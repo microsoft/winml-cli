@@ -81,7 +81,7 @@ def aggregate_ci_receipts(
         runs.append(record)
 
     for receipt_path in sorted(artifacts_dir.rglob("self-heal-receipt.json")):
-        if run_id and receipt_path.parent not in accepted:
+        if (run_id or attempt) and receipt_path.parent not in accepted:
             continue
         data = _load_bounded_json(receipt_path)
         if data is None:
@@ -104,7 +104,7 @@ def aggregate_ci_receipts(
         )
 
     for diag_path in sorted(artifacts_dir.rglob("diagnosis.json")):
-        if run_id and diag_path.parent not in accepted:
+        if (run_id or attempt) and diag_path.parent not in accepted:
             continue
         data = _load_bounded_json(diag_path)
         if data is None:
