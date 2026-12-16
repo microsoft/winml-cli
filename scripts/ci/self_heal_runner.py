@@ -158,6 +158,7 @@ def _capture_step(command: list[str], log_path: Path, cwd: Path | None) -> tuple
         codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
     )
     with (
+        log_path.open("wb") as live_log,
         subprocess.Popen(  # noqa: S603 - explicit caller-configured CI argv list
             command,
             cwd=cwd,
@@ -165,7 +166,6 @@ def _capture_step(command: list[str], log_path: Path, cwd: Path | None) -> tuple
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         ) as proc,
-        log_path.open("wb") as live_log,
     ):
         if proc.stdout is None:
             raise RuntimeError("Missing process output pipe")
