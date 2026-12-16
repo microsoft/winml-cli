@@ -58,7 +58,8 @@ def test_active_rules_detect_defects_and_exclude_retired_rules(tmp_path: Path) -
     wf.write_text("steps:\n  - uses: actions/checkout@v7\n", encoding="utf-8")
     test_file = tmp_path / "tests" / "unit" / "test_bad.py"
     test_file.write_text(
-        "import time\nimport pytest\n@pytest.mark.skip\ndef test_a():\n    time.sleep(1)\n",
+        "import time\nimport pytest\nexample = '@pytest.mark.skip'\n"
+        "@pytest.mark.skip\ndef test_a():\n    time.sleep(1)\n",
         encoding="utf-8",
     )
 
@@ -78,7 +79,9 @@ def test_active_rules_detect_defects_and_exclude_retired_rules(tmp_path: Path) -
         "github-actions-pin-sha",
         "pytest-no-unjustified-skip",
     }
-    assert "legacy-wallclock-sleep-check" not in found_ids
+    assert [
+        item["line"] for item in findings if item["ruleId"] == "pytest-no-unjustified-skip"
+    ] == [4]
 
 
 def test_governed_rule_lifecycle_promote_consume_retire_exclude(tmp_path: Path) -> None:

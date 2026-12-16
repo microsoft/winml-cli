@@ -55,7 +55,7 @@
         "tests/*.py",
         "tests/**/*.py"
       ],
-      "pattern": "@pytest\\.mark\\.(skip|xfail)\\b",
+      "pattern": "^\\s*@pytest\\.mark\\.(skip|xfail)\\b",
       "exemptPattern": "reason\\s*=.*(CUDA|Dml|DirectML|NPU|GPU|QNN|AVX|OpenVINO|hardware|EP|arm64)",
       "guidance": "Investigate root causes instead of skipping tests; skips are only permitted for hardware/EP requirements with an explicit reason."
     }
