@@ -21,6 +21,7 @@ from pathlib import Path
 
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
+ARTIFACT_READ_ERRORS = (OSError, UnicodeError, ValueError)
 
 
 def _load_bounded_json(path: Path) -> dict[str, object] | None:
@@ -32,7 +33,7 @@ def _load_bounded_json(path: Path) -> dict[str, object] | None:
             return None
         parsed = json.loads(raw.decode("utf-8-sig"))
         return parsed if isinstance(parsed, dict) else None
-    except OSError, UnicodeError, ValueError:
+    except ARTIFACT_READ_ERRORS:
         return None
 
 

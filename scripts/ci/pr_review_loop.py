@@ -172,25 +172,22 @@ def retire_rule(rules_path: Path, *, rule_id: str, reason: str) -> dict[str, obj
 
 
 def discover_changed_files(repo_root: Path, base_ref: str, head_ref: str) -> list[str]:
-    """List changed files between base and head commits via read-only git diff."""
+    """Review tracked files on scheduled runs and only changed files on PRs."""
+    args = (
+        ["diff", "-z", "--name-only", "--diff-filter=ACMR", f"{base_ref}...{head_ref}", "--"]
+        if base_ref
+        else ["ls-files", "-z"]
+    )
     proc = subprocess.run(  # noqa: S603 - read-only git diff with explicit refs
-        [  # noqa: S607 - read-only git diff
-            "git",
-            "diff",
-            "--name-only",
-            "--diff-filter=ACMR",
-            f"{base_ref}...{head_ref}",
-        ],
+        ["git", *args],  # noqa: S607 - read-only git
         cwd=repo_root,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
-        check=False,
+        check=True,
     )
-    if proc.returncode != 0:
-        return []
-    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return [path for path in proc.stdout.split("\0") if path]
 
 
 def render_review_markdown(report: dict[str, object]) -> str:
@@ -240,9 +237,7 @@ def run_review(
     output_dir.mkdir(parents=True, exist_ok=True)
     ruleset, policy_sha = load_ruleset(rules_path)
     target_files = (
-        list(files)
-        if files is not None
-        else (discover_changed_files(repo_root, base_ref, head_ref) if base_ref else [])
+        list(files) if files is not None else discover_changed_files(repo_root, base_ref, head_ref)
     )
     findings = evaluate_files(repo_root, target_files, ruleset)
     resolved_head = head_sha or os.environ.get("GITHUB_SHA", "")

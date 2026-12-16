@@ -131,6 +131,11 @@ def test_governed_rule_lifecycle_promote_consume_retire_exclude(tmp_path: Path) 
     assert report_retired["dedupMarker"] != report_active["dedupMarker"]
 
 
+def test_scheduled_review_includes_tracked_workflows() -> None:
+    paths = MODULE["discover_changed_files"](REPO_ROOT, "", "HEAD")
+    assert ".github/workflows/modelkit-ci.yml" in paths
+
+
 def test_pr_review_loop_workflow_and_instructions_contract() -> None:
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "pr-review-loop.yml").read_text(encoding="utf-8")
@@ -140,6 +145,7 @@ def test_pr_review_loop_workflow_and_instructions_contract() -> None:
     assert "schedule" in triggers
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}
     steps = workflow["jobs"]["review"]["steps"]
+    assert steps[0]["with"]["ref"] == steps[1]["env"]["HEAD_SHA"]
     assert any("scripts/ci/pr_review_loop.py" in step.get("run", "") for step in steps)
 
     instructions = (
