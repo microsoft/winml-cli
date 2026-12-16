@@ -147,5 +147,6 @@ nav:
       - Supported Models: reference/supported-models.md
       - Python API: reference/python-api.md
   - Troubleshooting: troubleshooting.md
+  - CI recovery contract v1: reference/ci-recovery-v1.md
   - Contributing: contributing.md
   - Privacy: Privacy.md

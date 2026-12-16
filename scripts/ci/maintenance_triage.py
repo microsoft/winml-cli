@@ -45,6 +45,7 @@ def aggregate_ci_receipts(
     summary: dict[str, object] = {
         "testRuns": runs,
         "receiptCount": 0,
+        "unverifiedGroups": [],
         "failureClasses": {},
         "remediatedCount": 0,
         "escalatedCount": 0,
@@ -58,14 +59,14 @@ def aggregate_ci_receipts(
     failing_tests: list[str] = []
     groups: list[dict[str, object]] = []
 
-    accepted = set()
+    accepted = {}
     for path in sorted(artifacts_dir.rglob("run.json")):
         run = _load_bounded_json(path)
         if not run or (run_id and str(run.get("runId")) != run_id):
             continue
         if attempt and str(run.get("runAttempt")) != attempt:
             continue
-        accepted.add(path.parent)
+        accepted[path.parent] = run
         record = {
             key: run.get(key) for key in ("group", "commit", "runId", "runAttempt", "outcome")
         }
@@ -80,11 +81,25 @@ def aggregate_ci_receipts(
                 ]
         runs.append(record)
 
+    verified: set[Path] = set()
     for receipt_path in sorted(artifacts_dir.rglob("self-heal-receipt.json")):
         if (run_id or attempt) and receipt_path.parent not in accepted:
             continue
         data = _load_bounded_json(receipt_path)
-        if data is None:
+        if data is None or data.get("schemaVersion", 1) != 1:
+            continue
+        parent = accepted.get(receipt_path.parent)
+        if parent is not None:
+            identity = {
+                key: parent.get(key) for key in ("runId", "runAttempt", "group", "workflowSha")
+            }
+            identity["sourceCommit"] = parent.get("commit")
+            if data.get("schemaVersion") != 1 or any(
+                not value or data.get(key) != value for key, value in identity.items()
+            ):
+                continue
+            verified.add(receipt_path.parent)
+        elif data.get("runId") or receipt_path.with_name("run.json").exists():
             continue
         summary["receiptCount"] = int(summary["receiptCount"]) + 1
         fclass = str(data.get("failureClass", "unknown"))
@@ -117,6 +132,9 @@ def aggregate_ci_receipts(
                     if label and label not in failing_tests and len(failing_tests) < 50:
                         failing_tests.append(label)
 
+    summary["unverifiedGroups"] = sorted(
+        str(run.get("group", "unknown")) for path, run in accepted.items() if path not in verified
+    )
     summary["failureClasses"] = dict(sorted(failure_classes.items()))
     summary["failingTests"] = failing_tests
     summary["groups"] = groups
@@ -129,6 +147,7 @@ def run_bounded_temp_cleanup(
     max_age_days: int = 7,
     apply: bool = False,
     now_epoch: float | None = None,
+    output_dir: Path | None = None,
 ) -> dict[str, object]:
     """Inspect or remove stale entries under the repository's ``temp/`` workspace."""
     temp_dir = repo_root / "temp"
@@ -141,6 +160,8 @@ def run_bounded_temp_cleanup(
         for entry in sorted(temp_dir.iterdir()):
             try:
                 if entry.is_symlink() or entry.resolve().parent != temp_dir.resolve():
+                    continue
+                if output_dir is not None and output_dir.resolve().is_relative_to(entry.resolve()):
                     continue
                 mtime = entry.stat().st_mtime
             except OSError:
@@ -213,7 +234,11 @@ def run_maintenance(
     runs = triage["testRuns"]
     run_count = len(runs) if isinstance(runs, list) else 0
     cleanup = run_bounded_temp_cleanup(
-        repo_root, max_age_days=cleanup_temp_days, apply=apply_cleanup, now_epoch=now_epoch
+        repo_root,
+        max_age_days=cleanup_temp_days,
+        apply=apply_cleanup,
+        now_epoch=now_epoch,
+        output_dir=output_dir,
     )
     hygiene = check_repository_hygiene(repo_root)
 
@@ -257,6 +282,10 @@ def run_maintenance(
     ]
     if upstream_workflow == "WinML CLI CI" and not run_count:
         summary_lines.append("Warning: no matching test reports; test outcomes are unknown.")
+    if triage["unverifiedGroups"]:
+        summary_lines.append(
+            "Warning: missing or mismatched recovery receipts; recovery is unknown."
+        )
     summary_text = "\n".join(summary_lines) + "\n"
     (output_dir / "maintenance-summary.md").write_text(summary_text, encoding="utf-8")
     summary_env = os.environ.get("GITHUB_STEP_SUMMARY")

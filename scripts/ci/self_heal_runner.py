@@ -14,6 +14,8 @@ Routes non-zero exits from any wrapped CI command across distinct failure classe
 from __future__ import annotations
 
 import argparse
+import codecs
+import io
 import json
 import os
 import re
@@ -152,17 +154,31 @@ def _capture_step(command: list[str], log_path: Path, cwd: Path | None) -> tuple
     observed: set[str] = set()
     overlap = ""
     width = max(map(len, markers))
-    with subprocess.Popen(  # noqa: S603 - explicit caller-configured CI argv list
-        command,
-        cwd=cwd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-    ) as proc:
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")(errors="replace"), translate=True
+    )
+    with (
+        subprocess.Popen(  # noqa: S603 - explicit caller-configured CI argv list
+            command,
+            cwd=cwd,
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as proc,
+        log_path.open("wb") as live_log,
+    ):
         if proc.stdout is None:
             raise RuntimeError("Missing process output pipe")
-        while chunk := proc.stdout.read(65536):
+        while True:
+            raw = proc.stdout.read1(65536)
+            chunk = decoder.decode(raw, final=not raw)
+            if not chunk and not raw:
+                break
+            encoded = chunk.encode("utf-8")
+            remaining = MAX_LOG_BYTES - live_log.tell()
+            if remaining > 0:
+                live_log.write(encoded[:remaining])
+                live_log.flush()
             sample = overlap + chunk.lower()
             observed.update(marker for marker in markers if marker in sample)
             overlap = sample[-width:]
@@ -173,8 +189,10 @@ def _capture_step(command: list[str], log_path: Path, cwd: Path | None) -> tuple
                     chunk.encode(error.encoding, "backslashreplace").decode(error.encoding)
                 )
             sys.stdout.flush()
-            tail.extend(chunk.encode("utf-8"))
+            tail.extend(encoded)
             del tail[:-MAX_LOG_BYTES]
+            if not raw:
+                break
     bounded = tail.decode("utf-8", errors="ignore")
     log_path.write_bytes(bounded.encode("utf-8"))
     return proc.returncode, "\n".join([*sorted(observed), bounded])
