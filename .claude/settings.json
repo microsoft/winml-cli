@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "ask": [
+      "Bash(gh pr ready *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh release create *)",
+      "Bash(uv publish *)",
+      "Bash(mike deploy *)",
+      "Bash(uv run mike deploy *)",
+      "Bash(uv run mkdocs gh-deploy *)"
+    ],
+    "deny": [
+      "Bash(gh pr merge * --admin*)",
+      "Bash(git push --force *)",
+      "Bash(git push -f *)"
+    ]
+  }
+}

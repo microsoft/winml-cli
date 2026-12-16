@@ -8,6 +8,7 @@ edit_uri: edit/main/docs/
 docs_dir: docs
 
 exclude_docs: |
+  /AGENTS.md
   /README.md
   /design/
   /naming-convention.md
