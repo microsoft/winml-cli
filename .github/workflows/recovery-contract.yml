@@ -69,6 +69,21 @@ jobs:
           uv run --no-sync python -c "import json, jsonschema, sys, pathlib; schema=json.load(open('scripts/ci/schemas/v1/self-heal-receipt.schema.json')); [jsonschema.validate(json.loads((pathlib.Path(sys.argv[1])/group/'self-heal-receipt.json').read_text(encoding='utf8')),schema) for group in ('cold','selection')]" "$env:RESULTS_DIR"
       - name: Verify all-groups developer setup
         run: .\setup.ps1
+      - name: Build and verify the installed wheel outside the checkout
+        run: |
+          uv build --out-dir "$env:RUNNER_TEMP/dist"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $wheels = @(Get-ChildItem "$env:RUNNER_TEMP/dist/winml_cli-*.whl")
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one CLI wheel' }
+          $target = "$env:RUNNER_TEMP/installed"
+          uv pip install --target "$target" --no-deps $wheels[0].FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & "$env:UV_PROJECT_ENVIRONMENT/Scripts/python.exe" -I -c "import pathlib,sys; sys.path.insert(0,sys.argv[1]); import winml.modelkit as package; assert pathlib.Path(package.__file__).resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve()); print(package.WinMLAutoModel.from_pretrained)" "$target"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          Get-FileHash "$env:RUNNER_TEMP/dist/*" | ConvertTo-Json > "$env:RESULTS_DIR/distributions.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

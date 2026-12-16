@@ -142,11 +142,12 @@ nav:
       - Hugging Face Model to NPU: tutorials/npu-convnext.md
       - Bring Your Own ONNX Model: tutorials/build-from-onnx.md
   - Reference:
+      - API overview: api.md
       - Config Schema: reference/index.md
       - Output Layout: reference/output-layout.md
       - Supported Models: reference/supported-models.md
       - Python API: reference/python-api.md
-  - Troubleshooting: troubleshooting.md
-  - CI recovery contract v1: reference/ci-recovery-v1.md
+      - CI recovery contract v1: reference/ci-recovery-v1.md
+      - Troubleshooting: troubleshooting.md
   - Contributing: contributing.md
   - Privacy: Privacy.md
