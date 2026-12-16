@@ -21,9 +21,6 @@ jobs:
   recovery:
     runs-on: windows-latest
     timeout-minutes: 35
-    env:
-      UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/recovery-env
-      RESULTS_DIR: ${{ runner.temp }}/recovery-contract
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -32,6 +29,10 @@ jobs:
         with:
           enable-cache: false
           python-version: '3.14'
+      - name: Isolate the exercise from the project environment
+        run: |
+          "UV_PROJECT_ENVIRONMENT=$env:RUNNER_TEMP/recovery-env" >> $env:GITHUB_ENV
+          "RESULTS_DIR=$env:RUNNER_TEMP/recovery-contract" >> $env:GITHUB_ENV
       - name: Verify cold environment recovery
         env:
           SELF_HEAL_RESTORE_CMD: uv sync --locked --python 3.14 --all-extras --no-cache
