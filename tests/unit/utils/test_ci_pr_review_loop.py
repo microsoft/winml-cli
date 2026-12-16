@@ -148,7 +148,9 @@ def test_pr_review_loop_workflow_and_instructions_contract() -> None:
     assert "schedule" in triggers
     assert workflow["permissions"] == {"contents": "read", "pull-requests": "read"}
     steps = workflow["jobs"]["review"]["steps"]
-    assert steps[0]["with"]["ref"] == steps[1]["env"]["HEAD_SHA"]
+    assert steps[0]["with"]["ref"] == steps[2]["env"]["HEAD_SHA"]
+    assert "pull_request.base.sha" in steps[1]["with"]["ref"]
+    assert "policy/scripts/ci/pr_review_loop.py --repo-root subject" in steps[2]["run"]
     assert any("scripts/ci/pr_review_loop.py" in step.get("run", "") for step in steps)
 
     instructions = (

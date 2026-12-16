@@ -80,10 +80,14 @@ def evaluate_files(
     for rel in sorted(set(rel_paths)):
         posix_rel = rel.replace("\\", "/")
         full_path = repo_root / posix_rel
-        if not full_path.is_file():
-            continue
         try:
-            raw = full_path.read_bytes()
+            if (
+                not full_path.resolve().is_relative_to(repo_root.resolve())
+                or not full_path.is_file()
+            ):
+                continue
+            with full_path.open("rb") as stream:
+                raw = stream.read(MAX_FILE_BYTES + 1)
         except OSError:
             continue
         if len(raw) > MAX_FILE_BYTES:

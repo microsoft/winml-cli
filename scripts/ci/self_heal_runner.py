@@ -106,21 +106,18 @@ def _extract_failed_test_ids(output: str, limit: int = 20) -> list[str]:
 
 def _read_source_context(repo_root: Path) -> tuple[str | None, str]:
     """Read HEAD commit and bounded read-only git diff summary when inside a git checkout."""
-    commit = os.environ.get("GITHUB_SHA") or None
     if not (repo_root / ".git").exists():
-        return commit, ""
-    if commit is None:
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD"],  # noqa: S607 - fixed read-only git rev-parse
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if head.returncode == 0 and head.stdout.strip():
-            commit = head.stdout.strip()
+        return None, ""
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],  # noqa: S607 - fixed read-only git rev-parse
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    commit = head.stdout.strip()
     diff = subprocess.run(
         ["git", "diff", "--stat", "--no-color"],  # noqa: S607 - fixed read-only git diff
         cwd=repo_root,
@@ -140,25 +137,29 @@ def _run_step(
     cwd: Path | None = None,
 ) -> tuple[int, str]:
     """Execute a command, stream output, and persist a bounded attempt log."""
-    proc = subprocess.run(  # noqa: S603 - explicit caller-configured CI argv list
+    tail = bytearray()
+    with subprocess.Popen(  # noqa: S603 - explicit caller-configured CI argv list
         command,
         cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         encoding="utf-8",
         errors="replace",
-        check=False,
-    )
-    combined = proc.stdout or ""
-    try:
-        sys.stdout.write(combined)
-    except UnicodeEncodeError as error:
-        sys.stdout.write(combined.encode(error.encoding, "backslashreplace").decode(error.encoding))
-    sys.stdout.flush()
-    bounded = combined.encode("utf-8", errors="replace")[:MAX_LOG_BYTES].decode(
-        "utf-8", errors="replace"
-    )
-    log_path.write_text(bounded, encoding="utf-8")
+    ) as proc:
+        if proc.stdout is None:
+            raise RuntimeError("Missing process output pipe")
+        while chunk := proc.stdout.read(65536):
+            try:
+                sys.stdout.write(chunk)
+            except UnicodeEncodeError as error:
+                sys.stdout.write(
+                    chunk.encode(error.encoding, "backslashreplace").decode(error.encoding)
+                )
+            sys.stdout.flush()
+            tail.extend(chunk.encode("utf-8"))
+            del tail[:-MAX_LOG_BYTES]
+    bounded = tail.decode("utf-8", errors="ignore")
+    log_path.write_bytes(bounded.encode("utf-8"))
     return proc.returncode, bounded
 
 

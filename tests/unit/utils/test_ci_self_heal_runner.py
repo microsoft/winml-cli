@@ -269,6 +269,20 @@ def test_cli_reads_env_vars_and_writes_step_summary(tmp_path: Path) -> None:
     assert "Self-healing CI runner" in summary_file.read_text(encoding="utf-8")
 
 
+def test_long_output_retains_final_diagnostic(tmp_path: Path) -> None:
+    limit = MODULE["MAX_LOG_BYTES"]
+    log = tmp_path / "long.log"
+    command = [
+        sys.executable,
+        "-c",
+        f"print('x' * {limit}); print('ModuleNotFoundError: missing'); exit(1)",
+    ]
+    code, output = MODULE["_run_step"](command, log)
+    assert code == 1
+    assert log.stat().st_size <= limit
+    assert output.endswith("ModuleNotFoundError: missing\n")
+
+
 def test_ci_workflows_wire_self_heal_runner_safely() -> None:
     ci_workflow = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "modelkit-ci.yml").read_text(encoding="utf-8")
@@ -284,3 +298,7 @@ def test_ci_workflows_wire_self_heal_runner_safely() -> None:
     triggers = remediation_workflow.get("on") or remediation_workflow.get(True)
     assert "workflow_run" in triggers
     assert remediation_workflow["permissions"] == {"contents": "read"}
+    job = remediation_workflow["jobs"]["remediate"]
+    assert "workflow_run.event == 'push'" in job["if"]
+    intake = next(step for step in job["steps"] if step.get("id") == "intake")
+    assert "ruff format --check" in intake["run"]

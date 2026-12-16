@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 MAX_ARTIFACT_BYTES = 1024 * 1024
-ARTIFACT_READ_ERRORS = (OSError, UnicodeError, ValueError)
+ARTIFACT_READ_ERRORS = (OSError, UnicodeError, ValueError, RecursionError)
 
 
 def _load_bounded_json(path: Path) -> dict[str, object] | None:
@@ -137,9 +137,11 @@ def run_bounded_temp_cleanup(
     stale_paths: list[str] = []
     removed_paths: list[str] = []
 
-    if temp_dir.is_dir():
+    if temp_dir.is_dir() and temp_dir.resolve() == repo_root.resolve() / "temp":
         for entry in sorted(temp_dir.iterdir()):
             try:
+                if entry.is_symlink() or entry.resolve().parent != temp_dir.resolve():
+                    continue
                 mtime = entry.stat().st_mtime
             except OSError:
                 continue
