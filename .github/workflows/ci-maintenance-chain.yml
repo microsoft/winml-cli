@@ -1,0 +1,63 @@
+name: CI Maintenance and Triage Chain
+
+on:
+  workflow_run:
+    workflows:
+      - WinML CLI CI
+      - Lint
+      - Development environments
+    types: [completed]
+  schedule:
+    - cron: "30 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      cleanup_temp_days:
+        description: Age threshold in days for stale temp/ workspace inspection
+        type: string
+        default: "7"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  maintenance:
+    name: Routine maintenance and CI triage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download upstream test reports
+        if: github.event.workflow_run.name == 'WinML CLI CI'
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          pattern: test-results-*
+          path: ${{ runner.temp }}/upstream
+
+      - name: Run idempotent maintenance and triage driver
+        if: ${{ !cancelled() }}
+        env:
+          UPSTREAM_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          UPSTREAM_ARTIFACTS: ${{ runner.temp }}/upstream
+          MAINTENANCE_OUTPUT_DIR: ${{ runner.temp }}/maintenance
+          UPSTREAM_WORKFLOW: ${{ github.event.workflow_run.name }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+          UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          CLEANUP_TEMP_DAYS: ${{ inputs.cleanup_temp_days || '7' }}
+        run: python3 scripts/ci/maintenance_triage.py --repo-root . --artifacts-dir "$UPSTREAM_ARTIFACTS"
+
+      - name: Upload maintenance and triage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-maintenance-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/maintenance/
+          retention-days: 14
+          if-no-files-found: warn

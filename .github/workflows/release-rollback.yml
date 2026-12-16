@@ -1,0 +1,59 @@
+name: Gated Release Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: Component to roll back
+        type: choice
+        options: [docs, release]
+        default: docs
+        required: true
+      target_ref:
+        description: Validated target version or git ref to restore (e.g. 0.5 or v0.5.0)
+        type: string
+        required: true
+      apply:
+        description: Generate and check a patch for human review, without publishing
+        type: boolean
+        default: false
+      confirm_rollback:
+        description: Type ROLLBACK to authorize execution when apply is true
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rollback-${{ inputs.component }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Rollback (${{ inputs.component }})
+    runs-on: ubuntu-latest
+    environment: release-rollback
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run gated rollback planner and executor
+        env:
+          ROLLBACK_COMPONENT: ${{ inputs.component }}
+          ROLLBACK_TARGET_REF: ${{ inputs.target_ref }}
+          ROLLBACK_RESULTS_DIR: ${{ runner.temp }}/rollback
+          ROLLBACK_APPLY: ${{ inputs.apply }}
+          ROLLBACK_CONFIRM: ${{ inputs.confirm_rollback }}
+        run: python3 scripts/ci/rollback_release.py
+
+      - name: Upload rollback receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rollback-receipt-${{ inputs.component }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/rollback/
+          retention-days: 30
+          if-no-files-found: warn

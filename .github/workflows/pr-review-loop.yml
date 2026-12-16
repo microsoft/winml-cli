@@ -1,0 +1,43 @@
+name: Advisory PR Review Loop
+
+on:
+  pull_request:
+    branches: [main, "release/*"]
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "45 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Governed advisory review
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run governed PR review rules
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REVIEW_OUTPUT_DIR: ${{ runner.temp }}/review-loop
+        run: python3 scripts/ci/pr_review_loop.py --repo-root . --rules-file .github/review-rules.json
+
+      - name: Upload advisory review report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-review-loop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-loop/
+          retention-days: 14
+          if-no-files-found: warn

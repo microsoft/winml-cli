@@ -1,0 +1,76 @@
+name: CI Self-Healing Remediation
+
+on:
+  workflow_run:
+    workflows: ["WinML CLI CI", "Lint"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Remediation intake mode"
+        required: false
+        default: "lint-autofix"
+        type: choice
+        options:
+          - lint-autofix
+          - triage
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  remediate:
+    name: Failure intake and bounded remediation preview
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Set up Python
+        run: uv python install 3.14
+
+      - name: Install lint dependencies
+        run: uv sync --locked --python 3.14 --only-group dev
+
+      - name: Run self-healing intake on lint check
+        id: intake
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/self-heal
+          TEST_GROUP: lint-remediation
+          SELF_HEAL_RESTORE_CMD: uv sync --locked --python 3.14 --only-group dev --no-cache
+        run: uv run --no-project --python 3.14 python scripts/ci/self_heal_runner.py -- uv run --no-sync ruff check src/ tests/ scripts/ci/
+
+      - name: Generate bounded lint/format remediation patch on failure
+        if: failure()
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/self-heal
+        run: |
+          mkdir -p "$RESULTS_DIR"
+          uv run --no-sync ruff check --fix src/ tests/ scripts/ci/ || true
+          uv run --no-sync ruff format src/ tests/ scripts/ci/ || true
+          git diff > "$RESULTS_DIR/remediation.patch"
+          uv run --no-sync ruff check src/ tests/ scripts/ci/ > "$RESULTS_DIR/revalidation-lint.txt" 2>&1 || true
+          uv run --no-sync ruff format --check src/ tests/ > "$RESULTS_DIR/revalidation-format.txt" 2>&1 || true
+          git checkout -- .
+
+      - name: Upload self-healing remediation artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-self-heal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/self-heal/
+          retention-days: 14
+          if-no-files-found: warn
