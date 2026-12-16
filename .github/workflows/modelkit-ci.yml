@@ -113,13 +113,16 @@ jobs:
           ) | Add-Content $env:GITHUB_STEP_SUMMARY
           exit 0
 
-      - name: Summarize JUnit failures
+      - name: Check and summarize test evidence
         if: always()
         shell: pwsh
+        env:
+          TEST_OUTCOME: ${{ steps.pytest.outcome }}
+          TEST_GROUP: ${{ matrix.group }}
         run: |
-          if (Test-Path scripts/ci/summarize_junit.py) {
-            uv run --no-project --python 3.14 python scripts/ci/summarize_junit.py --results-directory "${{ runner.temp }}/pytest-results"
-          }
+          uv run --no-project --python 3.14 python scripts/ci/summarize_junit.py `
+            --results-directory "${{ runner.temp }}/pytest-results" `
+            --test-outcome $env:TEST_OUTCOME
 
       - name: Upload test results
         if: always()

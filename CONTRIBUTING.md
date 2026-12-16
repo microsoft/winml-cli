@@ -246,6 +246,22 @@ to connect diagnostics, repair revisions and revalidation evidence.
 
 New code *must* be accompanied by unit tests. Code coverage should aim at maintaining over 80% coverage.
 
+The CI matrix also checks evidence after a successful pytest step. Its JUnit
+report must parse, contain at least one passing test and no failures/errors.
+Declared `failures`, `errors` and `skipped` counts must match the test cases
+in each suite and the report root. An invalid or understated `tests` count
+fails the check. A higher total triggers a warning instead: pytest can count
+passing subtests without separate XML entries. Check the pytest log to
+distinguish subtests from missing results.
+`run.json` must agree with the job's run ID, attempt, matrix group and checkout
+SHA (`GITHUB_SHA`, including GitHub's synthetic PR merge commit). Missing,
+malformed, empty, skipped-only or mismatched evidence fails the evidence step
+and produces an error annotation plus structured `diagnosis.json` problems.
+The artifact upload still runs on failure. Failed, skipped or cancelled pytest
+steps retain their original outcome; their missing reports remain diagnostic
+information rather than being relabeled as passing tests. Standalone use of
+`summarize_junit.py` without `--test-outcome` remains diagnostic-only.
+
 For a comprehensive local test inventory, run `tests/unit/build` separately:
 the existing recursion exclusions hide that directory, and combining an ancestor
 path with this explicit path does not restore its collection. Include the
