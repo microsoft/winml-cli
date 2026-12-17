@@ -13,6 +13,10 @@
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>
+         <loc>https://microsoft.github.io/winml-cli/dev/api/</loc>
+         <lastmod>2026-12-17</lastmod>
+    </url>
+    <url>
          <loc>https://microsoft.github.io/winml-cli/dev/ci-triage/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
@@ -174,6 +178,10 @@
     </url>
     <url>
          <loc>https://microsoft.github.io/winml-cli/dev/reference/</loc>
+         <lastmod>2026-12-17</lastmod>
+    </url>
+    <url>
+         <loc>https://microsoft.github.io/winml-cli/dev/reference/ci-recovery-v1/</loc>
          <lastmod>2026-12-17</lastmod>
     </url>
     <url>

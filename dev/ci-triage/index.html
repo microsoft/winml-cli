@@ -358,7 +358,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../reference/" class="md-tabs__link">
+        <a href="../api/" class="md-tabs__link">
           
   
   
@@ -367,25 +367,6 @@
         </a>
       </li>
     
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../troubleshooting/" class="md-tabs__link">
-        
-  
-  
-    
-  
-  Troubleshooting
-
-      </a>
-    </li>
   
 
       
@@ -2505,6 +2486,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../reference/" class="md-nav__link">
         
   
@@ -2610,15 +2619,36 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/ci-recovery-v1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CI recovery contract v1
   
 
     
-      
-      
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
   
   
   
@@ -2640,6 +2670,14 @@
   
 
       </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -2821,7 +2859,11 @@ post comments, retry tests, approve changes or modify repository policies.</p>
 <ul>
 <li><code>scripts/ci/self_heal_runner.py</code> (invoked by <code>.github/workflows/modelkit-ci.yml</code>
   and <code>.github/workflows/ci-self-heal.yml</code>) wraps CI commands and emits a
-  source-bound <code>self-heal-receipt.json</code> alongside attempt logs. It routes
+  source-bound <code>self-heal-receipt.json</code> alongside attempt logs. The repository
+  contract is <code>scripts/ci/schemas/v1/self-heal-receipt.schema.json</code>. Reject unknown versions;
+  ignore extra fields within v1. A successful retry is not a first-pass success.
+  Local runs may have null workflow IDs and must not be counted as hosted runs.
+  It routes
   transient failures to a bounded single retry with <code>quarantine.json</code>
   (<code>testsDisabled: false</code>), dependency failures to a bounded single locked
   restore + revalidation, and regression or deployment failures to fail-fast

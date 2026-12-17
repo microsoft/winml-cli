@@ -358,7 +358,7 @@
     
     
       <li class="md-tabs__item">
-        <a href="../reference/" class="md-tabs__link">
+        <a href="../api/" class="md-tabs__link">
           
   
   
@@ -367,25 +367,6 @@
         </a>
       </li>
     
-  
-
-      
-        
-  
-  
-  
-  
-    <li class="md-tabs__item">
-      <a href="../troubleshooting/" class="md-tabs__link">
-        
-  
-  
-    
-  
-  Troubleshooting
-
-      </a>
-    </li>
   
 
       
@@ -2505,6 +2486,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../reference/" class="md-nav__link">
         
   
@@ -2610,15 +2619,36 @@
 
               
             
-          </ul>
-        </nav>
-      
-    </li>
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/ci-recovery-v1/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    CI recovery contract v1
   
 
     
-      
-      
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
   
   
   
@@ -2640,6 +2670,14 @@
   
 
       </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
     </li>
   
 
@@ -2816,6 +2854,16 @@ review context, not tamper-proof policy or authorization. See the
 <a href="https://docs.github.com/en/copilot/tutorials/customize-code-review">GitHub instructions documentation</a>.
 Do not assume the same loading rules apply to Agency or another review engine.</p>
 <h2 id="governed-advisory-review-loop">Governed advisory review loop<a class="headerlink" href="#governed-advisory-review-loop" title="Permanent link">&para;</a></h2>
+<p>The full scan at <code>bd2b8553</code> reproduced 36 findings from <code>ddbe46fb</code>.
+The import rule matched public usage examples, and the skip rule matched a
+quoted decorator in the activation graph builder. For parseable Python, check
+<code>src-relative-imports-only</code> against import statements and
+<code>pytest-no-unjustified-skip</code> against decorator locations. Keep text checks
+when parsing fails. Do not convert public examples to relative imports.</p>
+<p>For changes to these rules, run <code>tests/unit/utils/test_ci_pr_review_loop.py</code>
+and compare the full reports by rule, path, line and excerpt. Retain real
+imports and unsupported skips for owner review, even when the PR diff is clean.
+The hosted PR review uses the base policy until the change lands.</p>
 <ul>
 <li><code>.github/review-rules.json</code> stores versioned learned review rules with
   <code>status: "active"</code> or <code>status: "retired"</code>, origin provenance, and retirement
