@@ -2736,6 +2736,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#automated-ci-receipts-triage-chain-and-rollback" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Automated CI receipts, triage chain, and rollback
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#review-acceptance-checklist" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2805,6 +2816,28 @@ post comments, retry tests, approve changes or modify repository policies.</p>
 <li>These runs predate the artifacts introduced by #1566 and #1568. Do not claim
   run.json or diagnosis.json existed for them. This walkthrough is not an
   independent proof of automatic remediation or a new test execution.</li>
+</ul>
+<h2 id="automated-ci-receipts-triage-chain-and-rollback">Automated CI receipts, triage chain, and rollback<a class="headerlink" href="#automated-ci-receipts-triage-chain-and-rollback" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>scripts/ci/self_heal_runner.py</code> (invoked by <code>.github/workflows/modelkit-ci.yml</code>
+  and <code>.github/workflows/ci-self-heal.yml</code>) wraps CI commands and emits a
+  source-bound <code>self-heal-receipt.json</code> alongside attempt logs. It routes
+  transient failures to a bounded single retry with <code>quarantine.json</code>
+  (<code>testsDisabled: false</code>), dependency failures to a bounded single locked
+  restore + revalidation, and regression or deployment failures to fail-fast
+  <code>escalation.json</code> with a read-only <code>git diff --stat</code> summary.</li>
+<li><code>scripts/ci/maintenance_triage.py</code> (invoked by
+  <code>.github/workflows/ci-maintenance-chain.yml</code> via <code>workflow_run</code> and weekly
+  <code>schedule</code>) matches test reports by upstream run and attempt, inspects stale <code>temp/</code> entries
+  (dry-run by default), and records deterministic repeat no-op digests in
+  <code>maintenance-report.json</code>.</li>
+<li><code>scripts/ci/rollback_release.py</code> (invoked by
+  <code>.github/workflows/release-rollback.yml</code> under <code>environment: release-rollback</code>)
+  defaults to a plan only. With <code>apply</code> and explicit <code>ROLLBACK</code> confirmation,
+  it prepares a patch from HEAD to an ancestor and runs <code>git apply --check</code>.
+  The docs scope covers <code>docs/</code> and <code>mkdocs.yml</code>; release covers the whole tree.
+  Review the patch through the normal PR process. No checkout, deployment,
+  published package or remote branch is changed by this workflow.</li>
 </ul>
 <h2 id="review-acceptance-checklist">Review acceptance checklist<a class="headerlink" href="#review-acceptance-checklist" title="Permanent link">&para;</a></h2>
 <ul>

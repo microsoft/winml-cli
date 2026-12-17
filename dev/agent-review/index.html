@@ -2736,6 +2736,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#governed-advisory-review-loop" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Governed advisory review loop
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#validation-and-evidence" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2804,6 +2815,21 @@ Copilot instructions point only to <code>AGENTS.md</code> and <code>tests/AGENTS
 review context, not tamper-proof policy or authorization. See the
 <a href="https://docs.github.com/en/copilot/tutorials/customize-code-review">GitHub instructions documentation</a>.
 Do not assume the same loading rules apply to Agency or another review engine.</p>
+<h2 id="governed-advisory-review-loop">Governed advisory review loop<a class="headerlink" href="#governed-advisory-review-loop" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>.github/review-rules.json</code> stores versioned learned review rules with
+  <code>status: "active"</code> or <code>status: "retired"</code>, origin provenance, and retirement
+  reasons. Retired rules are preserved for auditability and excluded from
+  execution.</li>
+<li><code>scripts/ci/pr_review_loop.py</code> (invoked by <code>.github/workflows/pr-review-loop.yml</code>
+  on pull requests and a weekly schedule) evaluates changed files read-only
+  without executing PR code, deduplicates output by <code>(headSha, policySha)</code>, and
+  supports governed rule promotion and retirement.</li>
+<li><code>.github/instructions/code-review.instructions.md</code> (<code>excludeAgent: "coding-agent"</code>)
+  and <code>.github/workflows/pr-code-review.md</code> document the advisory-only review
+  scope and point reviewers to <code>.github/skills/code-review/SKILL.md</code> and
+  <code>.github/review-rules.json</code>.</li>
+</ul>
 <h2 id="validation-and-evidence">Validation and evidence<a class="headerlink" href="#validation-and-evidence" title="Permanent link">&para;</a></h2>
 <p>Use historical defects as review examples: Python 3.14-only syntax must not
 reach native ARM Python 3.13 code; synthetic test reports must not append to
