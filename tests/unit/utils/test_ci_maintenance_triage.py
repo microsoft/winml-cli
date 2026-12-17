@@ -12,6 +12,7 @@ import runpy
 import time
 from pathlib import Path
 
+import pytest
 import yaml
 
 
@@ -19,6 +20,93 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "scripts" / "ci" / "maintenance_triage.py"
 MODULE = runpy.run_path(str(SCRIPT))
 run_maintenance = MODULE["run_maintenance"]
+
+
+@pytest.fixture(autouse=True)
+def isolate_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "runId",
+        "runAttempt",
+        "sourceCommit",
+        "workflowSha",
+        "group",
+        "schemaVersion",
+        "attempts",
+        "actionTaken",
+        "finalExitCode",
+        "remediated",
+        "escalationPath",
+    ],
+)
+def test_reject_unrelated_receipt(tmp_path: Path, field: str) -> None:
+    identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
+    parent = {**identity, "commit": "checkout", "schemaVersion": 1}
+    (tmp_path / "run.json").write_text(json.dumps(parent), encoding="utf-8")
+    aggregate = MODULE["aggregate_ci_receipts"]
+    assert aggregate(tmp_path, "12")["unverifiedGroups"] == ["commands"]
+    output = tmp_path / "summary"
+    run_maintenance(repo_root=tmp_path, artifacts_dir=tmp_path, output_dir=output)
+    assert "recovery is unknown" in (output / "maintenance-summary.md").read_text(encoding="utf-8")
+    path = tmp_path / "self-heal-receipt.json"
+    initial = {
+        "attempt": 1,
+        "kind": "initial",
+        "command": ["pytest"],
+        "exitCode": 1,
+        "failureClass": "dependency",
+        "logFile": "attempt-1.log",
+    }
+    restore = {
+        "attempt": 2,
+        "kind": "dependency-restore",
+        "command": ["uv", "sync"],
+        "exitCode": 0,
+        "failureClass": "success",
+        "logFile": "attempt-2-restore.log",
+    }
+    retry = {
+        **initial,
+        "attempt": 3,
+        "kind": "revalidation",
+        "exitCode": 0,
+        "failureClass": "success",
+        "logFile": "attempt-3-revalidate.log",
+    }
+    receipt = {
+        **identity,
+        "schemaVersion": 1,
+        "sourceCommit": "checkout",
+        "remediated": True,
+        "failureClass": "dependency",
+        "actionTaken": "dependency-restore-and-revalidate",
+        "attempts": [initial, restore, retry],
+        "finalExitCode": 0,
+        "recordedAt": "2026-01-01T00:00:00Z",
+        "escalationPath": None,
+        "quarantinePath": None,
+    }
+    path.write_text(json.dumps({**receipt, "attempts": [initial, restore]}), encoding="utf-8")
+    assert aggregate(tmp_path, "12")["unverifiedGroups"] == ["commands"]
+    path.write_text(json.dumps({**receipt, field: "other"}), encoding="utf-8")
+    result = aggregate(tmp_path, "12")
+    assert result["receiptCount"] == result["remediatedCount"] == 0
+    assert result["unverifiedGroups"] == ["commands"]
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert aggregate(tmp_path, "12")["remediatedCount"] == 1
+
+
+def test_cleanup_preserves_nested_output(tmp_path: Path) -> None:
+    output = tmp_path / "temp" / "reports" / "latest"
+    output.mkdir(parents=True)
+    marker = output / "keep.txt"
+    marker.touch()
+    run_maintenance(repo_root=tmp_path, output_dir=output, cleanup_temp_days=0, apply_cleanup=True)
+    assert marker.is_file()
 
 
 def test_maintenance_triage_aggregates_receipts_and_is_idempotent(tmp_path: Path) -> None:

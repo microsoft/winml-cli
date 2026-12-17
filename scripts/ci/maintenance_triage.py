@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 
 
@@ -37,6 +38,76 @@ def _load_bounded_json(path: Path) -> dict[str, object] | None:
         return None
 
 
+def _valid_hosted_outcome(data: dict[str, object]) -> bool:
+    attempts = data.get("attempts")
+    if not isinstance(attempts, list) or not 1 <= len(attempts) <= 3:
+        return False
+    if type(data.get("schemaVersion")) is not int or data["schemaVersion"] != 1:
+        return False
+    if not isinstance(data.get("recordedAt"), str):
+        return False
+    try:
+        datetime.fromisoformat(str(data["recordedAt"]))
+    except ValueError:
+        return False
+    logs = {
+        "initial": "attempt-1.log",
+        "transient-retry": "attempt-2.log",
+        "dependency-restore": "attempt-2-restore.log",
+        "revalidation": "attempt-3-revalidate.log",
+    }
+    for number, step in enumerate(attempts, 1):
+        if (
+            not isinstance(step, dict)
+            or type(step.get("attempt")) is not int
+            or step["attempt"] != number
+        ):
+            return False
+        command = step.get("command")
+        if (
+            not isinstance(command, list)
+            or not command
+            or not all(isinstance(arg, str) for arg in command)
+        ):
+            return False
+        kind = step.get("kind")
+        if not isinstance(kind, str) or kind not in logs or step.get("logFile") != logs[kind]:
+            return False
+        code = step.get("exitCode")
+        if type(code) is not int or step.get("failureClass") not in (
+            ("success",) if code == 0 else ("dependency", "transient", "regression", "deployment")
+        ):
+            return False
+    first, last = attempts[0], attempts[-1]
+    failure = first["failureClass"]
+    final = last["exitCode"]
+    if (
+        data.get("failureClass") != failure
+        or type(data.get("finalExitCode")) is not int
+        or data["finalExitCode"] != final
+    ):
+        return False
+    kinds = [step["kind"] for step in attempts]
+    if kinds == ["initial"]:
+        action = "none" if final == 0 else "fail-fast-escalate"
+    elif failure == "transient" and kinds == ["initial", "transient-retry"]:
+        action = "transient-retry-with-quarantine"
+    elif failure == "dependency" and kinds[:2] == ["initial", "dependency-restore"]:
+        action = "dependency-restore-and-revalidate"
+        if kinds[2:] != (["revalidation"] if attempts[1]["exitCode"] == 0 else []):
+            return False
+    else:
+        return False
+    return (
+        data.get("actionTaken") == action
+        and data.get("remediated") is (len(attempts) > 1 and final == 0)
+        and data.get("escalationPath", "") == ("escalation.json" if final else None)
+        and data.get("quarantinePath", "")
+        == ("quarantine.json" if kinds[-1] == "transient-retry" else None)
+        and (kinds[-1] == "dependency-restore" or first["command"] == last["command"])
+    )
+
+
 def aggregate_ci_receipts(
     artifacts_dir: Path | None, run_id: str = "", attempt: str = ""
 ) -> dict[str, object]:
@@ -45,6 +116,7 @@ def aggregate_ci_receipts(
     summary: dict[str, object] = {
         "testRuns": runs,
         "receiptCount": 0,
+        "unverifiedGroups": [],
         "failureClasses": {},
         "remediatedCount": 0,
         "escalatedCount": 0,
@@ -58,14 +130,14 @@ def aggregate_ci_receipts(
     failing_tests: list[str] = []
     groups: list[dict[str, object]] = []
 
-    accepted = set()
+    accepted = {}
     for path in sorted(artifacts_dir.rglob("run.json")):
         run = _load_bounded_json(path)
         if not run or (run_id and str(run.get("runId")) != run_id):
             continue
         if attempt and str(run.get("runAttempt")) != attempt:
             continue
-        accepted.add(path.parent)
+        accepted[path.parent] = run
         record = {
             key: run.get(key) for key in ("group", "commit", "runId", "runAttempt", "outcome")
         }
@@ -80,11 +152,26 @@ def aggregate_ci_receipts(
                 ]
         runs.append(record)
 
+    verified: set[Path] = set()
     for receipt_path in sorted(artifacts_dir.rglob("self-heal-receipt.json")):
         if (run_id or attempt) and receipt_path.parent not in accepted:
             continue
         data = _load_bounded_json(receipt_path)
-        if data is None:
+        if data is None or data.get("schemaVersion", 1) != 1:
+            continue
+        parent = accepted.get(receipt_path.parent)
+        if parent is not None:
+            identity = {
+                key: parent.get(key) for key in ("runId", "runAttempt", "group", "workflowSha")
+            }
+            identity["sourceCommit"] = parent.get("commit")
+            if not _valid_hosted_outcome(data) or any(
+                not isinstance(value, str) or not value or data.get(key) != value
+                for key, value in identity.items()
+            ):
+                continue
+            verified.add(receipt_path.parent)
+        elif data.get("runId") or receipt_path.with_name("run.json").exists():
             continue
         summary["receiptCount"] = int(summary["receiptCount"]) + 1
         fclass = str(data.get("failureClass", "unknown"))
@@ -117,6 +204,9 @@ def aggregate_ci_receipts(
                     if label and label not in failing_tests and len(failing_tests) < 50:
                         failing_tests.append(label)
 
+    summary["unverifiedGroups"] = sorted(
+        str(run.get("group", "unknown")) for path, run in accepted.items() if path not in verified
+    )
     summary["failureClasses"] = dict(sorted(failure_classes.items()))
     summary["failingTests"] = failing_tests
     summary["groups"] = groups
@@ -129,6 +219,7 @@ def run_bounded_temp_cleanup(
     max_age_days: int = 7,
     apply: bool = False,
     now_epoch: float | None = None,
+    output_dir: Path | None = None,
 ) -> dict[str, object]:
     """Inspect or remove stale entries under the repository's ``temp/`` workspace."""
     temp_dir = repo_root / "temp"
@@ -141,6 +232,8 @@ def run_bounded_temp_cleanup(
         for entry in sorted(temp_dir.iterdir()):
             try:
                 if entry.is_symlink() or entry.resolve().parent != temp_dir.resolve():
+                    continue
+                if output_dir is not None and output_dir.resolve().is_relative_to(entry.resolve()):
                     continue
                 mtime = entry.stat().st_mtime
             except OSError:
@@ -213,7 +306,11 @@ def run_maintenance(
     runs = triage["testRuns"]
     run_count = len(runs) if isinstance(runs, list) else 0
     cleanup = run_bounded_temp_cleanup(
-        repo_root, max_age_days=cleanup_temp_days, apply=apply_cleanup, now_epoch=now_epoch
+        repo_root,
+        max_age_days=cleanup_temp_days,
+        apply=apply_cleanup,
+        now_epoch=now_epoch,
+        output_dir=output_dir,
     )
     hygiene = check_repository_hygiene(repo_root)
 
@@ -257,6 +354,10 @@ def run_maintenance(
     ]
     if upstream_workflow == "WinML CLI CI" and not run_count:
         summary_lines.append("Warning: no matching test reports; test outcomes are unknown.")
+    if triage["unverifiedGroups"]:
+        summary_lines.append(
+            "Warning: missing or mismatched recovery receipts; recovery is unknown."
+        )
     summary_text = "\n".join(summary_lines) + "\n"
     (output_dir / "maintenance-summary.md").write_text(summary_text, encoding="utf-8")
     summary_env = os.environ.get("GITHUB_STEP_SUMMARY")

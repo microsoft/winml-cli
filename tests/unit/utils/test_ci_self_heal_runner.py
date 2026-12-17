@@ -54,6 +54,46 @@ def test_classify_failure_routes_distinct_classes(output: str, expected: str) ->
     assert classify_failure(output, exit_code=1) == expected
 
 
+@pytest.mark.parametrize("dependency,fail_again", [(False, False), (False, True), (True, False)])
+def test_preserve_initial_junit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dependency: bool, fail_again: bool
+) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    error = (
+        "ModuleNotFoundError(\"No module named 'onnx'\")"
+        if dependency
+        else "ConnectionResetError('connection reset by peer')"
+    )
+    (tmp_path / "test_child.py").write_text(
+        "from pathlib import Path\n"
+        "def test_child():\n"
+        "    marker = Path('ran')\n"
+        "    if not marker.exists():\n"
+        "        marker.touch()\n"
+        f"        raise {error}\n"
+        f"    assert not {fail_again}, 'second failure'\n",
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-m", "pytest", "-q", "test_child.py", "--junitxml=results.xml"]
+    code, receipt = run_with_self_healing(
+        command,
+        tmp_path,
+        cwd=tmp_path,
+        backoff_seconds=0,
+        restore_command=[sys.executable, "-c", "pass"] if dependency else None,
+    )
+    assert code == int(fail_again)
+    initial = (tmp_path / "attempt-1.xml").read_text(encoding="utf-8")
+    assert "<failure" in initial and "test_child" in initial
+    assert receipt["attempts"][0]["junitReport"] == "attempt-1.xml"
+    assert receipt["finalJunitReport"] == "results.xml"
+    final = (tmp_path / "results.xml").read_text(encoding="utf-8")
+    assert ("<failure" in final) == fail_again
+    assert ("second failure" in final) == fail_again
+
+
 def test_pass_on_first_attempt_writes_source_bound_receipt(tmp_path: Path) -> None:
     results_dir = tmp_path / "results"
     cmd = [sys.executable, "-c", "print('all tests passed')"]
