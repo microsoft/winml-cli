@@ -1,0 +1,63 @@
+name: Advisory PR Review Loop
+
+on:
+  pull_request:
+    branches: [main, "release/*"]
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "45 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Governed advisory review
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: subject
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: policy
+          persist-credentials: false
+
+      - name: Run governed PR review rules
+        id: review
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REVIEW_OUTPUT_DIR: ${{ runner.temp }}/review-loop
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -n "$BASE_SHA" &&
+                ! -e policy/.github/workflows/pr-review-loop.yml &&
+                ! -e policy/scripts/ci/pr_review_loop.py && ! -e policy/.github/review-rules.json &&
+                -f subject/scripts/ci/pr_review_loop.py && -f subject/.github/review-rules.json ]]; then
+            echo 'bootstrap=true' >> "$GITHUB_OUTPUT"
+            echo 'Advisory review not run: this PR introduces the evaluator and rules. Manual review required.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 -I policy/scripts/ci/pr_review_loop.py --repo-root subject --rules-file "$GITHUB_WORKSPACE/policy/.github/review-rules.json"
+
+      - name: Upload advisory review report
+        if: always() && steps.review.outputs.bootstrap != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr-review-loop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-loop/
+          retention-days: 14
+          if-no-files-found: warn

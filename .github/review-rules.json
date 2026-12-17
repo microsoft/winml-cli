@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "owner": "WinML Team",
+  "advisoryOnly": true,
+  "description": "Advisory checks for repository conventions and runner compatibility.",
+  "rules": [
+    {
+      "id": "py313-arm64-bare-except-tuple",
+      "title": "Keep multi-exception handlers compatible with ARM64 Python 3.13 and system Python runners",
+      "status": "active",
+      "severity": "high",
+      "origin": "Python 3.13 compatibility and .github/workflows/ci-maintenance-chain.yml",
+      "pathGlobs": [
+        "scripts/ci/maintenance_triage.py",
+        "src/winml/modelkit/*.py",
+        "src/winml/modelkit/**/*.py"
+      ],
+      "pattern": "^\\s*except\\s+[A-Za-z_][A-Za-z0-9_.]*\\s*,\\s*[A-Za-z_][A-Za-z0-9_.]*",
+      "guidance": "Use a named exception tuple or a parenthesized handler compatible with Python versions before 3.14."
+    },
+    {
+      "id": "src-relative-imports-only",
+      "title": "Use relative imports inside src/winml/modelkit",
+      "status": "active",
+      "severity": "medium",
+      "origin": "AGENTS.md",
+      "pathGlobs": [
+        "src/winml/modelkit/*.py",
+        "src/winml/modelkit/**/*.py"
+      ],
+      "pattern": "^\\s*from\\s+winml\\.modelkit\\.",
+      "guidance": "Replace absolute `from winml.modelkit.*` imports inside `src/` with relative imports through package `__init__.py`."
+    },
+    {
+      "id": "github-actions-pin-sha",
+      "title": "Pin third-party GitHub Actions to a full 40-character commit SHA",
+      "status": "active",
+      "severity": "high",
+      "origin": "Advisory action pinning check",
+      "pathGlobs": [
+        ".github/workflows/*.yml",
+        ".github/workflows/*.yaml"
+      ],
+      "pattern": "^\\s*-?\\s*uses:\\s*[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@",
+      "exemptPattern": "@[0-9a-f]{40}(\\s|$)",
+      "guidance": "Pin every external GitHub Action in `uses:` to an immutable 40-character commit SHA."
+    },
+    {
+      "id": "pytest-no-unjustified-skip",
+      "title": "Do not hide test failures with bare pytest.mark.skip or xfail",
+      "status": "active",
+      "severity": "medium",
+      "origin": "AGENTS.md",
+      "pathGlobs": [
+        "tests/*.py",
+        "tests/**/*.py"
+      ],
+      "pattern": "^\\s*@pytest\\.mark\\.(skip|xfail)\\b",
+      "exemptPattern": "reason\\s*=.*(CUDA|Dml|DirectML|NPU|GPU|QNN|AVX|OpenVINO|hardware|EP|arm64)",
+      "guidance": "Investigate root causes instead of skipping tests; skips are only permitted for hardware/EP requirements with an explicit reason."
+    }
+  ]
+}

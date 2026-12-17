@@ -76,11 +76,14 @@ jobs:
 
       - name: Run tests (${{ matrix.group }})
         id: pytest
-        shell: pwsh
-        run: |
-          uv run --no-sync python -m pytest ${{ matrix.paths }} --tb=short --no-cov `
-            --junitxml="${{ runner.temp }}/pytest-results/results.xml" `
-            -m "not e2e and not npu and not gpu"
+        shell: bash
+        env:
+          RESULTS_DIR: ${{ runner.temp }}/pytest-results
+          TEST_GROUP: ${{ matrix.group }}
+          SELF_HEAL_RESTORE_CMD: uv sync --locked --python 3.14 --all-extras --no-cache
+          PYTEST_PATHS: ${{ matrix.paths }}
+          PYTEST_JUNIT_XML: ${{ runner.temp }}/pytest-results/results.xml
+        run: uv run --no-project --python 3.14 python scripts/ci/self_heal_runner.py -- uv run --no-sync python -m pytest --tb=short --no-cov -m "not e2e and not npu and not gpu"
 
       - name: Summarize test outcome
         if: always()

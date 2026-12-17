@@ -34,6 +34,21 @@ review context, not tamper-proof policy or authorization. See the
 [GitHub instructions documentation](https://docs.github.com/en/copilot/tutorials/customize-code-review).
 Do not assume the same loading rules apply to Agency or another review engine.
 
+## Governed advisory review loop
+
+- `.github/review-rules.json` stores versioned learned review rules with
+  `status: "active"` or `status: "retired"`, origin provenance, and retirement
+  reasons. Retired rules are preserved for auditability and excluded from
+  execution.
+- `scripts/ci/pr_review_loop.py` (invoked by `.github/workflows/pr-review-loop.yml`
+  on pull requests and a weekly schedule) evaluates changed files read-only
+  without executing PR code, deduplicates output by `(headSha, policySha)`, and
+  supports governed rule promotion and retirement.
+- `.github/instructions/code-review.instructions.md` (`excludeAgent: "coding-agent"`)
+  and `.github/workflows/pr-code-review.md` document the advisory-only review
+  scope and point reviewers to `.github/skills/code-review/SKILL.md` and
+  `.github/review-rules.json`.
+
 ## Validation and evidence
 
 Use historical defects as review examples: Python 3.14-only syntax must not

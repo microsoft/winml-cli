@@ -37,6 +37,28 @@ post comments, retry tests, approve changes or modify repository policies.
   run.json or diagnosis.json existed for them. This walkthrough is not an
   independent proof of automatic remediation or a new test execution.
 
+## Automated CI receipts, triage chain, and rollback
+
+- `scripts/ci/self_heal_runner.py` (invoked by `.github/workflows/modelkit-ci.yml`
+  and `.github/workflows/ci-self-heal.yml`) wraps CI commands and emits a
+  source-bound `self-heal-receipt.json` alongside attempt logs. It routes
+  transient failures to a bounded single retry with `quarantine.json`
+  (`testsDisabled: false`), dependency failures to a bounded single locked
+  restore + revalidation, and regression or deployment failures to fail-fast
+  `escalation.json` with a read-only `git diff --stat` summary.
+- `scripts/ci/maintenance_triage.py` (invoked by
+  `.github/workflows/ci-maintenance-chain.yml` via `workflow_run` and weekly
+  `schedule`) matches test reports by upstream run and attempt, inspects stale `temp/` entries
+  (dry-run by default), and records deterministic repeat no-op digests in
+  `maintenance-report.json`.
+- `scripts/ci/rollback_release.py` (invoked by
+  `.github/workflows/release-rollback.yml` under `environment: release-rollback`)
+  defaults to a plan only. With `apply` and explicit `ROLLBACK` confirmation,
+  it prepares a patch from HEAD to an ancestor and runs `git apply --check`.
+  The docs scope covers `docs/` and `mkdocs.yml`; release covers the whole tree.
+  Review the patch through the normal PR process. No checkout, deployment,
+  published package or remote branch is changed by this workflow.
+
 ## Review acceptance checklist
 
 - A known failure can be traced to its specific run, job and source revision.
