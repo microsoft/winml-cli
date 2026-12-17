@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import jsonschema
 import pytest
 import yaml
 
@@ -25,15 +26,49 @@ classify_failure = MODULE["classify_failure"]
 run_with_self_healing = MODULE["run_with_self_healing"]
 
 
+@pytest.fixture(autouse=True)
+def isolate_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
+@pytest.mark.parametrize("status", [0, 1])
+def test_receipt_contract(tmp_path: Path, status: int) -> None:
+    path = SCRIPT.parent / "schemas" / "v1" / "self-heal-receipt.schema.json"
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    command = [sys.executable, "-c", f"raise SystemExit({status})"]
+    code, _ = run_with_self_healing(command, tmp_path, group="contract")
+    assert code == status
+    receipt = json.loads((tmp_path / "self-heal-receipt.json").read_text(encoding="utf-8"))
+    jsonschema.validate(receipt, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**receipt, "schemaVersion": 2}, schema)
+
+
 def test_non_utf8_console_retains_failure_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
     monkeypatch.setattr(sys, "stdout", console)
-    command = [sys.executable, "-X", "utf8", "-c", "print(chr(0x2603)); raise SystemExit(2)"]
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    command = [sys.executable, "-c", "print(chr(0x2603)); raise SystemExit(2)"]
     code, receipt = run_with_self_healing(command, tmp_path, group="encoding")
     assert code == 2
     assert receipt["finalExitCode"] == 2
     assert chr(0x2603) in (tmp_path / "attempt-1.log").read_text(encoding="utf-8")
     assert (tmp_path / "self-heal-receipt.json").is_file()
+
+
+def test_log_is_visible_before_command_finishes(tmp_path: Path) -> None:
+    log = tmp_path / "live.log"
+    child = (
+        "import pathlib, sys, time\n"
+        "print('started', flush=True)\n"
+        "deadline = time.monotonic() + 5\n"
+        "while time.monotonic() < deadline:\n"
+        "    if b'started' in pathlib.Path(sys.argv[1]).read_bytes(): break\n"
+        "    time.sleep(0.02)\n"
+        "else: raise SystemExit(1)\n"
+    )
+    code, _ = MODULE["_run_step"]([sys.executable, "-c", child, str(log)], log)
+    assert code == 0
 
 
 @pytest.mark.parametrize(

@@ -41,7 +41,11 @@ post comments, retry tests, approve changes or modify repository policies.
 
 - `scripts/ci/self_heal_runner.py` (invoked by `.github/workflows/modelkit-ci.yml`
   and `.github/workflows/ci-self-heal.yml`) wraps CI commands and emits a
-  source-bound `self-heal-receipt.json` alongside attempt logs. It routes
+  source-bound `self-heal-receipt.json` alongside attempt logs. The repository
+  contract is `scripts/ci/schemas/v1/self-heal-receipt.schema.json`. Reject unknown versions;
+  ignore extra fields within v1. A successful retry is not a first-pass success.
+  Local runs may have null workflow IDs and must not be counted as hosted runs.
+  It routes
   transient failures to a bounded single retry with `quarantine.json`
   (`testsDisabled: false`), dependency failures to a bounded single locked
   restore + revalidation, and regression or deployment failures to fail-fast

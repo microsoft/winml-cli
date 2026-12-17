@@ -1,0 +1,33 @@
+name: Secret prevention
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check incoming commits with redacted output
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location --retry 2 -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+          if git -C "$GITHUB_WORKSPACE" cat-file -e "$BASE:.gitleaks.toml" 2>/dev/null; then
+            git -C "$GITHUB_WORKSPACE" show "$BASE:.gitleaks.toml" > policy.toml
+          else
+            printf '[extend]\nuseDefault = true\n' > policy.toml
+          fi
+          touch empty.ignore
+          ./gitleaks git --config "$PWD/policy.toml" --gitleaks-ignore-path "$PWD/empty.ignore" --ignore-gitleaks-allow --redact=100 --log-opts="$BASE..$HEAD_SHA" "$GITHUB_WORKSPACE"

@@ -24,6 +24,11 @@ build_rollback_plan = MODULE["build_rollback_plan"]
 execute_rollback = MODULE["execute_rollback"]
 
 
+@pytest.fixture(autouse=True)
+def isolate_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+
 @pytest.mark.parametrize(
     "ref",
     ["v0.2.0", "0.2", "release/0.2", "84752983ebd5fb99f08557261f5ad21a5af7f290"],

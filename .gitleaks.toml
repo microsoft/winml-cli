@@ -1,0 +1,4 @@
+title = "WinML CLI repository secret prevention"
+
+[extend]
+useDefault = true
