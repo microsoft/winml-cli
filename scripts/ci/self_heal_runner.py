@@ -222,6 +222,22 @@ def _append_step_summary(receipt: dict[str, object]) -> None:
         stream.write("\n".join(lines) + "\n")
 
 
+def _junit_path(command: list[str], cwd: Path, results_dir: Path) -> Path | None:
+    for index, arg in reversed(list(enumerate(command))):
+        option, separator, value = arg.partition("=")
+        if option not in ("--junitxml", "--junit-xml"):
+            continue
+        if not separator:
+            if index + 1 >= len(command):
+                return None
+            value = command[index + 1]
+        report = cwd / value
+        if report.parent.resolve() == results_dir.resolve() and not report.is_symlink():
+            return report
+        return None
+    return None
+
+
 def run_with_self_healing(
     command: list[str],
     results_dir: Path,
@@ -262,6 +278,15 @@ def run_with_self_healing(
     final_exit = exit_code
     final_output = output1
     remediated = False
+    junit = _junit_path(command, repo_root, results_dir)
+
+    def archive_initial_report() -> None:
+        if junit is not None and junit.is_file():
+            archive = results_dir / "attempt-1.xml"
+            if archive == junit:
+                archive = results_dir / "initial.xml"
+            junit.replace(archive)
+            attempts[0]["junitReport"] = archive.name
 
     if exit_code != 0:
         if failure_class == "transient" and bounded_retries >= 1:
@@ -283,6 +308,7 @@ def run_with_self_healing(
             if backoff_seconds > 0:
                 time.sleep(backoff_seconds)
             log2 = results_dir / "attempt-2.log"
+            archive_initial_report()
             retry_code, retry_out = _run_step(command, log2, cwd=cwd)
             attempts.append(
                 {
@@ -314,6 +340,7 @@ def run_with_self_healing(
             )
             if restore_code == 0:
                 reval_log = results_dir / "attempt-3-revalidate.log"
+                archive_initial_report()
                 reval_code, reval_out = _run_step(command, reval_log, cwd=cwd)
                 attempts.append(
                     {
@@ -365,6 +392,7 @@ def run_with_self_healing(
         "failureClass": failure_class,
         "actionTaken": action_taken,
         "remediated": remediated,
+        "finalJunitReport": junit.name if junit is not None and junit.is_file() else None,
         "finalExitCode": final_exit,
         "attempts": attempts,
         "quarantinePath": quarantine_path.name if quarantine_path else None,

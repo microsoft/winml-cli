@@ -246,12 +246,10 @@ def render_review_markdown(report: dict[str, object]) -> str:
             f"`{item['path']}:{item['line']}` — {item['guidance']}"
             for item in findings
         )
-    lines.extend(
-        [
-            "",
-            "This review is advisory only. Human review, Code Owners, and required CI checks "
-            "remain authoritative.",
-        ]
+    lines.append("")
+    lines.append(
+        "This review is advisory only. Human review, Code Owners, and required CI checks "
+        "remain authoritative."
     )
     return "\n".join(lines) + "\n"
 
