@@ -13,7 +13,7 @@ scripts.winml = "winml.modelkit.cli:main"
 dependencies = [
   "click>=8.4", "colorama>=0.4.6", "filelock>=3.20", "httpx>=0.24.0",
   "jsonschema>=4.23", "ml-dtypes==0.5.4", "numpy>=2.3.2,<2.4",
-  "onnx==1.20.0", "onnxruntime-genai-winml==0.14.1",
+  "onnx==1.22.0", "onnxruntime-genai-winml==0.14.1",
   "onnxruntime-windowsml==1.30.1.202610302006", "opentelemetry-sdk>=1.39.1",
   "onnxscript==0.7.2", "optimum==2.1.0", "optimum-onnx==0.1.0", "pandas==3.1.1",
   "plotext>=5.3.2,<6", "psutil>=7", "pydantic>=2", "requests>=2.32.5",
