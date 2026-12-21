@@ -19,7 +19,7 @@ import platform
 import sys
 import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import consent as consent_mod
 from . import constants
@@ -63,6 +63,7 @@ _ALLOWED_KEYS: dict[str, set[str]] = {
         "ep",
         "duration_ms",
         "success",
+        "support_status",
     },
     _ERROR_EVENT: {
         "exception_type",
@@ -202,6 +203,7 @@ class Telemetry:
         duration_ms: int,
         success: bool,
         model_id: str | None = None,
+        support_status: Literal["fully_supported", "partial_supported"] | None = None,
         **_unused: Any,
     ) -> None:
         """Emit a ``WinMLCLIAction`` event for a completed CLI command."""
@@ -217,6 +219,8 @@ class Telemetry:
                 "duration_ms": duration_ms,
                 "success": success,
             }
+            if support_status is not None:
+                attrs["support_status"] = support_status
             self._emit(_ACTION_EVENT, attrs)
         except Exception:
             _LOGGER.debug("log_action failed", exc_info=True)
