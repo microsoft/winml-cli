@@ -54,6 +54,7 @@ def foundry_api(monkeypatch: pytest.MonkeyPatch) -> Mock:
     api = Mock(
         spec=[
             "CompileOptions",
+            "load_library",
             "CompilerError",
             "Result",
             "SourceFormat",
@@ -176,6 +177,51 @@ def test_pytorch_export_hides_onnx_intermediate(tmp_path: Path) -> None:
     )
     assert intermediate_paths[0].name == "model.onnx"
     assert not intermediate_paths[0].parent.exists()
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_direct_export_stages_weights_in_both_modes(tmp_path, monkeypatch, foundry_api, external):
+    import torch
+    from safetensors.torch import load_file, save_file
+
+    model = torch.nn.Linear(3, 2)
+    output = tmp_path / "model.mlir"
+    config = WinMLExportConfig(input_shape_=(1, model.in_features))
+    exporter = CGCExporter(CGCOptions(external_weights=external))
+    dll = tmp_path / "FoundryToolbox.dll"
+    staged = []
+
+    def compile_torch(module, *, example_kwargs, options, weights_path, serialization_format):
+        foundry_api.load_library.assert_called_once_with(dll)
+        assert options.target == foundry_api.Target.DXCGC
+        assert options.enable_lazy_external_data is external
+        assert serialization_format == foundry_api.SerializationFormat.TEXT
+        assert module(**example_kwargs).shape == (1, model.out_features)
+        save_file(module.state_dict(), weights_path)
+        staged.append(weights_path)
+        return b"module { cgc.test }"
+
+    monkeypatch.setitem(sys.modules, "_foundry.fx", SimpleNamespace(compile_torch=compile_torch))
+    with (
+        patch("winml.modelkit.export.cgc.foundry.find_foundry_toolbox", return_value=dll),
+        patch("winml.modelkit.export.export_pytorch") as onnx_export,
+    ):
+        exporter.export_pytorch(
+            model=model,
+            output_path=output,
+            export_config=config,
+            model_id="model-id",
+            task=None,
+            verbose=False,
+            enable_reporting=False,
+        )
+
+    onnx_export.assert_not_called()
+    (weights,) = staged
+    assert not weights.exists()
+    assert set(tmp_path.iterdir()) == set(exporter.output_artifacts(output))
+    if external:
+        torch.testing.assert_close(load_file(tmp_path / weights.name), dict(model.state_dict()))
 
 
 class _MlirModule:
