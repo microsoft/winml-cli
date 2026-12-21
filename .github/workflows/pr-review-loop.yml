@@ -2,7 +2,7 @@ name: Advisory PR Review Loop
 
 on:
   pull_request:
-    branches: [main, "release/*"]
+    branches: [main, "release/*", "readiness/*"]
     types: [opened, synchronize, reopened]
   schedule:
     - cron: "45 6 * * 1"

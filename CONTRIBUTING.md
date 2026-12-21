@@ -32,6 +32,11 @@ For AI-assisted PR reviews, see the [agent review guide](docs/agent-review.md).
 See the [README](./README.md#getting-started) for prerequisites and installation instructions. Then set up your development environment:
 
 Development, CI, and Python pre-commit hooks use standard-GIL x64 Python 3.14.
+
+From a Windows x64 checkout with `uv` installed, run `.\setup.ps1` to sync all
+locked groups and extras, check the interpreter and installed dependencies, and
+start `winml --help`. It stops on the first failure. Install hooks separately
+using the command below. For native ARM64 use the separate preview setup.
 The full development environment uses x64 Python even on Windows on Arm.
 The separate native ARM64 runtime preview uses Python 3.13 and its own dependencies.
 

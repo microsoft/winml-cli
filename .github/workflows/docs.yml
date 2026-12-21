@@ -2,7 +2,7 @@ name: Build & Publish Docs
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "readiness/*"]
     paths: ["docs/**", "mkdocs.yml", "pyproject.toml", "uv.lock", ".github/workflows/docs.yml"]
   schedule:
     - cron: "23 6 * * 1"

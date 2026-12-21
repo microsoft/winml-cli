@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "WinML CI test recovery receipt v1",
+  "description": "One command group per checkout and workflow attempt. Additive fields are allowed. Commands and paths are diagnostic data only.",
+  "type": "object",
+  "required": ["schemaVersion", "sourceCommit", "workflowSha", "runId", "runAttempt", "group", "failureClass", "actionTaken", "remediated", "finalExitCode", "attempts", "escalationPath", "quarantinePath", "recordedAt"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "sourceCommit": {"type": ["string", "null"]},
+    "workflowSha": {"type": ["string", "null"]},
+    "runId": {"type": ["string", "null"]},
+    "runAttempt": {"type": ["string", "null"]},
+    "group": {"type": "string"},
+    "failureClass": {"$ref": "#/$defs/class"},
+    "actionTaken": {"enum": ["none", "fail-fast-escalate", "transient-retry-with-quarantine", "dependency-restore-and-revalidate"]},
+    "remediated": {"type": "boolean"},
+    "finalExitCode": {"type": "integer"},
+    "escalationPath": {"enum": [null, "escalation.json"]},
+    "quarantinePath": {"enum": [null, "quarantine.json"]},
+    "recordedAt": {"type": "string", "format": "date-time"},
+    "attempts": {
+      "type": "array", "minItems": 1, "maxItems": 3,
+      "items": {
+        "type": "object",
+        "required": ["attempt", "kind", "command", "exitCode", "failureClass", "logFile"],
+        "properties": {
+          "attempt": {"enum": [1, 2, 3]},
+          "kind": {"enum": ["initial", "transient-retry", "dependency-restore", "revalidation"]},
+          "command": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+          "exitCode": {"type": "integer"},
+          "failureClass": {"$ref": "#/$defs/class"},
+          "logFile": {"type": "string", "pattern": "^attempt-(1|2|2-restore|3-revalidate)\\.log$"}
+        }
+      }
+    }
+  },
+  "if": {"properties": {"finalExitCode": {"const": 0}}},
+  "then": {"properties": {"escalationPath": {"const": null}}},
+  "else": {"properties": {"escalationPath": {"const": "escalation.json"}, "remediated": {"const": false}}},
+  "$defs": {"class": {"enum": ["success", "dependency", "transient", "regression", "deployment"]}}
+}
