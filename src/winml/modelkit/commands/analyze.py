@@ -1063,7 +1063,8 @@ def _build_runtime_debug_output_path(model_path: Path, ep_name: str, device_name
     include_all=True,
     optional_message=(
         "all = all rule-data-backed devices; "
-        "auto = infer a single best target from local availability"
+        "auto = use the specified EP's preferred device for static analysis, "
+        "otherwise infer from local availability"
     ),
 )
 @cli_utils.verbosity_options()
@@ -1233,11 +1234,6 @@ def analyze(
             logger.error("Searched directories: %s", searched)
             raise click.UsageError("No runtime rule parquet files were found.")
 
-        # Resolve the EP/device selection. `all` keeps the full rule-data-backed
-        # set (fan-out, unchanged). `auto` uses exact local OrtEpDevice bindings
-        # when the request needs them (concrete EP + auto device, or auto EP +
-        # all devices); the remaining auto cases keep using the shared session
-        # helpers from build/run/perf.
         from ..session import EPDeviceTarget, available_eps_for_device, resolve_device
 
         # Only a pinned (concrete) EP can constrain device auto-resolution.
@@ -1247,6 +1243,9 @@ def analyze(
             None if ep in ("auto", "all") or ep is None else cast("EPNameOrAlias", ep)
         )
         concrete_requested_ep = None if ep_hint is None else normalize_ep_name(ep_hint)
+        # Static analysis can target the EP's preferred device even on another platform.
+        if concrete_requested_ep is not None and device == "auto" and not run_unknown_op:
+            device = EP_SUPPORTED_DEVICES[concrete_requested_ep][0]
         needs_local_inventory = ep in (None, "auto") or device in (None, "auto") or run_unknown_op
         local_pair_list = (
             _sort_ep_device_pairs(_get_local_ep_device_pairs()) if needs_local_inventory else []

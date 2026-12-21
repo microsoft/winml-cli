@@ -1241,14 +1241,14 @@ class TestAnalyzeEPDeviceValidation:
         assert "no ep/device combination matched" in result.output.lower()
 
     @patch("winml.modelkit.analyze.ONNXStaticAnalyzer")
-    def test_ep_without_device_auto_resolves_local_device(
+    def test_ep_without_device_auto_resolves_preferred_device(
         self,
         mock_analyzer_class: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
         mock_analyzer_result: Mock,
     ) -> None:
-        """With --device auto and a specific EP, analyze runs on the matching local device.
+        """With --device auto and a specific EP, analyze uses the EP's preferred device.
 
         Rule-data availability no longer gates execution — the per-pair OP CHECK
         section just renders an "Op check skipped — no rule data" row inline.
@@ -1260,7 +1260,6 @@ class TestAnalyzeEPDeviceValidation:
         mock_instance.analyze.return_value = mock_analyzer_result
         mock_analyzer_class.return_value = mock_instance
 
-        # dml is locally available on GPU per the fixture; auto picks GPU.
         result = runner.invoke(
             analyze,
             ["--model", str(model_file), "--ep", "dml"],
@@ -1393,7 +1392,7 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         }
 
     @patch("winml.modelkit.analyze.ONNXStaticAnalyzer")
-    def test_concrete_ep_auto_device_uses_exact_local_binding(
+    def test_run_unknown_op_auto_device_uses_exact_local_binding(
         self,
         mock_analyzer_class: MagicMock,
         runner: CliRunner,
@@ -1401,7 +1400,7 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         mock_analyzer_result: Mock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Concrete EP + auto device must use an exact local binding for that EP."""
+        """Local probing must use an exact local binding for the requested EP."""
         model_file = tmp_path / "test.onnx"
         model_file.write_bytes(b"dummy")
 
@@ -1419,7 +1418,9 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         mock_instance.analyze.return_value = mock_analyzer_result
         mock_analyzer_class.return_value = mock_instance
 
-        result = runner.invoke(analyze, ["--model", str(model_file), "--ep", "openvino"])
+        result = runner.invoke(
+            analyze, ["--model", str(model_file), "--ep", "openvino", "--run-unknown-op"]
+        )
         assert result.exit_code == 0
 
         actual_calls = [
@@ -1520,14 +1521,14 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         assert actual_calls == [("OpenVINOExecutionProvider", "CPU")]
 
     @patch("winml.modelkit.analyze.ONNXStaticAnalyzer")
-    def test_concrete_ep_auto_device_requires_supported_local_binding(
+    def test_run_unknown_op_auto_device_requires_supported_local_binding(
         self,
         mock_analyzer_class: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Concrete EP + auto device should fail when only unsupported local bindings exist."""
+        """Local probing should fail when only unsupported local bindings exist."""
         model_file = tmp_path / "test.onnx"
         model_file.write_bytes(b"dummy")
 
@@ -1536,7 +1537,9 @@ class TestAnalyzeEPDeviceSelectionMatrix:
             lambda: [("QNNExecutionProvider", "CPU")],
         )
 
-        result = runner.invoke(analyze, ["--model", str(model_file), "--ep", "qnn"])
+        result = runner.invoke(
+            analyze, ["--model", str(model_file), "--ep", "qnn", "--run-unknown-op"]
+        )
         assert result.exit_code == 2
         assert "no supported local binding" in result.output.lower()
         assert "available on this system" in result.output.lower()
@@ -1718,8 +1721,7 @@ class TestAnalyzeEPDeviceSelectionMatrix:
                 [("NvTensorRTRTXExecutionProvider", "GPU")],
                 None,
             ),
-            # ep=openvino, device=auto: single best local device for OpenVINO.
-            # OpenVINO is local on NPU and CPU; NPU wins on priority.
+            # Static targets use the EP's preferred device regardless of local availability.
             (
                 "openvino",
                 None,
@@ -1727,14 +1729,12 @@ class TestAnalyzeEPDeviceSelectionMatrix:
                 [("OpenVINOExecutionProvider", "NPU")],
                 None,
             ),
-            # ep=qnn, device=auto: QNN is not local, so resolving a device fails
-            # the same way build/run fail — exit 2 with a clear message.
             (
                 "qnn",
                 None,
-                2,
-                [],
-                "no supported local binding",
+                0,
+                [("QNNExecutionProvider", "NPU")],
+                None,
             ),
             # ep=qnn, device=all: `all` keeps the full static fan-out, so
             # both catalog-supported QNN devices run without a local check.
@@ -1880,20 +1880,16 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         assert call_kwargs["ep"] == "DmlExecutionProvider"
         assert call_kwargs["device"] == "GPU"
 
+    @pytest.mark.parametrize("device_args", [[], ["--device", "auto"]])
     @patch("winml.modelkit.analyze.ONNXStaticAnalyzer")
-    def test_qnn_device_auto_errors_when_not_local(
+    def test_qnn_auto_device_uses_npu_without_local_inventory(
         self,
         mock_analyzer_class: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
         mock_analyzer_result: Mock,
+        device_args: list[str],
     ) -> None:
-        """qnn + auto device: QNN isn't local, so device resolution fails (exit 2).
-
-        ``auto`` resolves from local availability via the shared sysinfo helpers,
-        exactly like build/run. To statically analyze a non-local EP the user must
-        pin the device (``--device npu``) or use ``--device all``.
-        """
         model_file = tmp_path / "test.onnx"
         model_file.write_bytes(b"dummy")
 
@@ -1901,10 +1897,15 @@ class TestAnalyzeEPDeviceSelectionMatrix:
         mock_instance.analyze.return_value = mock_analyzer_result
         mock_analyzer_class.return_value = mock_instance
 
-        result = runner.invoke(analyze, ["--model", str(model_file), "--ep", "qnn"])
-        assert result.exit_code == 2
-        assert "no supported local binding" in result.output.lower()
-        assert not mock_instance.analyze.called
+        with patch("winml.modelkit.commands.analyze._get_local_ep_device_pairs") as inventory:
+            result = runner.invoke(
+                analyze, ["--model", str(model_file), "--ep", "qnn", *device_args]
+            )
+        assert result.exit_code == 0
+        inventory.assert_not_called()
+        mock_instance.analyze.assert_called_once()
+        assert mock_instance.analyze.call_args.kwargs["ep"] == "QNNExecutionProvider"
+        assert mock_instance.analyze.call_args.kwargs["device"] == "NPU"
 
     @patch(
         "winml.modelkit.analyze.utils.ep_utils.has_rule_data_for_ep",
