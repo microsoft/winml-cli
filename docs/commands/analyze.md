@@ -18,7 +18,7 @@ $ winml analyze [options]
 |------|-------|------|---------|-------------|
 | `--model` | `-m` | `PATH` | *(required)* | Path to the ONNX model file to analyze. |
 | `--ep` | | choice | `auto` | Target execution provider. Accepts full names (e.g., `QNNExecutionProvider`) or short aliases (`qnn`, `openvino`, `vitisai`, `cpu`, `cuda`, `dml`, `nvtensorrtrtx`, `migraphx`). Use `all` for every rule-data-backed EP, or `auto` to infer from local availability. |
-| `--device` | | `cpu\|gpu\|npu\|all\|auto` | `auto` | Target device type. `auto` infers from local availability; `all` evaluates all rule-data-backed devices. |
+| `--device` | | `cpu\|gpu\|npu\|all\|auto` | `auto` | For static analysis with a specific EP, `auto` selects the EP's preferred device without requiring local hardware. For example, `--ep qnn` and `--ep qnn --device auto` both target NPU. With `--run-unknown-op` or no specific EP, `auto` uses local availability. `all` evaluates all rule-data-backed devices. |
 | `--verbose` | `-v` | flag | off | Enable verbose output. |
 | `--quiet` | `-q` | flag | off | Suppress non-essential output. |
 | `--config` | `-c` | `PATH` | *(none)* | Build configuration file (YAML/JSON). |

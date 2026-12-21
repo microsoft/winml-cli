@@ -326,19 +326,7 @@ class TestAnalyzeHappyPath:
         onnx_model_path: Path,
         rules_dir: Path,
     ) -> None:
-        """Omitting ``--device`` resolves a single best device for the pinned EP.
-
-        ``auto`` picks one target via the shared sysinfo helpers (like
-        build/run). On a QNN-capable host the highest-priority device is NPU,
-        so ``--ep qnn`` with no ``--device`` resolves to a single ``(qnn, NPU)``
-        run that is fully supported.
-
-        Real end-to-end: gated on actual QNN availability via ``require_ep``
-        rather than monkeypatching local capabilities. The auto-resolution
-        logic itself is covered hardware-agnostically by the unit-level
-        selection-matrix test.
-        """
-        require_ep("qnn")
+        """Static analysis defaults to QNN's preferred NPU without requiring local QNN."""
         _write_supported_rule(rules_dir, "QNNExecutionProvider", "NPU")
         result = _invoke(["-m", str(onnx_model_path), "--ep", "qnn", "--quiet"])
         assert result.exit_code == 0

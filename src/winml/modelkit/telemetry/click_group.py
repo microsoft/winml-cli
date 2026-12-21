@@ -25,7 +25,7 @@ them.
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Literal
 
 import click
 
@@ -75,8 +75,12 @@ def _instrument(cmd: click.Command) -> click.Command:
 
         start = time.perf_counter()
         success = True
+        support_status: Literal["fully_supported", "partial_supported"] | None = None
         try:
-            return original_invoke(ctx)
+            result = original_invoke(ctx)
+            if cmd.name == "analyze":
+                support_status = "fully_supported"
+            return result
         except SystemExit as exc:
             # SystemExit inherits from BaseException, not Exception, so
             # `sys.exit(1)` would otherwise slip past the Exception
@@ -87,12 +91,12 @@ def _instrument(cmd: click.Command) -> click.Command:
                 success = False
             raise
         except click.exceptions.Exit as exc:
-            # ``ctx.exit(N)`` raises this; it inherits from RuntimeError
-            # so the Exception handler below would otherwise mis-fire
-            # ``log_error`` and emit a ``WinMLCLIError`` event for what
-            # is really a clean intentional exit. Mirror SystemExit:
-            # success reflects the exit code, no log_error.
-            if exc.exit_code != 0:
+            from ..utils import cli as cli_utils
+
+            # Partial support is a completed analysis, not an execution failure.
+            if cmd.name == "analyze" and isinstance(exc, cli_utils.PartialSupportError):
+                support_status = "partial_supported"
+            elif exc.exit_code != 0:
                 success = False
             raise
         except Exception as exc:
@@ -115,6 +119,7 @@ def _instrument(cmd: click.Command) -> click.Command:
                 ep=_param(ctx, "ep"),
                 duration_ms=duration_ms,
                 success=success,
+                support_status=support_status,
             )
 
     # Intentional per-instance monkeypatch to wrap this command's invoke().

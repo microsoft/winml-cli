@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from winml.modelkit.telemetry import ActionGroup, Telemetry
 from winml.modelkit.telemetry import telemetry as telemetry_mod
+from winml.modelkit.utils import cli as cli_utils
 
 
 # `_reset_telemetry_singleton` (autouse) comes from tests/conftest.py.
@@ -75,6 +76,7 @@ def test_heartbeat_and_action_emitted_on_success(enabled_telemetry):
     assert attrs["device"] == "NPU"
     assert attrs["ep"] == "QNN"
     assert attrs["success"] is True
+    assert "support_status" not in attrs
     assert isinstance(attrs["duration_ms"], int)
 
 
@@ -96,6 +98,32 @@ def test_command_without_device_or_ep_params_sends_null(enabled_telemetry):
     attrs = dict(action_record.attributes)
     assert attrs["device"] is None
     assert attrs["ep"] is None
+    assert attrs["support_status"] == "fully_supported"
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_analyze_distinguishes_partial_support_from_other_exit_one(enabled_telemetry, partial):
+    @click.group(cls=ActionGroup)
+    def cli():
+        pass
+
+    @cli.command()
+    def analyze():
+        if partial:
+            raise cli_utils.PartialSupportError
+        raise click.exceptions.Exit(1)
+
+    logger = _with_mock_logger(Telemetry.get_or_init())
+    result = CliRunner().invoke(cli, ["analyze"])
+    assert result.exit_code == 1
+    records = [call.args[0] for call in logger.emit.call_args_list]
+    assert [record.body for record in records] == ["WinMLCLIHeartbeat", "WinMLCLIAction"]
+    attrs = dict(records[-1].attributes)
+    assert attrs["success"] is partial
+    if partial:
+        assert attrs["support_status"] == "partial_supported"
+    else:
+        assert "support_status" not in attrs
 
 
 def test_exception_emits_error_and_action_failure(enabled_telemetry):
