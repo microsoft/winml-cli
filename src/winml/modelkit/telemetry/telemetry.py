@@ -19,7 +19,7 @@ import platform
 import sys
 import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import consent as consent_mod
 from . import constants
@@ -47,6 +47,8 @@ _HEARTBEAT_EVENT = "WinMLCLIHeartbeat"
 _ACTION_EVENT = "WinMLCLIAction"
 _ERROR_EVENT = "WinMLCLIError"
 
+ActionOutcome = Literal["success", "partial_support", "failure"]
+
 # Root-cause messages get a larger cap than the outer exception message
 # (``_MESSAGE_CAP``): the root cause is the diagnostic payload, whereas the
 # outer message is often just a wrapper prefix. Initial value; tune from
@@ -63,6 +65,7 @@ _ALLOWED_KEYS: dict[str, set[str]] = {
         "ep",
         "duration_ms",
         "success",
+        "outcome",
     },
     _ERROR_EVENT: {
         "exception_type",
@@ -202,12 +205,16 @@ class Telemetry:
         duration_ms: int,
         success: bool,
         model_id: str | None = None,
+        outcome: ActionOutcome | None = None,
         **_unused: Any,
     ) -> None:
         """Emit a ``WinMLCLIAction`` event for a completed CLI command."""
         try:
             if self._logger is None:
                 return
+            resolved_outcome: ActionOutcome = (
+                outcome if outcome is not None else ("success" if success else "failure")
+            )
             attrs = {
                 "invoked_from": self._invoked_from,
                 "action_name": action_name,
@@ -216,6 +223,7 @@ class Telemetry:
                 "ep": ep,
                 "duration_ms": duration_ms,
                 "success": success,
+                "outcome": resolved_outcome,
             }
             self._emit(_ACTION_EVENT, attrs)
         except Exception:

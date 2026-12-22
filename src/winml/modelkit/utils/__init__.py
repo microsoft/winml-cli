@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 """Utility modules for ModelExport."""
 
+from .cli import PartialSupportError
 from .config_utils import merge_config
 from .constants import LLAMA_DEVICES, OPENVINO_TRACE_DEVICES, OpenVINOTraceDevice, normalize_ep_name
 from .hub_utils import (
@@ -30,6 +31,7 @@ __all__ = [
     "ModelInput",
     "ModelInputKind",
     "OpenVINOTraceDevice",
+    "PartialSupportError",
     "WinMLManifest",
     "classify_model_input",
     "get_pipeline_tag",

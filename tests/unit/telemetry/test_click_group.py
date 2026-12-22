@@ -15,6 +15,7 @@ from click.testing import CliRunner
 
 from winml.modelkit.telemetry import ActionGroup, Telemetry
 from winml.modelkit.telemetry import telemetry as telemetry_mod
+from winml.modelkit.utils import PartialSupportError
 
 
 # `_reset_telemetry_singleton` (autouse) comes from tests/conftest.py.
@@ -75,6 +76,7 @@ def test_heartbeat_and_action_emitted_on_success(enabled_telemetry):
     assert attrs["device"] == "NPU"
     assert attrs["ep"] == "QNN"
     assert attrs["success"] is True
+    assert attrs["outcome"] == "success"
     assert isinstance(attrs["duration_ms"], int)
 
 
@@ -119,7 +121,9 @@ def test_exception_emits_error_and_action_failure(enabled_telemetry):
     assert event_names == ["WinMLCLIHeartbeat", "WinMLCLIError", "WinMLCLIAction"]
 
     action_record = mock_logger.emit.call_args_list[2].args[0]
-    assert dict(action_record.attributes)["success"] is False
+    action_attrs = dict(action_record.attributes)
+    assert action_attrs["success"] is False
+    assert action_attrs["outcome"] == "failure"
 
 
 @pytest.mark.parametrize(
@@ -156,7 +160,9 @@ def test_systemexit_marks_success_by_exit_code(enabled_telemetry, exit_code, exp
     event_names = [str(c.args[0].body) for c in mock_logger.emit.call_args_list]
     assert event_names == ["WinMLCLIHeartbeat", "WinMLCLIAction"]
     action_record = mock_logger.emit.call_args_list[1].args[0]
-    assert dict(action_record.attributes)["success"] is expected_success
+    action_attrs = dict(action_record.attributes)
+    assert action_attrs["success"] is expected_success
+    assert action_attrs["outcome"] == ("success" if expected_success else "failure")
 
 
 @pytest.mark.parametrize(
@@ -191,7 +197,39 @@ def test_click_ctx_exit_marks_success_by_exit_code(enabled_telemetry, exit_code,
     event_names = [str(c.args[0].body) for c in mock_logger.emit.call_args_list]
     assert event_names == ["WinMLCLIHeartbeat", "WinMLCLIAction"]
     action_record = mock_logger.emit.call_args_list[1].args[0]
-    assert dict(action_record.attributes)["success"] is expected_success
+    action_attrs = dict(action_record.attributes)
+    assert action_attrs["success"] is expected_success
+    assert action_attrs["outcome"] == ("success" if expected_success else "failure")
+
+
+def test_partial_support_error_is_not_reported_as_failure(enabled_telemetry):
+    """``PartialSupportError`` is a valid negative analysis result (exit 1),
+    not a command failure. Telemetry must record ``success=True`` and
+    ``outcome="partial_support"`` without emitting ``WinMLCLIError``, while
+    preserving exit code 1."""
+
+    @click.group(cls=ActionGroup)
+    def cli():
+        pass
+
+    @cli.command()
+    def analyze():
+        raise PartialSupportError
+
+    telemetry = Telemetry.get_or_init()
+    mock_logger = _with_mock_logger(telemetry)
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["analyze"])
+    assert result.exit_code == 1
+
+    event_names = [str(c.args[0].body) for c in mock_logger.emit.call_args_list]
+    assert event_names == ["WinMLCLIHeartbeat", "WinMLCLIAction"]
+    action_record = mock_logger.emit.call_args_list[1].args[0]
+    action_attrs = dict(action_record.attributes)
+    assert action_attrs["action_name"] == "analyze"
+    assert action_attrs["success"] is True
+    assert action_attrs["outcome"] == "partial_support"
 
 
 def test_disabled_telemetry_emits_nothing(monkeypatch):

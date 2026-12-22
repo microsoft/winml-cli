@@ -5,10 +5,13 @@
 
 """Integration tests for telemetry wiring in the top-level CLI."""
 
+from unittest.mock import MagicMock, Mock, patch
+
 from click.testing import CliRunner
 
 from winml.modelkit.cli import main
-from winml.modelkit.telemetry import ActionGroup
+from winml.modelkit.telemetry import ActionGroup, Telemetry
+from winml.modelkit.telemetry import consent as consent_mod
 from winml.modelkit.telemetry import telemetry as telemetry_mod
 
 
@@ -53,3 +56,59 @@ def test_shutdown_telemetry_does_not_materialize_singleton():
     assert telemetry_mod._INSTANCE is None
     _shutdown_telemetry()
     assert telemetry_mod._INSTANCE is None
+
+
+def test_analyze_partial_support_emits_partial_support_outcome(monkeypatch, tmp_path):
+    """End-to-end CLI wiring: ``winml analyze`` returning partial support
+    must exit with code 1 while emitting ``WinMLCLIAction`` with
+    ``success=True`` and ``outcome="partial_support"`` (and no
+    ``WinMLCLIError``)."""
+    monkeypatch.setattr(consent_mod, "_CONFIG_PATH", tmp_path / "config.json")
+    for var in (
+        "CI",
+        "TF_BUILD",
+        "GITHUB_ACTIONS",
+        "JENKINS_URL",
+        "CODEBUILD_BUILD_ID",
+        "BUILDKITE",
+        "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "winml.modelkit.telemetry.constants.INSTRUMENTATION_KEY", "test-tenant-1234"
+    )
+    consent_mod._write_stored_consent("enabled")
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    telemetry = Telemetry.get_or_init()
+    mock_logger = MagicMock()
+    telemetry._logger = mock_logger
+
+    model_file = tmp_path / "model.onnx"
+    model_file.write_bytes(b"dummy")
+
+    mock_result = Mock()
+    mock_result.is_fully_supported.return_value = False
+    mock_result.output.results = []
+    mock_result.pattern_matching_by_ep = {}
+
+    mock_analyzer = Mock()
+    mock_analyzer.analyze.return_value = mock_result
+
+    with (
+        patch("winml.modelkit.analyze.ONNXStaticAnalyzer", return_value=mock_analyzer),
+        patch("winml.modelkit.analyze.utils.ep_utils.has_any_rule_data", return_value=True),
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["analyze", "-m", str(model_file), "--ep", "qnn", "--device", "NPU", "-q"],
+        )
+
+    assert result.exit_code == 1
+    event_names = [str(c.args[0].body) for c in mock_logger.emit.call_args_list]
+    assert event_names == ["WinMLCLIHeartbeat", "WinMLCLIAction"]
+    attrs = dict(mock_logger.emit.call_args_list[1].args[0].attributes)
+    assert attrs["action_name"] == "analyze"
+    assert attrs["success"] is True
+    assert attrs["outcome"] == "partial_support"
+    assert attrs["model_id"] == "<local:.onnx>"

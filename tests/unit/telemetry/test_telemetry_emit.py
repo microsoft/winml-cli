@@ -46,7 +46,37 @@ def test_log_action_emits_with_whitelisted_attrs(running_telemetry):
     assert attrs["ep"] == "QNNExecutionProvider"
     assert attrs["duration_ms"] == 1234
     assert attrs["success"] is True
+    assert attrs["outcome"] == "success"
     assert attrs["invoked_from"] in ("Script", "Interactive")
+
+
+def test_log_action_outcome_defaults_from_success_when_omitted(running_telemetry):
+    logger = _with_mock_logger(running_telemetry)
+    running_telemetry.log_action(
+        action_name="build",
+        device=None,
+        ep=None,
+        duration_ms=10,
+        success=False,
+    )
+    attrs = dict(logger.emit.call_args.args[0].attributes)
+    assert attrs["success"] is False
+    assert attrs["outcome"] == "failure"
+
+
+def test_log_action_emits_explicit_partial_support_outcome(running_telemetry):
+    logger = _with_mock_logger(running_telemetry)
+    running_telemetry.log_action(
+        action_name="analyze",
+        device="NPU",
+        ep="QNNExecutionProvider",
+        duration_ms=250,
+        success=True,
+        outcome="partial_support",
+    )
+    attrs = dict(logger.emit.call_args.args[0].attributes)
+    assert attrs["success"] is True
+    assert attrs["outcome"] == "partial_support"
 
 
 def test_log_action_drops_unknown_attrs(running_telemetry):

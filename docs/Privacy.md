@@ -39,7 +39,8 @@ Sent once per command completion.
 | `device` | Target device type, if the subcommand accepts `--device` (e.g., `NPU`, `GPU`). |
 | `ep` | Execution provider, if the subcommand accepts `--ep` (e.g., `QNNExecutionProvider`). |
 | `duration_ms` | Wall-clock execution time in milliseconds. |
-| `success` | Whether the command completed without raising. |
+| `success` | Whether the command completed without failing (includes non-fatal results such as partial support in `analyze`). |
+| `outcome` | Command result classification: `success`, `partial_support`, or `failure`. |
 
 ### WinMLCLIError
 
