@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import re
+import stat
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -204,14 +205,21 @@ def _model_ref_local_marker(
 
 
 def _probe_existing_local(value: str) -> tuple[bool, bool, bool]:
-    """Return ``(exists, is_dir, is_file)`` for *value*, swallowing OS errors."""
+    """Return ``(is_local, is_dir, is_file)`` for *value*.
+
+    Uses ``Path.stat()`` so permission or other unexpected filesystem errors
+    (e.g. ``PermissionError`` on an inaccessible local directory) fail closed
+    as ``(True, False, False)`` instead of falling through to Hub-id
+    classification. Only ``FileNotFoundError`` and ``NotADirectoryError``
+    indicate the path is genuinely absent on disk.
+    """
     try:
-        path = Path(value).expanduser()
-        if not path.exists():
-            return False, False, False
-        return True, path.is_dir(), path.is_file()
-    except (OSError, ValueError):
+        st = Path(value).expanduser().stat()
+    except (FileNotFoundError, NotADirectoryError):
         return False, False, False
+    except (OSError, ValueError, RuntimeError):
+        return True, False, False
+    return True, stat.S_ISDIR(st.st_mode), stat.S_ISREG(st.st_mode)
 
 
 def _scrub_model_ref(
@@ -221,13 +229,17 @@ def _scrub_model_ref(
 
     Clean HuggingFace Hub ids — one or two Hub-charset segments with at most
     one slash, not present on disk (``bert-base-uncased``, ``org/name``) —
-    pass through verbatim. Hub-hosted ONNX file references
-    (``org/repo/.../file.onnx``) emit the clean ``org/repo`` Hub id without
-    any nested subpath. Everything else — drive-letter paths, absolute or
-    prefixed relative paths, backslash paths, on-disk paths, ``role=path``
+    pass through verbatim. Everything else — drive-letter paths, absolute or
+    prefixed relative paths, backslash paths, on-disk or inaccessible paths,
+    unverified three-segment paths (e.g. ``a/b/missing.onnx``), ``role=path``
     composites, relative model file paths, and names with unexpected
     characters — collapses to a ``<local:...>`` marker that carries no path
     content.
+
+    Hub-hosted ONNX file references (``org/repo/.../file.onnx``) are never
+    inferred from the raw string alone because a missing relative local path
+    has the same shape; their ``org/repo`` id is recorded only after the
+    command verifies Hub provenance via ``resolve_model_input``.
     """
     if isinstance(value, tuple):
         value = value[0] if value else None
@@ -238,28 +250,18 @@ def _scrub_model_ref(
         return None
     normalized = value.replace("\\", "/")
 
-    exists, is_dir, is_file = _probe_existing_local(value)
-    if exists:
+    if re.match(r"^[A-Za-z]:", value) or "\\" in value or value.startswith(_LOCAL_PATH_PREFIXES):
+        _, is_dir, is_file = _probe_existing_local(value)
         return _model_ref_local_marker(value, is_dir=is_dir, is_file=is_file)
 
-    if re.match(r"^[A-Za-z]:", value) or "\\" in value or value.startswith(_LOCAL_PATH_PREFIXES):
-        return _model_ref_local_marker(value)
-
-    # Hub-hosted ONNX file reference (``org/repo/.../file.onnx``): emit only
-    # the clean ``org/repo`` id so nested file paths are never recorded.
-    # Reject inputs containing ``=`` (e.g. eval's ``role=a/b/c.onnx``) so a
-    # composite role prefix never leaks as an org name.
-    if normalized.lower().endswith(".onnx"):
-        parts = [p for p in normalized.split("/") if p]
-        if len(parts) >= 3 and "=" not in normalized and not any(p in (".", "..") for p in parts):
-            repo_id = f"{parts[0]}/{parts[1]}"
-            if _HUB_ID_RE.match(repo_id):
-                return repo_id
-        return _model_ref_local_marker(value)
+    is_local, is_dir, is_file = _probe_existing_local(value)
+    if is_local:
+        return _model_ref_local_marker(value, is_dir=is_dir, is_file=is_file)
 
     # Any non-existent relative path whose final component carries a known
-    # model extension (e.g. ``resnet_out/model.onnx``, ``out/model.gguf``) is
-    # a local file reference, not a Hub id.
+    # model extension (e.g. ``resnet_out/model.onnx``, ``out/model.gguf``,
+    # ``customer-private/project-secret/missing.onnx``) is anonymized rather
+    # than mistaken for a Hub id.
     tail = normalized.rsplit("/", 1)[-1]
     if Path(tail).suffix.lower() in _KNOWN_MODEL_EXTS:
         return _model_ref_local_marker(value)

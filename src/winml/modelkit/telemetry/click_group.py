@@ -24,7 +24,9 @@ them.
 
 from __future__ import annotations
 
+import os
 import time
+from contextvars import ContextVar
 from typing import Any
 
 import click
@@ -36,6 +38,29 @@ from .utils import _scrub_model_ref
 
 _INSTRUMENTED_ATTR = "_winmlcli_instrumented"
 _HEARTBEAT_FLAG = "_winmlcli_heartbeat_sent"
+
+# Per-invocation map of ``raw_model_ref -> verified_hf_id``, populated only
+# after a command verifies Hub provenance for a Hub-hosted ONNX file reference
+# (e.g. ``resolve_model_input`` finishes downloading ``org/repo/.../file.onnx``).
+# Keying by the raw reference prevents secondary lookups such as ``--reference``
+# from overriding a local ``-m/--model`` input, and resetting the ContextVar in
+# ``finally`` prevents leakage across invocations.
+_VERIFIED_HUB_MODELS: ContextVar[dict[str, str] | None] = ContextVar(
+    "_winmlcli_verified_hub_models",
+    default=None,
+)
+
+
+def record_verified_hub_model_id(raw_ref: str, hf_id: str) -> None:
+    """Record a verified HuggingFace repo id for *raw_ref* in this invocation.
+
+    Called only after Hub resolution succeeds (e.g. ``resolve_model_input``
+    downloaded a ``HUB_ONNX`` artifact). No-op outside an instrumented
+    ``ActionGroup`` invocation.
+    """
+    verified = _VERIFIED_HUB_MODELS.get()
+    if verified is not None and raw_ref and hf_id:
+        verified.setdefault(raw_ref, hf_id)
 
 
 class ActionGroup(click.Group):
@@ -77,6 +102,8 @@ def _instrument(cmd: click.Command) -> click.Command:
         start = time.perf_counter()
         success = True
         outcome: ActionOutcome = "success"
+        verified_hub_models: dict[str, str] = {}
+        hub_token = _VERIFIED_HUB_MODELS.set(verified_hub_models)
         try:
             return original_invoke(ctx)
         except PartialSupportError:
@@ -111,13 +138,19 @@ def _instrument(cmd: click.Command) -> click.Command:
             telemetry.log_error(exc)
             raise
         finally:
+            _VERIFIED_HUB_MODELS.reset(hub_token)
             duration_ms = int((time.perf_counter() - start) * 1000)
-            # Both inputs go through the scrubber: --model-id is trusted to be
-            # a clean HF id but isn't validated, so a stray path there is
-            # anonymized too. --model-id wins when present (eval/quantize);
-            # otherwise fall back to the scrubbed -m value.
-            model_id = _scrub_model_ref(_param(ctx, "model_id")) or _scrub_model_ref(
-                _param(ctx, "model")
+            # Precedence: explicit --model-id (eval/quantize) -> verified Hub
+            # ONNX repo id matching -m (populated only after resolve_model_input
+            # confirms Hub provenance for that exact ref) -> scrubbed -m value.
+            # Every candidate goes through _scrub_model_ref so stray local paths
+            # are never emitted verbatim.
+            raw_model = _param(ctx, "model")
+            verified_hub_id = _lookup_verified_hub_id(raw_model, verified_hub_models)
+            model_id = (
+                _scrub_model_ref(_param(ctx, "model_id"))
+                or _scrub_model_ref(verified_hub_id)
+                or _scrub_model_ref(raw_model)
             )
             telemetry.log_action(
                 action_name=cmd.name or "",
@@ -151,3 +184,23 @@ def _emit_heartbeat_once(ctx: click.Context, telemetry: Telemetry) -> None:
 
 def _param(ctx: click.Context, name: str) -> Any:
     return ctx.params.get(name)
+
+
+def _lookup_verified_hub_id(
+    raw_model: Any,
+    verified_hub_models: dict[str, str],
+) -> str | None:
+    """Return the verified Hub repo id matching *raw_model*, if any."""
+    if not verified_hub_models:
+        return None
+    if isinstance(raw_model, tuple):
+        raw_model = raw_model[0] if raw_model else None
+    if not raw_model:
+        return None
+    try:
+        key = os.fspath(raw_model)
+    except TypeError:
+        return None
+    if not isinstance(key, str):
+        return None
+    return verified_hub_models.get(key)

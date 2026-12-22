@@ -204,14 +204,17 @@ def test_format_exception_message_custom_cap_scrubs_pii_before_cap():
         ("org/model.v2", "org/model.v2"),
         ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
         ("BAAI/bge-base-en-v1.5", "BAAI/bge-base-en-v1.5"),
-        # Hub-hosted ONNX file reference (org/repo/.../file.onnx): extract the
-        # clean HF repo id without leaking the nested subpath.
-        ("org/repo/model.onnx", "org/repo"),
+        # Unverified three-segment paths ending in .onnx must stay anonymized:
+        # a missing relative local path like ``customer-private/project-secret/missing.onnx``
+        # has the exact same shape as a Hub ONNX ref, so the raw scrubber never
+        # infers a Hub repo id without verified resolution provenance.
+        ("customer-private/project-secret/missing.onnx", "<local:.onnx>"),
+        ("org/repo/model.onnx", "<local:.onnx>"),
         (
             "onnx-community/sam3-tracker-ONNX/onnx/vision_encoder_int8.onnx",
-            "onnx-community/sam3-tracker-ONNX",
+            "<local:.onnx>",
         ),
-        ("org/repo/path/file.ONNX", "org/repo"),
+        ("org/repo/path/file.ONNX", "<local:.onnx>"),
         # Local paths with 3+ segments ending in .onnx stay anonymized.
         ("./org/repo/model.onnx", "<local:.onnx>"),
         ("../org/repo/model.onnx", "<local:.onnx>"),
@@ -316,3 +319,16 @@ def test_scrub_model_ref_existing_three_segment_onnx_is_local(tmp_path, monkeypa
     f.write_text("x")
     monkeypatch.chdir(tmp_path)
     assert _scrub_model_ref("org/repo/model.onnx") == "<local:.onnx>"
+
+
+def test_scrub_model_ref_stat_permission_error_fails_closed(monkeypatch):
+    """A permission / stat error on a local path must fail closed to a local
+    marker, never fall through and leak directory names as a Hub ID."""
+    from pathlib import Path
+
+    def _deny(self, *args, **kwargs):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "stat", _deny)
+    assert _scrub_model_ref("customer-private/project-secret/locked.onnx") == "<local:.onnx>"
+    assert _scrub_model_ref("customer-private/project-secret") == "<local:dir>"

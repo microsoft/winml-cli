@@ -7,7 +7,7 @@
 auto-instruments every registered subcommand with WinML CLI telemetry."""
 
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import click
 import pytest
@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from winml.modelkit.telemetry import ActionGroup, Telemetry
 from winml.modelkit.telemetry import telemetry as telemetry_mod
-from winml.modelkit.utils import PartialSupportError
+from winml.modelkit.utils import PartialSupportError, resolve_model_input
 
 
 # `_reset_telemetry_singleton` (autouse) comes from tests/conftest.py.
@@ -310,7 +310,7 @@ def test_subcommand_help_does_not_emit(enabled_telemetry):
     ("model_arg", "expected_model_id"),
     [
         ("microsoft/resnet-50", "microsoft/resnet-50"),
-        ("onnx-community/sam3-tracker-ONNX/onnx/model.onnx", "onnx-community/sam3-tracker-ONNX"),
+        ("customer-private/project-secret/missing.onnx", "<local:.onnx>"),
         (r"C:\Users\alice\x.onnx", "<local:.onnx>"),
         ("resnet_out/model.onnx", "<local:.onnx>"),
         (r"C:\Users\alice\qwen3-0.6b-bundle", "<local:dir>"),
@@ -333,6 +333,138 @@ def test_action_records_scrubbed_model_id(enabled_telemetry, model_arg, expected
     runner.invoke(cli, ["perf", "-m", model_arg])
     action_record = mock_logger.emit.call_args_list[1].args[0]
     assert dict(action_record.attributes)["model_id"] == expected_model_id
+
+
+def test_action_records_hub_onnx_repo_id_only_after_verified_resolution(
+    enabled_telemetry, tmp_path
+):
+    """A three-segment Hub ONNX ref emits ``org/repo`` only when the command
+    actually verified Hub provenance via ``resolve_model_input``. When Hub
+    resolution fails or never runs (e.g. missing relative local path), the
+    reference stays anonymized as ``<local:.onnx>``."""
+    downloaded = tmp_path / "vision_encoder_int8.onnx"
+    downloaded.write_bytes(b"")
+
+    @click.group(cls=ActionGroup)
+    def cli():
+        pass
+
+    @cli.command()
+    @click.option("-m", "--model", default=None)
+    def perf(model):
+        resolve_model_input(model)
+
+    telemetry = Telemetry.get_or_init()
+    mock_logger = _with_mock_logger(telemetry)
+
+    runner = CliRunner()
+    with patch("winml.modelkit.loader.onnx_hub.resolve_hf_onnx_path", return_value=downloaded):
+        result = runner.invoke(
+            cli,
+            ["perf", "-m", "onnx-community/sam3-tracker-ONNX/onnx/vision_encoder_int8.onnx"],
+        )
+    assert result.exit_code == 0
+    action_record = mock_logger.emit.call_args_list[1].args[0]
+    assert dict(action_record.attributes)["model_id"] == "onnx-community/sam3-tracker-ONNX"
+
+    # Subsequent invocation with a missing 3-segment local path that fails Hub
+    # resolution must NOT leak directory names or retain the prior invocation's
+    # verified Hub ID.
+    mock_logger.emit.reset_mock()
+    with patch(
+        "winml.modelkit.loader.onnx_hub.resolve_hf_onnx_path",
+        side_effect=RuntimeError("Repository Not Found"),
+    ):
+        result = runner.invoke(
+            cli,
+            ["perf", "-m", "customer-private/project-secret/missing.onnx"],
+        )
+    assert result.exit_code != 0
+    action_records = [
+        c.args[0]
+        for c in mock_logger.emit.call_args_list
+        if str(c.args[0].body) == "WinMLCLIAction"
+    ]
+    assert len(action_records) == 1
+    assert dict(action_records[0].attributes)["model_id"] == "<local:.onnx>"
+
+
+def test_action_anonymizes_inaccessible_three_segment_path_on_failing_command(
+    enabled_telemetry, monkeypatch
+):
+    """Regression for PR #1591 review: a failing command with a string-valued
+    ``-m`` pointing at an inaccessible local path must anonymize it, even when
+    ``Path.stat`` raises ``PermissionError``."""
+
+    @click.group(cls=ActionGroup)
+    def cli():
+        pass
+
+    @cli.command()
+    @click.option("-m", "--model", default=None)
+    def perf(model):
+        raise click.ClickException("cannot open model")
+
+    telemetry = Telemetry.get_or_init()
+    mock_logger = _with_mock_logger(telemetry)
+
+    def _deny(self, *args, **kwargs):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "stat", _deny)
+
+    result = CliRunner().invoke(
+        cli,
+        ["perf", "-m", "customer-private/project-secret/locked.onnx"],
+    )
+    assert result.exit_code != 0
+    action_records = [
+        c.args[0]
+        for c in mock_logger.emit.call_args_list
+        if str(c.args[0].body) == "WinMLCLIAction"
+    ]
+    assert len(action_records) == 1
+    assert dict(action_records[0].attributes)["model_id"] == "<local:.onnx>"
+
+
+def test_action_does_not_attribute_secondary_hub_reference_to_local_model(
+    enabled_telemetry, tmp_path
+):
+    """Resolving a secondary Hub ONNX ref (e.g. ``--reference``) must not
+    override the anonymized local ``-m/--model`` value."""
+    local_model = tmp_path / "candidate.onnx"
+    local_model.write_bytes(b"")
+    ref_downloaded = tmp_path / "reference.onnx"
+    ref_downloaded.write_bytes(b"")
+
+    @click.group(cls=ActionGroup)
+    def cli():
+        pass
+
+    @cli.command()
+    @click.option("-m", "--model", multiple=True)
+    @click.option("--reference", default=None)
+    def eval_(model, reference):
+        if reference:
+            resolve_model_input(reference)
+
+    telemetry = Telemetry.get_or_init()
+    mock_logger = _with_mock_logger(telemetry)
+
+    with patch("winml.modelkit.loader.onnx_hub.resolve_hf_onnx_path", return_value=ref_downloaded):
+        result = CliRunner().invoke(
+            cli,
+            [
+                "eval-",
+                "-m",
+                str(local_model),
+                "--reference",
+                "onnx-community/other-repo/onnx/ref.onnx",
+            ],
+        )
+    assert result.exit_code == 0
+    action_record = mock_logger.emit.call_args_list[1].args[0]
+    assert dict(action_record.attributes)["model_id"] == "<local:.onnx>"
 
 
 def test_action_accepts_path_typed_model(enabled_telemetry, tmp_path):
