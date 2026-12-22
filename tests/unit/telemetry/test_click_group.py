@@ -310,7 +310,10 @@ def test_subcommand_help_does_not_emit(enabled_telemetry):
     ("model_arg", "expected_model_id"),
     [
         ("microsoft/resnet-50", "microsoft/resnet-50"),
+        ("onnx-community/sam3-tracker-ONNX/onnx/model.onnx", "onnx-community/sam3-tracker-ONNX"),
         (r"C:\Users\alice\x.onnx", "<local:.onnx>"),
+        ("resnet_out/model.onnx", "<local:.onnx>"),
+        (r"C:\Users\alice\qwen3-0.6b-bundle", "<local:dir>"),
     ],
 )
 def test_action_records_scrubbed_model_id(enabled_telemetry, model_arg, expected_model_id):
