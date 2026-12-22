@@ -202,6 +202,31 @@ def test_format_exception_message_custom_cap_scrubs_pii_before_cap():
         # Two-segment id with a dot in the name segment is still an id, not a
         # file (the dot is part of the id, not a file extension).
         ("org/model.v2", "org/model.v2"),
+        ("Qwen/Qwen3-0.6B", "Qwen/Qwen3-0.6B"),
+        ("BAAI/bge-base-en-v1.5", "BAAI/bge-base-en-v1.5"),
+        # Unverified three-segment paths ending in .onnx must stay anonymized:
+        # a missing relative local path like ``customer-private/project-secret/missing.onnx``
+        # has the exact same shape as a Hub ONNX ref, so the raw scrubber never
+        # infers a Hub repo id without verified resolution provenance.
+        ("customer-private/project-secret/missing.onnx", "<local:.onnx>"),
+        ("org/repo/model.onnx", "<local:.onnx>"),
+        (
+            "onnx-community/sam3-tracker-ONNX/onnx/vision_encoder_int8.onnx",
+            "<local:.onnx>",
+        ),
+        ("org/repo/path/file.ONNX", "<local:.onnx>"),
+        # Local paths with 3+ segments ending in .onnx stay anonymized.
+        ("./org/repo/model.onnx", "<local:.onnx>"),
+        ("../org/repo/model.onnx", "<local:.onnx>"),
+        ("org/repo/../model.onnx", "<local:.onnx>"),
+        ("~/org/repo/model.onnx", "<local:.onnx>"),
+        (r"org\repo\model.onnx", "<local:.onnx>"),
+        # Non-existent two-segment relative model file paths must NOT be
+        # mistaken for HF repo ids.
+        ("resnet_out/model.onnx", "<local:.onnx>"),
+        ("out/model.ONNX", "<local:.onnx>"),
+        ("out/model.gguf", "<local:.gguf>"),
+        ("out/graph.mlir", "<local:.mlir>"),
         # Windows absolute path with .onnx file
         (r"C:\Users\alice\models\resnet50-int8.onnx", "<local:.onnx>"),
         # POSIX-style absolute path (defensive; leading slash)
@@ -210,13 +235,27 @@ def test_format_exception_message_custom_cap_scrubs_pii_before_cap():
         (r".\output\model.onnx", "<local:.onnx>"),
         # Directory-style reference (no extension) via backslash separator
         (r".\output\qwen3-bundle", "<local:dir>"),
+        # Directory names containing version dots must collapse to <local:dir>,
+        # never leaking fragments like <local:.6b-bundle> or <local:.6b-hf>.
+        (r".\output\qwen3-0.6b-bundle", "<local:dir>"),
+        (r"C:\Users\alice\qwen3-0.6b-openvino-npu", "<local:dir>"),
+        ("./qwen3-0.6b-hf", "<local:dir>"),
         # Single-segment name carrying a file extension is a local file ref,
         # not a Hub id (Hub ids don't carry file extensions).
         ("model.onnx", "<local:.onnx>"),
+        ("model.gguf", "<local:.gguf>"),
+        # Non-model extension on a local path must not leak arbitrary suffixes.
+        ("notes.customext", "<local:dir>"),
         # eval's `role=path` composite: the `=` makes it non-Hub, so the
         # `sub/model.onnx` fragment is never emitted verbatim. Regression for
         # PR #1108 review.
         ("encoder=sub/model.onnx", "<local:.onnx>"),
+        ("encoder=sub/dir/model.onnx", "<local:.onnx>"),
+        ("encoder=sub/qwen3-0.6b-bundle", "<local:dir>"),
+        # Malformed relative / null-byte inputs never crash and stay local.
+        ("foo\x00bar/model.onnx", "<local:.onnx>"),
+        # Drive-relative Windows path without slash.
+        ("C:model.onnx", "<local:.onnx>"),
         # Tuple (multiple=True) — first element classified
         (("microsoft/resnet-50", "other/model"), "microsoft/resnet-50"),
         (("model.onnx",), "<local:.onnx>"),
@@ -247,3 +286,49 @@ def test_scrub_model_ref_org_name_that_exists_is_local(tmp_path, monkeypatch):
     (d / "name").mkdir()
     monkeypatch.chdir(tmp_path)
     assert _scrub_model_ref("org/name") == "<local:dir>"
+
+
+def test_scrub_model_ref_existing_dotted_dir_is_local_dir(tmp_path, monkeypatch):
+    """An existing directory whose name contains a dot (e.g. ``qwen3-0.6b-bundle``
+    or even ``foo.onnx`` as a directory) must emit ``<local:dir>``, never a
+    suffix fragment."""
+    bundle = tmp_path / "qwen3-0.6b-bundle"
+    bundle.mkdir()
+    onnx_dir = tmp_path / "dir.onnx"
+    onnx_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    assert _scrub_model_ref("qwen3-0.6b-bundle") == "<local:dir>"
+    assert _scrub_model_ref(str(bundle)) == "<local:dir>"
+    assert _scrub_model_ref(str(onnx_dir)) == "<local:dir>"
+
+
+def test_scrub_model_ref_existing_file_with_unknown_ext_is_local_file(tmp_path, monkeypatch):
+    """An existing file whose extension is outside the known model allowlist
+    emits ``<local:file>`` so arbitrary suffixes never leak."""
+    f = tmp_path / "secret.myext"
+    f.write_text("x")
+    monkeypatch.chdir(tmp_path)
+    assert _scrub_model_ref("secret.myext") == "<local:file>"
+
+
+def test_scrub_model_ref_existing_three_segment_onnx_is_local(tmp_path, monkeypatch):
+    """If a 3-segment ``org/repo/model.onnx`` exists on disk, treat it as
+    local rather than emitting ``org/repo`` as a Hub ID."""
+    f = tmp_path / "org" / "repo" / "model.onnx"
+    f.parent.mkdir(parents=True)
+    f.write_text("x")
+    monkeypatch.chdir(tmp_path)
+    assert _scrub_model_ref("org/repo/model.onnx") == "<local:.onnx>"
+
+
+def test_scrub_model_ref_stat_permission_error_fails_closed(monkeypatch):
+    """A permission / stat error on a local path must fail closed to a local
+    marker, never fall through and leak directory names as a Hub ID."""
+    from pathlib import Path
+
+    def _deny(self, *args, **kwargs):
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(Path, "stat", _deny)
+    assert _scrub_model_ref("customer-private/project-secret/locked.onnx") == "<local:.onnx>"
+    assert _scrub_model_ref("customer-private/project-secret") == "<local:dir>"
