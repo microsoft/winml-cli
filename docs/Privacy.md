@@ -89,7 +89,11 @@ Enable telemetry? [Y/n]
 
 The default is `Y` (telemetry enabled) — pressing Enter accepts. Your
 answer is persisted to `%USERPROFILE%\.winml\config.json` under
-`telemetry.consent` and the prompt is not shown again.
+`telemetry.consent` alongside the WinML CLI version (`telemetry.cli_version`).
+When telemetry is enabled, the prompt is not shown again unless the privacy
+notice scope changes. When telemetry is disabled, the prompt is shown again
+after a major or minor CLI upgrade (e.g., `0.5.x` to `0.6.0` or `1.0.0`), not
+on patch updates (`0.5.0` to `0.5.1`).
 
 ### Changing your decision
 
@@ -98,14 +102,15 @@ Edit `%USERPROFILE%\.winml\config.json` directly:
 ```json
 {
   "telemetry": {
-    "consent": "disabled"
+    "consent": "disabled",
+    "cli_version": "0.5.0"
   }
 }
 ```
 
 | Goal | Edit |
 |---|---|
-| Opt out | Set `telemetry.consent` to `"disabled"`. |
+| Opt out | Set `telemetry.consent` to `"disabled"` (keep `telemetry.cli_version` at the current version to avoid an immediate re-prompt). |
 | Opt in | Set `telemetry.consent` to `"enabled"`. |
 | Re-show the prompt on next run | Delete the file, or remove the `telemetry.consent` field. |
 

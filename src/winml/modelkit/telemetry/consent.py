@@ -79,6 +79,49 @@ def _is_ci_environment() -> bool:
     return any(os.environ.get(v) for v in _CI_ENV_VARS)
 
 
+def _current_cli_version() -> str:
+    """Return the installed WinML CLI version string."""
+    from .. import __version__
+
+    return __version__
+
+
+def _parse_major_minor(value: object) -> tuple[int, int, int] | None:
+    """Parse a PEP 440 version string into ``(epoch, major, minor)``.
+
+    Returns ``None`` for non-strings or invalid version strings.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        parsed = Version(value)
+    except InvalidVersion:
+        return None
+    return (parsed.epoch, parsed.major, parsed.minor)
+
+
+def _is_disabled_cli_version_outdated(stored_cli_version: object) -> bool:
+    """Return True when a stored ``disabled`` record should be re-prompted.
+
+    Re-prompts when the running CLI is a newer major/minor release than
+    *stored_cli_version* (e.g. ``0.5.0 -> 0.6.0`` or ``0.5.0 -> 1.0.0``),
+    or when *stored_cli_version* is missing/malformed (so pre-existing
+    opted-out configs are re-prompted once on upgrade). Patch releases
+    (``0.5.0 -> 0.5.1``) and downgrades (``0.6.0 -> 0.5.0``) do not
+    trigger a re-prompt. Fails safe (returns False) if the running CLI
+    version itself cannot be parsed.
+    """
+    current = _parse_major_minor(_current_cli_version())
+    if current is None:
+        return False
+    stored = _parse_major_minor(stored_cli_version)
+    if stored is None:
+        return True
+    return stored < current
+
+
 def _load_config() -> dict:
     """Read the full config.json. Return ``{}`` if missing or unreadable."""
     if _CONFIG_PATH is None:
@@ -99,12 +142,14 @@ def _load_config() -> dict:
 def _read_stored_consent() -> Consent | None:
     """Return the stored consent value, or ``None`` if not recorded.
 
-    ``None`` is returned for missing / malformed / unknown values, or
-    when the stored ``consent_version`` is strictly older than the
-    current ``_CONSENT_VERSION`` (triggers a re-prompt after a notice
-    update). Records without a ``consent_version`` field are grandfathered
-    as the current version so introducing the field doesn't re-prompt
-    existing users.
+    ``None`` is returned for missing / malformed / unknown values, when
+    the stored ``consent_version`` is strictly older than the current
+    ``_CONSENT_VERSION`` (triggers a re-prompt after a notice update), or
+    when consent is ``"disabled"`` and the CLI has upgraded to a newer
+    major/minor version (or ``cli_version`` is absent/malformed). Records
+    without a ``consent_version`` field are grandfathered as the current
+    notice version so introducing ``consent_version`` doesn't re-prompt
+    existing ``enabled`` users.
     """
     data = _load_config()
     tele = data.get("telemetry")
@@ -121,6 +166,8 @@ def _read_stored_consent() -> Consent | None:
         and not isinstance(stored_version, bool)
         and stored_version < _CONSENT_VERSION
     ):
+        return None
+    if value == "disabled" and _is_disabled_cli_version_outdated(tele.get("cli_version")):
         return None
     # value was validated against ("enabled", "disabled") above, but it comes
     # from an untyped JSON dict so mypy still sees it as Any.
@@ -141,6 +188,7 @@ def _write_stored_consent(value: Consent) -> None:
         tele = {}
     tele["consent"] = value
     tele["consent_version"] = _CONSENT_VERSION
+    tele["cli_version"] = _current_cli_version()
     data["telemetry"] = tele
 
     _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
