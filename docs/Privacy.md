@@ -36,6 +36,7 @@ Sent once per command completion.
 |---|---|
 | `invoked_from` | `Script` or `Interactive`, based on whether stdin is a TTY. |
 | `action_name` | Click subcommand name (e.g., `build`, `analyze`). |
+| `model_id` | Public Hugging Face model ID (e.g., `microsoft/resnet-50`) when the command specifies one; local paths are anonymized to `<local:.onnx>`, `<local:dir>`, or `<local:file>` with no path or filename fragments. |
 | `device` | Target device type, if the subcommand accepts `--device` (e.g., `NPU`, `GPU`). |
 | `ep` | Execution provider, if the subcommand accepts `--ep` (e.g., `QNNExecutionProvider`). |
 | `duration_ms` | Wall-clock execution time in milliseconds. |

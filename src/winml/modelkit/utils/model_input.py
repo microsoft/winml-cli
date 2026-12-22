@@ -222,6 +222,10 @@ def resolve_model_input(
     from ..loader.onnx_hub import resolve_hf_onnx_path
 
     local = resolve_hf_onnx_path(value, revision=revision, cache_dir=cache_dir, token=token)
+    if mi.hf_id:
+        from ..telemetry import record_verified_hub_model_id
+
+        record_verified_hub_model_id(value, mi.hf_id)
     return replace(mi, local_path=str(local))
 
 
