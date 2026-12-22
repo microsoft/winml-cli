@@ -3201,7 +3201,11 @@ ID) — no per-event payload.</p>
 </tr>
 <tr>
 <td><code>success</code></td>
-<td>Whether the command completed without raising.</td>
+<td>Whether the command completed without failing (includes non-fatal results such as partial support in <code>analyze</code>).</td>
+</tr>
+<tr>
+<td><code>outcome</code></td>
+<td>Command result classification: <code>success</code>, <code>partial_support</code>, or <code>failure</code>.</td>
 </tr>
 </tbody>
 </table>
