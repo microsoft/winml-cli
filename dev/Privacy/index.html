@@ -3188,6 +3188,10 @@ ID) — no per-event payload.</p>
 <td>Click subcommand name (e.g., <code>build</code>, <code>analyze</code>).</td>
 </tr>
 <tr>
+<td><code>model_id</code></td>
+<td>Public Hugging Face model ID (e.g., <code>microsoft/resnet-50</code>) when the command specifies one; local paths are anonymized to <code>&lt;local:.onnx&gt;</code>, <code>&lt;local:dir&gt;</code>, or <code>&lt;local:file&gt;</code> with no path or filename fragments.</td>
+</tr>
+<tr>
 <td><code>device</code></td>
 <td>Target device type, if the subcommand accepts <code>--device</code> (e.g., <code>NPU</code>, <code>GPU</code>).</td>
 </tr>
