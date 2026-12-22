@@ -47,6 +47,7 @@ jobs:
               tests/unit/test_pytorch_warning_suppression.py tests/unit/test_uv_lock.py
               tests/unit/test_warnings_configure.py
               skills/adding-model-support/tests skills/auto-optimize/tests
+              skills/llm-speed-bench/tests
 
     name: test (${{ matrix.group }})
 
