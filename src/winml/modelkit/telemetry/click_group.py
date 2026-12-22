@@ -29,7 +29,8 @@ from typing import Any
 
 import click
 
-from .telemetry import Telemetry
+from ..utils import PartialSupportError
+from .telemetry import ActionOutcome, Telemetry
 from .utils import _scrub_model_ref
 
 
@@ -75,8 +76,15 @@ def _instrument(cmd: click.Command) -> click.Command:
 
         start = time.perf_counter()
         success = True
+        outcome: ActionOutcome = "success"
         try:
             return original_invoke(ctx)
+        except PartialSupportError:
+            # Valid non-fatal negative result (e.g. analyze found unsupported
+            # operators and exits with code 1). Not a command failure, and not
+            # a WinMLCLIError; report separately via outcome="partial_support".
+            outcome = "partial_support"
+            raise
         except SystemExit as exc:
             # SystemExit inherits from BaseException, not Exception, so
             # `sys.exit(1)` would otherwise slip past the Exception
@@ -85,6 +93,7 @@ def _instrument(cmd: click.Command) -> click.Command:
             # exception — the command exited intentionally.
             if exc.code not in (None, 0):
                 success = False
+                outcome = "failure"
             raise
         except click.exceptions.Exit as exc:
             # ``ctx.exit(N)`` raises this; it inherits from RuntimeError
@@ -94,9 +103,11 @@ def _instrument(cmd: click.Command) -> click.Command:
             # success reflects the exit code, no log_error.
             if exc.exit_code != 0:
                 success = False
+                outcome = "failure"
             raise
         except Exception as exc:
             success = False
+            outcome = "failure"
             telemetry.log_error(exc)
             raise
         finally:
@@ -115,6 +126,7 @@ def _instrument(cmd: click.Command) -> click.Command:
                 ep=_param(ctx, "ep"),
                 duration_ms=duration_ms,
                 success=success,
+                outcome=outcome,
             )
 
     # Intentional per-instance monkeypatch to wrap this command's invoke().
