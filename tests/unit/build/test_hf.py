@@ -379,6 +379,20 @@ class TestBuildHfModel:
         m_load.assert_called_once()
         assert m_load.call_args.kwargs["model_class"] == "AutoModelForImageClassification"
 
+    def test_pretrained_load_threads_user_script(self, sample_config) -> None:
+        """Pretrained load path forwards ``loader.user_script`` to load_hf_model."""
+        from winml.modelkit.build.hf import _load_model
+
+        sample_config.loader.user_script = "custom_loader.py"
+        sample_config.loader.trust_remote_code = True
+        with patch("winml.modelkit.loader.load_hf_model") as m_load:
+            m_load.return_value = (MagicMock(), MagicMock(), "object-detection")
+            _load_model(sample_config, "test-model", trust_remote_code=False)
+
+        m_load.assert_called_once()
+        assert m_load.call_args.kwargs["user_script"] == "custom_loader.py"
+        assert m_load.call_args.kwargs["trust_remote_code"] is True
+
     def test_pretrained_load_threads_attention_compatibility(self, sample_config) -> None:
         """Attention compatibility is selected before model construction."""
         from winml.modelkit.build.hf import _load_model

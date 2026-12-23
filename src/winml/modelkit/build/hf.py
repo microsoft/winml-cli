@@ -431,6 +431,7 @@ def _load_model(
             model_name_or_path=model_id,
             task=task,
             model_class=config.loader.model_class,
+            user_script=config.loader.user_script,
             trust_remote_code=effective_trust,
             hf_config=hf_config,
             model_type=model_type,

@@ -227,11 +227,19 @@ def load_hf_model(
     if hf_config is None:
         from ._autoconfig import load_hf_config
 
-        hf_config = load_hf_config(
-            AutoConfig,
-            model_name_or_path,
-            trust_remote_code=trust_remote_code,
-        )
+        try:
+            hf_config = load_hf_config(
+                AutoConfig,
+                model_name_or_path,
+                trust_remote_code=trust_remote_code,
+            )
+        except OSError:
+            if user_script is None:
+                raise
+            from transformers import PretrainedConfig
+
+            hf_config = PretrainedConfig(_name_or_path=model_name_or_path)
+            hf_config._winml_generic_fallback = True
 
     # Explicit model_type override: thread the requested build variant (e.g.
     # "qwen3_transformer_only") into task resolution WITHOUT mutating the
@@ -259,8 +267,15 @@ def load_hf_model(
         assert model_class is not None
         resolved_class = _load_class_from_script(user_script, model_class)
         logger.info("Using custom model class from script: %s", model_class)
-        # Surfaced modality-aware task (consistent with the non-script branch).
-        task = resolve_task(hf_config, task=task, model_type_override=model_type_override).task
+        if getattr(hf_config, "_winml_generic_fallback", False) is True:
+            if task is None:
+                raise ValueError(
+                    f"Cannot infer task for '{model_name_or_path}' without a "
+                    "Transformers config. Specify --task or loader.task in config."
+                )
+        else:
+            # Surfaced modality-aware task (consistent with the non-script branch).
+            task = resolve_task(hf_config, task=task, model_type_override=model_type_override).task
     else:
         try:
             resolution = resolve_task(
