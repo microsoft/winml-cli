@@ -209,20 +209,28 @@ def _write_stored_consent(value: Consent) -> None:
         raise
 
 
-def _prompt_for_consent() -> Consent:
-    """Show the first-run prompt and return the user's decision.
+def _prompt_for_consent() -> Consent | None:
+    r"""Show the consent prompt and return the user's decision, or ``None`` on EOF/error.
 
-    Default on empty / unknown input is ``'enabled'`` (accept-by-default).
-    Only an explicit ``n`` / ``no`` declines.
+    Default on an explicit blank line (``"\n"``) or unknown input is
+    ``'enabled'`` (accept-by-default). An explicit ``n`` / ``no`` declines.
+    EOF (``readline() == ""``) or I/O failure returns ``None`` so callers
+    fail closed to ``'disabled'`` without persisting an unanswered prompt.
     """
     try:
         sys.stdout.write(_PROMPT_TEXT)
         sys.stdout.flush()
-        answer = sys.stdin.readline().strip().lower()
+        raw = sys.stdin.readline()
     except (OSError, EOFError):
-        # If we can't read the answer, fall back to disabled - silent
-        # environments must not default to emission.
-        return "disabled"
+        # If we can't read the answer, fail closed - silent environments
+        # must not default to emission.
+        return None
+    if raw == "":
+        # readline() returns "" on EOF without raising EOFError. Distinguish
+        # EOF from pressing Enter ("\n" / "\r\n") so an unanswered prompt
+        # never flips an opted-out user to enabled.
+        return None
+    answer = raw.strip().lower()
     if answer in ("n", "no"):
         return "disabled"
     return "enabled"
@@ -236,9 +244,11 @@ def resolve_consent() -> Consent:
     1. CI environment -> ``disabled`` (does not touch stored state)
     2. Non-TTY stdin  -> ``disabled`` (does not touch stored state)
     3. Stored decision -> honored
-    4. Interactive prompt -> asks user, persists answer
+    4. Interactive prompt -> asks user, persists answer (EOF/I/O error
+       fails closed to ``disabled`` without modifying stored state)
 
-    Accept-by-default applies **only** to step 4. Steps 1 and 2 fail
+    Accept-by-default applies **only** to step 4 when the user submits a
+    line (e.g. pressing Enter). Steps 1, 2, and EOF/error in step 4 fail
     closed - silent environments never default to emission even though
     interactive users see an accept-by-default prompt.
 
@@ -257,6 +267,8 @@ def resolve_consent() -> Consent:
         return stored
 
     answer = _prompt_for_consent()
+    if answer is None:
+        return "disabled"
     try:
         _write_stored_consent(answer)
     except Exception:

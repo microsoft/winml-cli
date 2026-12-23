@@ -303,6 +303,26 @@ def test_prompt_garbage_input_defaults_to_enabled(monkeypatch):
     assert consent._prompt_for_consent() == "enabled"
 
 
+def test_prompt_eof_returns_none(monkeypatch):
+    """EOF (``readline() == ""``) must be distinguished from pressing Enter
+    (``"\\n"``) and fail closed rather than defaulting to enabled."""
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    assert consent._prompt_for_consent() is None
+
+
+def test_prompt_oserror_returns_none(monkeypatch):
+    class _BrokenStdin:
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self) -> str:
+            raise OSError("stdin closed")
+
+    monkeypatch.setattr("sys.stdin", _BrokenStdin())
+    assert consent._prompt_for_consent() is None
+
+
 # --- resolve_consent -----------------------------------------------------
 
 
@@ -443,3 +463,48 @@ def test_resolve_consent_ci_does_not_reprompt_or_touch_config_on_upgrade(
 
     assert consent.resolve_consent() == "disabled"
     assert json.loads(isolated_config.read_text()) == original
+
+
+@pytest.mark.parametrize(
+    "stored_telemetry",
+    [
+        # Upgraded disabled record (0.5.0 -> 0.6.0)
+        {
+            "consent": "disabled",
+            "consent_version": consent._CONSENT_VERSION,
+            "cli_version": "0.5.0",
+        },
+        # Legacy disabled record without cli_version
+        {
+            "consent": "disabled",
+            "consent_version": consent._CONSENT_VERSION,
+        },
+    ],
+)
+def test_resolve_consent_eof_on_upgrade_prompt_preserves_disabled_consent(
+    clean_env, isolated_config, monkeypatch, stored_telemetry
+):
+    """Regression for PR #1592 review: if stdin hits EOF during the upgrade
+    re-prompt, an opted-out user must stay disabled and their stored config
+    must not be flipped to enabled."""
+    original = {"telemetry": stored_telemetry}
+    isolated_config.parent.mkdir(parents=True, exist_ok=True)
+    isolated_config.write_text(json.dumps(original))
+    monkeypatch.setattr(consent, "_current_cli_version", lambda: "0.6.0")
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    assert consent.resolve_consent() == "disabled"
+    assert json.loads(isolated_config.read_text()) == original
+
+
+def test_resolve_consent_first_run_eof_fails_closed_without_writing_config(
+    clean_env, isolated_config, monkeypatch
+):
+    """First run receiving EOF on a TTY-like stdin must fail closed to disabled
+    and leave config.json untouched so the user is prompted on the next real run."""
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    assert consent.resolve_consent() == "disabled"
+    assert not isolated_config.exists()
