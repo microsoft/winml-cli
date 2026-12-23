@@ -88,16 +88,15 @@ class CGCExporter:
     ) -> CGCExportResult:
         """Export PyTorch to CGC without exposing the intermediate representation."""
         if _supports_compile_torch():
-            return self.export_pytorch_direct(
+            direct = self._try_export_pytorch_direct(
                 model=model,
                 output_path=output_path,
                 export_config=export_config,
-                model_id=model_id,
                 task=task,
-                verbose=verbose,
                 enable_reporting=enable_reporting,
-                **onnx_kwargs,
             )
+            if direct is not None:
+                return direct
 
         from .. import export_pytorch as export_onnx
 
@@ -126,19 +125,16 @@ class CGCExporter:
                 self._publish_onnx_reports(intermediate_path, output_path)
         return replace(result, export_stats=export_stats)
 
-    def export_pytorch_direct(
+    def _try_export_pytorch_direct(
         self,
         *,
         model: nn.Module,
         output_path: str | Path,
         export_config: WinMLExportConfig,
-        model_id: str,
         task: str | None,
-        verbose: bool,
         enable_reporting: bool,
-        **onnx_kwargs: Any,
-    ) -> CGCExportResult:
-        """Compile a PyTorch model directly to CGC Input IR with Foundry FX."""
+    ) -> CGCExportResult | None:
+        """Return None when the model needs constant arguments supplied by HTP."""
         from contextlib import ExitStack
 
         import _foundry
@@ -146,15 +142,6 @@ class CGCExporter:
         from torch.utils._pytree import tree_leaves
 
         from .foundry import find_foundry_toolbox
-
-        if enable_reporting:
-            self.console.print(
-                "[yellow]Warning:[/yellow] Direct PyTorch to CGIR export does not support "
-                "HTP reports. Continuing without a report."
-            )
-
-        _foundry.load_library(find_foundry_toolbox())
-        compile_torch = import_module("_foundry.fx").compile_torch
 
         if export_config.dynamic_axes and export_config.input_tensors:
             sizes = {"batch_size": 1, **_parse_freeze_dims(self.options.freeze_dims)}
@@ -176,7 +163,17 @@ class CGCExporter:
         inputs = export_config.generate_dummy_inputs()
         model.eval()
         with torch.no_grad():
-            outputs = model(**inputs)
+            try:
+                outputs = model(**inputs)
+            except (TypeError, ValueError):
+                # Constructing an Optimum patcher can change model configuration.
+                # Only consult it when the unpatched forward fails.
+                from ..htp import HTPExporter
+
+                patcher = HTPExporter._get_optimum_patcher(model, task)
+                if getattr(patcher, "model_kwargs", {}).keys() - inputs.keys():
+                    return None
+                raise
         count = sum(isinstance(value, torch.Tensor) for value in tree_leaves(outputs))
         names = export_config.get_output_names()
         if len(names) != count and isinstance(outputs, dict):
@@ -185,6 +182,15 @@ class CGCExporter:
             names = [f"output_{index}" for index in range(count)]
         result = CGCExportResult(input_names=tuple(inputs), output_names=tuple(names))
         del outputs
+
+        if enable_reporting:
+            self.console.print(
+                "[yellow]Warning:[/yellow] Direct PyTorch to CGIR export does not support "
+                "HTP reports. Continuing without a report."
+            )
+
+        _foundry.load_library(find_foundry_toolbox())
+        compile_torch = import_module("_foundry.fx").compile_torch
 
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)

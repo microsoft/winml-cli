@@ -179,6 +179,44 @@ def test_pytorch_export_hides_onnx_intermediate(tmp_path: Path) -> None:
     assert not intermediate_paths[0].parent.exists()
 
 
+def test_pytorch_export_preserves_required_patcher_arguments(tmp_path, monkeypatch):
+    from transformers import VitPoseBackboneConfig, VitPoseConfig, VitPoseForPoseEstimation
+
+    backbone = VitPoseBackboneConfig(
+        image_size=[64, 48],
+        hidden_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_experts=2,
+        part_features=8,
+    )
+    model = VitPoseForPoseEstimation(VitPoseConfig(backbone_config=backbone))
+    config = WinMLExportConfig(
+        input_names_=["pixel_values"], input_shape_=(1, backbone.num_channels, *backbone.image_size)
+    )
+    exporter = CGCExporter(CGCOptions())
+    monkeypatch.setattr("winml.modelkit.export.cgc.exporter._supports_compile_torch", lambda: True)
+    with (
+        patch("winml.modelkit.export.export_pytorch") as export_onnx,
+        patch.object(
+            exporter, "export_onnx", return_value=CGCExportResult(input_names=(), output_names=())
+        ) as convert,
+    ):
+        exporter.export_pytorch(
+            model=model,
+            output_path=tmp_path / "pose.mlir",
+            export_config=config,
+            model_id="local",
+            task="keypoint-detection",
+            verbose=False,
+            enable_reporting=False,
+        )
+
+    export_onnx.assert_called_once()
+    assert export_onnx.call_args.kwargs["model"] is model
+    convert.assert_called_once()
+
+
 @pytest.mark.parametrize("external", [False, True])
 def test_direct_export_stages_weights_in_both_modes(tmp_path, monkeypatch, foundry_api, external):
     import torch
