@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import tempfile
 import time
 from dataclasses import dataclass, replace
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -46,6 +48,21 @@ class CGCExportResult:
     export_stats: dict[str, Any] | None = None
 
 
+def _supports_compile_torch() -> bool:
+    try:
+        fx = import_module("_foundry.fx")
+    except ModuleNotFoundError as e:
+        if e.name not in {"_foundry", "_foundry.fx"}:
+            raise
+        return False
+
+    compile_torch = getattr(fx, "compile_torch", None)
+    required = {"example_kwargs", "serialization_format", "weights_path", "options"}
+    return callable(compile_torch) and required.issubset(
+        inspect.signature(compile_torch).parameters
+    )
+
+
 class CGCExporter:
     """Generate standalone CGC Input IR."""
 
@@ -70,6 +87,17 @@ class CGCExporter:
         **onnx_kwargs: Any,
     ) -> CGCExportResult:
         """Export PyTorch to CGC without exposing the intermediate representation."""
+        if _supports_compile_torch():
+            direct = self._try_export_pytorch_direct(
+                model=model,
+                output_path=output_path,
+                export_config=export_config,
+                task=task,
+                enable_reporting=enable_reporting,
+            )
+            if direct is not None:
+                return direct
+
         from .. import export_pytorch as export_onnx
 
         output_path = Path(output_path)
@@ -96,6 +124,122 @@ class CGCExporter:
             if enable_reporting:
                 self._publish_onnx_reports(intermediate_path, output_path)
         return replace(result, export_stats=export_stats)
+
+    def _try_export_pytorch_direct(
+        self,
+        *,
+        model: nn.Module,
+        output_path: str | Path,
+        export_config: WinMLExportConfig,
+        task: str | None,
+        enable_reporting: bool,
+    ) -> CGCExportResult | None:
+        """Return None when the model needs constant arguments supplied by HTP."""
+        from contextlib import ExitStack
+
+        import _foundry
+        import torch
+        from torch.utils._pytree import tree_leaves
+
+        from .foundry import find_foundry_toolbox
+
+        if export_config.dynamic_axes and export_config.input_tensors:
+            sizes = {"batch_size": 1, **_parse_freeze_dims(self.options.freeze_dims)}
+            specs = []
+            for spec in export_config.input_tensors:
+                shape = list(spec.shape or ())
+                for axis, name in export_config.dynamic_axes.get(spec.name or "", {}).items():
+                    if axis >= len(shape):
+                        raise ValueError(f"Invalid axis {axis} for input {spec.name!r}.")
+                    if name not in sizes:
+                        raise ValueError(
+                            f"Unresolved dimension {name!r} for input {spec.name!r}. "
+                            f"Provide --cgc-options freeze-dims={name}=<size>."
+                        )
+                    shape[axis] = sizes[name]
+                specs.append(replace(spec, shape=tuple(shape)))
+            export_config = replace(export_config, input_tensors=specs, dynamic_axes=None)
+
+        inputs = export_config.generate_dummy_inputs()
+        model.eval()
+        with torch.no_grad():
+            try:
+                outputs = model(**inputs)
+            except (TypeError, ValueError):
+                # Constructing an Optimum patcher can change model configuration.
+                # Only consult it when the unpatched forward fails.
+                from ..htp import HTPExporter
+
+                patcher = HTPExporter._get_optimum_patcher(model, task)
+                if getattr(patcher, "model_kwargs", {}).keys() - inputs.keys():
+                    return None
+                raise
+        count = sum(isinstance(value, torch.Tensor) for value in tree_leaves(outputs))
+        names = export_config.get_output_names()
+        if len(names) != count and isinstance(outputs, dict):
+            names = [str(k) for k, v in outputs.items() if isinstance(v, torch.Tensor)]
+        if len(names) != count:
+            names = [f"output_{index}" for index in range(count)]
+        result = CGCExportResult(input_names=tuple(inputs), output_names=tuple(names))
+        del outputs
+
+        if enable_reporting:
+            self.console.print(
+                "[yellow]Warning:[/yellow] Direct PyTorch to CGIR export does not support "
+                "HTP reports. Continuing without a report."
+            )
+
+        _foundry.load_library(find_foundry_toolbox())
+        compile_torch = import_module("_foundry.fx").compile_torch
+
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix=f".{output_path.name}.", dir=output_path.parent
+        ) as temporary:
+            staging_dir = Path(temporary)
+            staged_output = staging_dir / output_path.name
+            artifacts = self.output_artifacts(staged_output)
+            # IX reads staged Safetensors back as embedded resources unless lazy loading is on.
+            weights_path = (
+                artifacts[1]
+                if self.options.external_weights
+                else staging_dir / f"{output_path.name}.safetensors"
+            )
+            serialized: bytes = compile_torch(
+                model,
+                example_kwargs=inputs,
+                options=_foundry.CompileOptions(
+                    target=_foundry.Target.DXCGC,
+                    enable_lazy_external_data=self.options.external_weights,
+                ),
+                weights_path=weights_path,
+                serialization_format=_foundry.SerializationFormat.TEXT,
+            )
+            try:
+                ir = serialized.decode("utf-8")
+            except UnicodeDecodeError as e:
+                raise RuntimeError("FoundryToolbox returned non-UTF-8 CGC textual MLIR") from e
+            if not ir.strip():
+                raise RuntimeError("FoundryToolbox returned empty CGC textual MLIR")
+            if "cgc." not in ir.lower() and "#cgc" not in ir.lower():
+                raise RuntimeError("FoundryToolbox output does not contain the CGC dialect")
+            staged_output.write_text(ir, encoding="utf-8", newline="\n")
+            self._write_io_metadata(result, staged_output)
+
+            with ExitStack() as rollback:
+                for staged in (*artifacts[1:], staged_output):
+                    destination = output_path.parent / staged.name
+                    if destination.exists() and not destination.is_file():
+                        raise ValueError(f"Output artifact exists but is not a file: {destination}")
+                    if destination.exists() or destination.is_symlink():
+                        backup = staging_dir / f"{staged.name}.bak"
+                        destination.replace(backup)
+                        rollback.callback(backup.replace, destination)
+                    staged.replace(destination)
+                    rollback.callback(destination.unlink, missing_ok=True)
+                rollback.pop_all()
+        return result
 
     def export_onnx(
         self,
