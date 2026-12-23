@@ -25,7 +25,7 @@ Note:
     See docs/design/loader/hf.md for design details.
 """
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ._autoconfig import load_hf_config
 from .config import WinMLLoaderConfig, resolve_loader_config
@@ -48,6 +48,10 @@ from .task import (
     resolve_optimum_library,
     to_optimum_task,
 )
+
+
+if TYPE_CHECKING:
+    from .hf import load_hf_model
 
 
 __all__ = [
