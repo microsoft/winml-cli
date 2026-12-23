@@ -79,6 +79,49 @@ def _is_ci_environment() -> bool:
     return any(os.environ.get(v) for v in _CI_ENV_VARS)
 
 
+def _current_cli_version() -> str:
+    """Return the installed WinML CLI version string."""
+    from .. import __version__
+
+    return __version__
+
+
+def _parse_major_minor(value: object) -> tuple[int, int, int] | None:
+    """Parse a PEP 440 version string into ``(epoch, major, minor)``.
+
+    Returns ``None`` for non-strings or invalid version strings.
+    """
+    if not isinstance(value, str) or not value:
+        return None
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        parsed = Version(value)
+    except InvalidVersion:
+        return None
+    return (parsed.epoch, parsed.major, parsed.minor)
+
+
+def _is_disabled_cli_version_outdated(stored_cli_version: object) -> bool:
+    """Return True when a stored ``disabled`` record should be re-prompted.
+
+    Re-prompts when the running CLI is a newer major/minor release than
+    *stored_cli_version* (e.g. ``0.5.0 -> 0.6.0`` or ``0.5.0 -> 1.0.0``),
+    or when *stored_cli_version* is missing/malformed (so pre-existing
+    opted-out configs are re-prompted once on upgrade). Patch releases
+    (``0.5.0 -> 0.5.1``) and downgrades (``0.6.0 -> 0.5.0``) do not
+    trigger a re-prompt. Fails safe (returns False) if the running CLI
+    version itself cannot be parsed.
+    """
+    current = _parse_major_minor(_current_cli_version())
+    if current is None:
+        return False
+    stored = _parse_major_minor(stored_cli_version)
+    if stored is None:
+        return True
+    return stored < current
+
+
 def _load_config() -> dict:
     """Read the full config.json. Return ``{}`` if missing or unreadable."""
     if _CONFIG_PATH is None:
@@ -99,12 +142,14 @@ def _load_config() -> dict:
 def _read_stored_consent() -> Consent | None:
     """Return the stored consent value, or ``None`` if not recorded.
 
-    ``None`` is returned for missing / malformed / unknown values, or
-    when the stored ``consent_version`` is strictly older than the
-    current ``_CONSENT_VERSION`` (triggers a re-prompt after a notice
-    update). Records without a ``consent_version`` field are grandfathered
-    as the current version so introducing the field doesn't re-prompt
-    existing users.
+    ``None`` is returned for missing / malformed / unknown values, when
+    the stored ``consent_version`` is strictly older than the current
+    ``_CONSENT_VERSION`` (triggers a re-prompt after a notice update), or
+    when consent is ``"disabled"`` and the CLI has upgraded to a newer
+    major/minor version (or ``cli_version`` is absent/malformed). Records
+    without a ``consent_version`` field are grandfathered as the current
+    notice version so introducing ``consent_version`` doesn't re-prompt
+    existing ``enabled`` users.
     """
     data = _load_config()
     tele = data.get("telemetry")
@@ -121,6 +166,8 @@ def _read_stored_consent() -> Consent | None:
         and not isinstance(stored_version, bool)
         and stored_version < _CONSENT_VERSION
     ):
+        return None
+    if value == "disabled" and _is_disabled_cli_version_outdated(tele.get("cli_version")):
         return None
     # value was validated against ("enabled", "disabled") above, but it comes
     # from an untyped JSON dict so mypy still sees it as Any.
@@ -141,6 +188,7 @@ def _write_stored_consent(value: Consent) -> None:
         tele = {}
     tele["consent"] = value
     tele["consent_version"] = _CONSENT_VERSION
+    tele["cli_version"] = _current_cli_version()
     data["telemetry"] = tele
 
     _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -161,20 +209,28 @@ def _write_stored_consent(value: Consent) -> None:
         raise
 
 
-def _prompt_for_consent() -> Consent:
-    """Show the first-run prompt and return the user's decision.
+def _prompt_for_consent() -> Consent | None:
+    r"""Show the consent prompt and return the user's decision, or ``None`` on EOF/error.
 
-    Default on empty / unknown input is ``'enabled'`` (accept-by-default).
-    Only an explicit ``n`` / ``no`` declines.
+    Default on an explicit blank line (``"\n"``) or unknown input is
+    ``'enabled'`` (accept-by-default). An explicit ``n`` / ``no`` declines.
+    EOF (``readline() == ""``) or I/O failure returns ``None`` so callers
+    fail closed to ``'disabled'`` without persisting an unanswered prompt.
     """
     try:
         sys.stdout.write(_PROMPT_TEXT)
         sys.stdout.flush()
-        answer = sys.stdin.readline().strip().lower()
+        raw = sys.stdin.readline()
     except (OSError, EOFError):
-        # If we can't read the answer, fall back to disabled - silent
-        # environments must not default to emission.
-        return "disabled"
+        # If we can't read the answer, fail closed - silent environments
+        # must not default to emission.
+        return None
+    if raw == "":
+        # readline() returns "" on EOF without raising EOFError. Distinguish
+        # EOF from pressing Enter ("\n" / "\r\n") so an unanswered prompt
+        # never flips an opted-out user to enabled.
+        return None
+    answer = raw.strip().lower()
     if answer in ("n", "no"):
         return "disabled"
     return "enabled"
@@ -188,9 +244,11 @@ def resolve_consent() -> Consent:
     1. CI environment -> ``disabled`` (does not touch stored state)
     2. Non-TTY stdin  -> ``disabled`` (does not touch stored state)
     3. Stored decision -> honored
-    4. Interactive prompt -> asks user, persists answer
+    4. Interactive prompt -> asks user, persists answer (EOF/I/O error
+       fails closed to ``disabled`` without modifying stored state)
 
-    Accept-by-default applies **only** to step 4. Steps 1 and 2 fail
+    Accept-by-default applies **only** to step 4 when the user submits a
+    line (e.g. pressing Enter). Steps 1, 2, and EOF/error in step 4 fail
     closed - silent environments never default to emission even though
     interactive users see an accept-by-default prompt.
 
@@ -209,6 +267,8 @@ def resolve_consent() -> Consent:
         return stored
 
     answer = _prompt_for_consent()
+    if answer is None:
+        return "disabled"
     try:
         _write_stored_consent(answer)
     except Exception:
