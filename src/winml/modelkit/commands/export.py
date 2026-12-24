@@ -440,6 +440,7 @@ def export(
                     task=component_task,
                     batch_size=effective_batch_size,
                     shape_config=shape_overrides,
+                    trust_remote_code=trust_remote_code,
                 )
                 if auto_export_cfg.input_tensors:
                     input_tensors = auto_export_cfg.input_tensors
@@ -591,7 +592,11 @@ def export(
         if user_script is None:
             from ..loader.resolution import resolve_composite_components
 
-            components = resolve_composite_components(model, task=task)
+            components = resolve_composite_components(
+                model,
+                task=task,
+                trust_remote_code=trust_remote_code,
+            )
     except click.ClickException:
         raise
     except ValueError as e:
