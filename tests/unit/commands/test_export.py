@@ -294,7 +294,12 @@ class TestExportCLIInterface:
         # The composite (t5) examples exercise the sub-model path, so keep
         # resolution offline: report t5 as a composite (encoder/decoder) and
         # everything else as a plain single model.
-        def _fake_resolve_composite(model_id: str, task: str | None = None):
+        def _fake_resolve_composite(
+            model_id: str,
+            task: str | None = None,
+            *,
+            trust_remote_code: bool = False,
+        ):
             if "t5" in model_id:
                 return {"encoder": "translation", "decoder": "translation"}
             return None
@@ -1098,6 +1103,7 @@ class TestExportAutoResolveInputTensors:
             task=None,
             batch_size=2,
             shape_config=None,
+            trust_remote_code=False,
         )
         config = mock_export_onnx.call_args.kwargs["export_config"]
         assert config.batch_size == 2
@@ -1788,3 +1794,218 @@ class TestExportSubmodel:
         export_config = mock_export_onnx.call_args.kwargs["export_config"]
         spec_names = [t.name for t in (export_config.input_tensors or [])]
         assert "input_ids" in spec_names
+
+
+class TestExportCustomLoaderConfig:
+    """Tests for custom user_script loader wiring via -c/--config."""
+
+    def test_export_forwards_user_script_and_skips_hf_auto_resolution(
+        self,
+        runner: CliRunner,
+        mock_export_onnx: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """-c config with loader.user_script forwards args and skips HF/Optimum resolution."""
+        from winml.modelkit.commands.export import export
+
+        script = tmp_path / "my_loader.py"
+        script.write_text("# custom loader stub\n", encoding="utf-8")
+
+        cfg_file = tmp_path / "build_config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "loader": {
+                        "task": "object-detection",
+                        "user_script": str(script),
+                        "model_class": "MyDetector",
+                    },
+                    "export": {
+                        "input_tensors": [
+                            {"name": "images", "shape": [1, 3, 640, 640], "dtype": "float32"}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        output_path = tmp_path / "detector.onnx"
+
+        with (
+            patch(
+                "winml.modelkit.loader.resolution.resolve_composite_components"
+            ) as mock_composite,
+            patch("winml.modelkit.export.resolve_export_config") as mock_resolve_cfg,
+            patch("winml.modelkit.loader.load_hf_model") as mock_load,
+        ):
+            mock_load.return_value = (MagicMock(), None, "object-detection")
+            result = runner.invoke(
+                export,
+                [
+                    "--model",
+                    "Ultralytics/YOLO11",
+                    "--output",
+                    str(output_path),
+                    "--config",
+                    str(cfg_file),
+                    "--trust-remote-code",
+                ],
+                obj={"debug": False},
+            )
+
+        assert result.exit_code == 0, result.output
+        mock_composite.assert_not_called()
+        mock_resolve_cfg.assert_not_called()
+        mock_load.assert_called_once()
+        load_kwargs = mock_load.call_args.kwargs
+        assert load_kwargs["task"] == "object-detection"
+        assert load_kwargs["model_class"] == "MyDetector"
+        assert load_kwargs["user_script"] == str(script)
+        assert load_kwargs["trust_remote_code"] is True
+
+        export_cfg = mock_export_onnx.call_args.kwargs["export_config"]
+        assert [t.name for t in export_cfg.input_tensors] == ["images"]
+
+    def test_export_user_script_requires_trust_remote_code(
+        self,
+        runner: CliRunner,
+        mock_export_onnx: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Without trust_remote_code, load_hf_model rejects user_script."""
+        from winml.modelkit.commands.export import export
+
+        script = tmp_path / "my_loader.py"
+        script.write_text("# custom loader stub\n", encoding="utf-8")
+
+        cfg_file = tmp_path / "build_config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "loader": {
+                        "task": "object-detection",
+                        "user_script": str(script),
+                        "model_class": "MyDetector",
+                    },
+                    "export": {
+                        "input_tensors": [
+                            {"name": "images", "shape": [1, 3, 640, 640], "dtype": "float32"}
+                        ]
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        output_path = tmp_path / "detector.onnx"
+
+        result = runner.invoke(
+            export,
+            [
+                "--model",
+                "Ultralytics/YOLO11",
+                "--output",
+                str(output_path),
+                "--config",
+                str(cfg_file),
+            ],
+            obj={"debug": False},
+        )
+
+        assert result.exit_code != 0
+        assert "trust_remote_code" in result.output
+        mock_export_onnx.assert_not_called()
+
+    def test_export_forwards_trust_remote_code_to_preflight_auto_map_config(
+        self,
+        runner: CliRunner,
+        mock_export_onnx: MagicMock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """--trust-remote-code reaches composite/export config resolution for auto_map repos."""
+        from transformers import AutoConfig
+
+        from winml.modelkit.commands.export import export
+        from winml.modelkit.export import WinMLExportConfig
+        from winml.modelkit.loader import WinMLLoaderConfig
+
+        repo_dir = tmp_path / "custom_repo"
+        repo_dir.mkdir()
+        (repo_dir / "configuration_custom_unit.py").write_text(
+            "from transformers import PretrainedConfig\n"
+            "class CustomUnitConfig(PretrainedConfig):\n"
+            "    model_type = 'custom_unit_repo'\n",
+            encoding="utf-8",
+        )
+        (repo_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "custom_unit_repo",
+                    "architectures": ["CustomUnitModel"],
+                    "auto_map": {
+                        "AutoConfig": "configuration_custom_unit.CustomUnitConfig",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        orig_from_pretrained = AutoConfig.from_pretrained.__func__
+
+        def _redirect_local_repo(cls, pretrained_model_name_or_path, *args, **kwargs):
+            if pretrained_model_name_or_path == "org/custom-automap-model":
+                pretrained_model_name_or_path = str(repo_dir)
+            return orig_from_pretrained(cls, pretrained_model_name_or_path, *args, **kwargs)
+
+        monkeypatch.setattr(AutoConfig, "from_pretrained", classmethod(_redirect_local_repo))
+
+        output_path = tmp_path / "custom.onnx"
+
+        # Without --trust-remote-code, AutoConfig must reject the repo's custom code.
+        denied = runner.invoke(
+            export,
+            [
+                "--model",
+                "org/custom-automap-model",
+                "--task",
+                "feature-extraction",
+                "--output",
+                str(output_path),
+            ],
+            obj={"debug": False},
+        )
+        assert denied.exit_code != 0
+        mock_export_onnx.assert_not_called()
+
+        # With --trust-remote-code, real resolve_composite_components loads the auto_map
+        # config, and trust_remote_code=True is forwarded to resolve_export_config and
+        # load_hf_model.
+        with (
+            patch("winml.modelkit.export.resolve_export_config") as mock_resolve_cfg,
+            patch("winml.modelkit.loader.load_hf_model") as mock_load,
+        ):
+            mock_resolve_cfg.return_value = (
+                WinMLExportConfig(),
+                WinMLLoaderConfig(task="feature-extraction"),
+            )
+            mock_load.return_value = (MagicMock(), None, "feature-extraction")
+
+            allowed = runner.invoke(
+                export,
+                [
+                    "--model",
+                    "org/custom-automap-model",
+                    "--task",
+                    "feature-extraction",
+                    "--output",
+                    str(output_path),
+                    "--trust-remote-code",
+                ],
+                obj={"debug": False},
+            )
+
+        assert allowed.exit_code == 0, allowed.output
+        mock_resolve_cfg.assert_called_once()
+        assert mock_resolve_cfg.call_args.kwargs["trust_remote_code"] is True
+        mock_load.assert_called_once()
+        assert mock_load.call_args.kwargs["trust_remote_code"] is True

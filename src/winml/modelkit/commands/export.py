@@ -177,6 +177,7 @@ def _warn_partial_composite(completed: list[Path]) -> None:
     ),
 )
 @cli_utils.build_config_option()
+@cli_utils.trust_remote_code_option()
 @cli_utils.verbosity_options()
 @cli_utils.no_color_option()
 @click.pass_context
@@ -202,6 +203,7 @@ def export(
     dynamic_axes: Path | None,
     submodel: str | None,
     config_file: Path | None,
+    trust_remote_code: bool,
 ) -> None:
     r"""Export HuggingFace model to ONNX format with HTP.
 
@@ -272,6 +274,8 @@ def export(
     # Apply build config defaults (CLI explicit options take precedence).
     # Read raw JSON so missing keys are distinguishable from dataclass defaults.
     _build_export_dict: dict = {}
+    user_script: str | None = None
+    model_class: str | None = None
     if config_file is not None:
         _, raw_cfg = cli_utils.load_build_config(config_file)
         lc = raw_cfg.get("loader") or {}
@@ -279,6 +283,12 @@ def export(
         _build_export_dict = ec
         if not cli_utils.is_cli_provided(ctx, "task") and "task" in lc:
             task = lc["task"]
+        if "user_script" in lc:
+            user_script = lc["user_script"]
+        if "model_class" in lc:
+            model_class = lc["model_class"]
+        if lc.get("trust_remote_code"):
+            trust_remote_code = True
         if (
             not cli_utils.is_cli_provided(ctx, "hierarchy")
             and not cli_utils.is_cli_provided(ctx, "clean_onnx")
@@ -416,25 +426,32 @@ def export(
         input_tensors: list[InputTensorSpec] | None = None
         output_tensors: list[OutputTensorSpec] | None = None
 
+        has_explicit_inputs = bool(
+            input_specs
+            or _build_export_dict.get("input_tensors")
+            or export_config_dict.get("input_tensors")
+        )
         try:
-            from ..export import resolve_export_config as resolve_cfg
+            if not (user_script and has_explicit_inputs):
+                from ..export import resolve_export_config as resolve_cfg
 
-            auto_export_cfg, _ = resolve_cfg(
-                model_id=model,
-                task=component_task,
-                batch_size=effective_batch_size,
-                shape_config=shape_overrides,
-            )
-            if auto_export_cfg.input_tensors:
-                input_tensors = auto_export_cfg.input_tensors
-                console.print(
-                    f"[dim]Auto-resolved input specs: {[t.name for t in input_tensors]}[/dim]"
+                auto_export_cfg, _ = resolve_cfg(
+                    model_id=model,
+                    task=component_task,
+                    batch_size=effective_batch_size,
+                    shape_config=shape_overrides,
+                    trust_remote_code=trust_remote_code,
                 )
-            if auto_export_cfg.output_tensors:
-                output_tensors = auto_export_cfg.output_tensors
-                console.print(
-                    f"[dim]Auto-resolved output specs: {[t.name for t in output_tensors]}[/dim]"
-                )
+                if auto_export_cfg.input_tensors:
+                    input_tensors = auto_export_cfg.input_tensors
+                    console.print(
+                        f"[dim]Auto-resolved input specs: {[t.name for t in input_tensors]}[/dim]"
+                    )
+                if auto_export_cfg.output_tensors:
+                    output_tensors = auto_export_cfg.output_tensors
+                    console.print(
+                        f"[dim]Auto-resolved output specs: {[t.name for t in output_tensors]}[/dim]"
+                    )
         except ONNXConfigNotFoundError as e:
             # model_type is not registered in Optimum's TasksManager (e.g. CLIP/SigLIP
             # sub-encoder variants like clip-text-model / clip-vision-model that only
@@ -516,6 +533,9 @@ def export(
         pytorch_model, _, detected_task = load_hf_model(
             model,
             task=component_task,
+            model_class=model_class,
+            user_script=user_script,
+            trust_remote_code=trust_remote_code,
             attn_implementation=cfg.compatibility.transformers_attention,
         )
         if component_task:
@@ -569,9 +589,14 @@ def export(
     # unexpected failure are surfaced rather than masked as "not composite".
     components = None
     try:
-        from ..loader.resolution import resolve_composite_components
+        if user_script is None:
+            from ..loader.resolution import resolve_composite_components
 
-        components = resolve_composite_components(model, task=task)
+            components = resolve_composite_components(
+                model,
+                task=task,
+                trust_remote_code=trust_remote_code,
+            )
     except click.ClickException:
         raise
     except ValueError as e:

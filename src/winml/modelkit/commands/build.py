@@ -430,7 +430,11 @@ def _validate_loader_tasks_for_model(
         return None
 
     tasks = {
-        cfg.loader.task for cfg in configs if cfg.loader is not None and cfg.loader.task is not None
+        cfg.loader.task
+        for cfg in configs
+        if cfg.loader is not None
+        and cfg.loader.task is not None
+        and not isinstance(cfg.loader.user_script, str)
     }
     if not tasks:
         return None
@@ -1365,7 +1369,12 @@ def build(
             # export command). A composite fans out into one build per
             # sub-component; a plain model builds to the single output dir.
             components = None
-            if model and not model_is_onnx:
+            has_user_script = bool(
+                config.loader
+                and isinstance(config.loader.user_script, str)
+                and config.loader.user_script
+            )
+            if model and not model_is_onnx and not has_user_script:
                 try:
                     from ..loader.resolution import resolve_composite_components
 
@@ -2170,7 +2179,7 @@ def _build_hf_pipeline(
         pytorch_model = _load_model(
             config,
             model_id,
-            trust_remote_code=False,
+            trust_remote_code=bool(extra_kwargs.get("trust_remote_code", False)),
             hf_config=preloaded_hf_config,
             model_type=config.loader.model_type,
         )

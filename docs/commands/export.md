@@ -35,6 +35,7 @@ $ winml export [options]
 | `--export-config` | | path | `None` | JSON file with ONNX export parameters such as `opset_version` and `do_constant_folding`. |
 | `--shape-config` | | path | `None` | JSON object mapping symbolic dimension names to concrete sizes (e.g., `{"sequence_length": 2048}`). Ignored when `--input-specs` is provided. |
 | `--dynamic-axes` | | path | `None` | JSON object mapping tensor names to dynamic axis names for ONNX export (e.g., `{"input_ids": {"0": "batch", "1": "sequence"}}`). |
+| `--trust-remote-code` | | flag | `false` | Allow executing custom Python code from Hugging Face model repositories or `loader.user_script`. |
 | `--help` | `-h` | flag | | Show this message and exit. |
 
 ## How it works

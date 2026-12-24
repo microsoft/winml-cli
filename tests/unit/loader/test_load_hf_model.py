@@ -471,6 +471,74 @@ def test_hf_loader_does_not_import_config_orchestrator():
     assert not imports, "hf -> config -> hf creates a loader import cycle"
 
 
+class TestUserScriptWithoutTransformersConfig:
+    """Tests for user_script loading when HF AutoConfig has no Transformers model_type."""
+
+    def test_user_script_falls_back_when_config_missing(self, tmp_path, monkeypatch):
+        """user_script succeeds with explicit task when repo has no config.json."""
+        from transformers import AutoConfig
+
+        script = tmp_path / "custom_detector.py"
+        script.write_text(
+            "import torch.nn as nn\n"
+            "class CustomDetector(nn.Module):\n"
+            "    def __init__(self, model_id):\n"
+            "        super().__init__()\n"
+            "        self.model_id = model_id\n"
+            "        self.linear = nn.Linear(4, 2)\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, model_name_or_path, **kwargs):\n"
+            "        return cls(model_name_or_path)\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            AutoConfig,
+            "from_pretrained",
+            classmethod(lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no config.json"))),
+        )
+
+        model, hf_config, task = load_hf_model(
+            "org/custom-non-hf-repo",
+            task="object-detection",
+            model_class="CustomDetector",
+            user_script=str(script),
+            trust_remote_code=True,
+        )
+
+        assert model.model_id == "org/custom-non-hf-repo"
+        assert task == "object-detection"
+        assert getattr(hf_config, "_winml_generic_fallback", False) is True
+
+    def test_user_script_generic_fallback_requires_explicit_task(self, tmp_path, monkeypatch):
+        """user_script with missing Transformers config raises a clear error if task is omitted."""
+        from transformers import AutoConfig
+
+        script = tmp_path / "custom_detector.py"
+        script.write_text(
+            "import torch.nn as nn\n"
+            "class CustomDetector(nn.Module):\n"
+            "    @classmethod\n"
+            "    def from_pretrained(cls, model_name_or_path, **kwargs):\n"
+            "        return cls()\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            AutoConfig,
+            "from_pretrained",
+            classmethod(lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no config.json"))),
+        )
+
+        with pytest.raises(ValueError, match="Cannot infer task"):
+            load_hf_model(
+                "org/custom-non-hf-repo",
+                model_class="CustomDetector",
+                user_script=str(script),
+                trust_remote_code=True,
+            )
+
+
 class TestTasksManagerIntegration:
     """Tests for TasksManager integration with specific tasks.
 
