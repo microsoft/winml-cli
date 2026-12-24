@@ -929,12 +929,11 @@ def load_input_data(
     """Load benchmark inputs from a ``.npz`` file, validated against the model.
 
     Thin wrapper over the shared
-    :func:`winml.modelkit.datasets.input_data.load_input_data`, which is also
-    used by ``winml eval --mode compare --input-data``. Imported lazily so
-    ``winml perf`` startup does not pull in the datasets package unless
-    ``--input-data`` is actually used.
+    :func:`winml.modelkit._tensor_inputs.load_input_data`, also used by
+    ``winml eval --mode compare --input-data``. Reading local ``.npz`` inputs
+    does not import Hugging Face ``datasets`` or ``pyarrow``.
     """
-    from ..datasets.input_data import load_input_data as _load_input_data
+    from .._tensor_inputs import load_input_data as _load_input_data
 
     return _load_input_data(path, io_config)
 

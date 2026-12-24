@@ -232,16 +232,21 @@ def test_concurrent_specialization_access_waits_for_registration(access: str) ->
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_successful_onnx_perf_does_not_import_hf(tmp_path) -> None:
+def _assert_onnx_perf_imports(tmp_path, *, with_input_data: bool) -> None:
     result = _run_in_subprocess(f"""
         import json
         import sys
         from pathlib import Path
+        if {with_input_data!r}:
+            sys.modules["datasets"] = None
+            sys.modules["pyarrow"] = None
+
         import onnx
         from winml.modelkit.cli import main
 
-        model_path = Path({str(tmp_path)!r}) / "generated.onnx"
-        report_path = model_path.with_suffix(".json")
+        root = Path({str(tmp_path)!r})
+        model_path = root / "model.onnx"
+        report_path = root / "report.json"
         graph = onnx.helper.make_graph(
             [onnx.helper.make_node("Identity", ["input"], ["output"])],
             "generated",
@@ -253,16 +258,35 @@ def test_successful_onnx_perf_does_not_import_hf(tmp_path) -> None:
         )
         onnx.checker.check_model(model)
         onnx.save(model, model_path)
+        input_args = []
+        if {with_input_data!r}:
+            import numpy as np
+            inputs = root / "inputs.npz"
+            values = np.arange(4, dtype=np.float32).reshape(1, 4)
+            np.savez(inputs, **{{model.graph.input[0].name: values}})
+            input_args = ["--input-data", str(inputs)]
         main([
-            "perf", "-m", str(model_path), "--device", "cpu", "--ep", "cpu",
+            "perf", "-m", str(model_path), *input_args, "--device", "cpu", "--ep", "cpu",
             "--skip-build", "--no-memory", "--warmup", "1", "--iterations", "2",
             "-o", str(report_path),
         ], standalone_mode=False)
         report = json.loads(report_path.read_text())
         assert len(report["raw_samples_ms"]) == 2
-        assert not set({(*HEAVY_PREFIXES, "datasets", "PIL")!r}).intersection(sys.modules)
+        forbidden = {(*HEAVY_PREFIXES, "datasets", "pyarrow", "PIL")!r}
+        loaded = [
+            m for m, obj in sys.modules.items() if obj is not None and m.startswith(forbidden)
+        ]
+        assert not loaded, loaded
     """)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_successful_onnx_perf_does_not_import_hf(tmp_path) -> None:
+    _assert_onnx_perf_imports(tmp_path, with_input_data=False)
+
+
+def test_successful_onnx_perf_with_input_data_does_not_import_datasets(tmp_path) -> None:
+    _assert_onnx_perf_imports(tmp_path, with_input_data=True)
 
 
 def test_random_dataset_does_not_import_transformers() -> None:

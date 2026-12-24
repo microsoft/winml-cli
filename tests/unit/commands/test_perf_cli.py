@@ -15,7 +15,9 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
+import textwrap
 import warnings
 from contextlib import contextmanager
 from io import StringIO
@@ -2264,6 +2266,41 @@ class TestLoadInputData:
         assert list(inputs) == ["pixel_values"]
         assert inputs["pixel_values"].shape == (4, 3, 64, 64)
 
+    def test_load_input_data_without_datasets_or_pyarrow(self, tmp_path) -> None:
+        code = textwrap.dedent(f"""
+            import sys
+            from pathlib import Path
+
+            sys.modules["datasets"] = None
+            sys.modules["pyarrow"] = None
+
+            import click
+            import numpy as np
+            import pytest
+            from winml.modelkit.commands.perf import load_input_data
+
+            io = {self._IO!r}
+            name = io["input_names"][0]
+            path = Path({str(tmp_path)!r}) / "inputs.npz"
+            values = np.ones((1, *io["input_shapes"][0][1:]), dtype=np.float64)
+            np.savez(path, **{{name: values}})
+            inputs = load_input_data(path, io)
+            expected = values.astype(io["input_types"][0])
+            np.testing.assert_array_equal(inputs[name], expected, strict=True)
+
+            np.savez(path, **{{name + "_extra": values}})
+            with pytest.raises(click.UsageError, match="do not match"):
+                load_input_data(path, io)
+            assert sys.modules["datasets"] is sys.modules["pyarrow"] is None
+        """)
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-X", "utf8", "-c", code],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
     def test_missing_input_name_errors(self, tmp_path) -> None:
         import numpy as np
 
@@ -2302,7 +2339,7 @@ class TestLoadInputData:
         }
         path = self._write_npz(tmp_path, input_ids=np.zeros((1, 8), dtype=np.int64))
 
-        with caplog.at_level(logging.WARNING, logger="winml.modelkit.datasets.input_data"):
+        with caplog.at_level(logging.WARNING, logger="winml.modelkit._tensor_inputs"):
             inputs = load_input_data(path, io)
 
         assert inputs["input_ids"].dtype == np.int32
