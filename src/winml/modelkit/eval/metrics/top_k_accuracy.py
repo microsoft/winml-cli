@@ -42,12 +42,12 @@ class TopKAccuracyMetric:
 
         Args:
             ks: Iterable of positive ``k`` values to track (e.g. ``[1]`` or
-                ``[1, 5]``). Defaults to ``(1, 5)``.
+                ``[1, 5]``). Defaults to ``(1, 5)``. Repeated values are counted once.
 
         Raises:
             ValueError: If ``ks`` is empty or contains a non-positive value.
         """
-        ks_tuple = tuple(ks)
+        ks_tuple = tuple(dict.fromkeys(ks))
         if not ks_tuple:
             raise ValueError("ks must contain at least one value.")
         if any(k <= 0 for k in ks_tuple):
