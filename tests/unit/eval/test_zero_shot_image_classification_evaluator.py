@@ -163,9 +163,10 @@ def _make_evaluator(class_names=None):
 
     with (
         patch("datasets.load_dataset", return_value=mock_ds),
-        patch("transformers.pipeline", return_value=mock_pipe),
+        patch("winml.modelkit.inference.pipeline.create_pipeline", return_value=mock_pipe),
     ):
         ev = WinMLZeroShotImageClassificationEvaluator(config, model)
+        assert ev.pipe is mock_pipe
 
     return ev, mock_pipe
 
