@@ -206,7 +206,7 @@ def test_bounded_temp_cleanup_respects_dry_run_and_age_threshold(tmp_path: Path)
 def test_triage_matches_run_and_attempt(tmp_path: Path) -> None:
     artifacts = tmp_path / "reports"
     artifacts.mkdir()
-    identity = {"runId": "12", "runAttempt": "1", "group": "commands"}
+    identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
     (artifacts / "run.json").write_text(json.dumps(identity), encoding="utf-8")
     (artifacts / "dependencies.json").write_text(
         json.dumps({**identity, "steps": [{"outcome": "network"}, {"outcome": "success"}]}),
@@ -218,6 +218,29 @@ def test_triage_matches_run_and_attempt(tmp_path: Path) -> None:
     matched = aggregate(artifacts, "12", "1")["testRuns"]
     assert len(matched) == 1
     assert matched[0]["dependencyOutcomes"] == ["network", "success"]
+
+
+@pytest.mark.parametrize("field", ["runId", "runAttempt", "group", "workflowSha"])
+@pytest.mark.parametrize("invalid", ["other", None, "", 1])
+def test_triage_requires_dependency_identity(tmp_path: Path, field: str, invalid: object):
+    identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
+    parent = tmp_path / "run.json"
+    dependencies = tmp_path / "dependencies.json"
+    parent.write_text(json.dumps(identity), encoding="utf-8")
+    receipt = {**identity, field: invalid, "steps": [{"outcome": "success"}]}
+    dependencies.write_text(json.dumps(receipt), encoding="utf-8")
+    aggregate = MODULE["aggregate_ci_receipts"]
+    assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
+    if invalid != "other":
+        # Matching invalid values must not be mistaken for a verified identity.
+        parent.write_text(json.dumps({**identity, field: invalid}), encoding="utf-8")
+        assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
+    if invalid is None:
+        del receipt[field]
+        dependencies.write_text(json.dumps(receipt), encoding="utf-8")
+        without_field = {key: value for key, value in identity.items() if key != field}
+        parent.write_text(json.dumps(without_field), encoding="utf-8")
+        assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
 
 
 def test_ci_maintenance_chain_workflow_contract() -> None:
