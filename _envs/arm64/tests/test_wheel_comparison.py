@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import onnx
 
 
@@ -105,6 +106,17 @@ def _probe(python, args, cwd, output=None):
     return {"status": "passed"}
 
 
+def _write_perf_inputs(path: Path) -> None:
+    model = onnx.load(MODEL)
+    inputs = {}
+    for value in model.graph.input:
+        tensor = value.type.tensor_type
+        shape = tuple(max(dim.dim_value, 1) for dim in tensor.shape.dim)
+        dtype = onnx.helper.tensor_dtype_to_np_dtype(tensor.elem_type)
+        inputs[value.name] = np.zeros(shape, dtype=dtype)
+    np.savez(path, **inputs)
+
+
 def test_installed_wheel_comparison(tmp_path):
     """Record unavailable workflows without treating a help listing as feature parity."""
     assert "WINML_X64_PYTHON" in os.environ, "Set WINML_X64_PYTHON to the x64 wheel interpreter"
@@ -193,6 +205,10 @@ def test_installed_wheel_comparison(tmp_path):
             ],
             "perf.json",
         )
+    input_data = tmp_path / "inputs.npz"
+    _write_perf_inputs(input_data)
+    cpu_args, cpu_output = cases["perf-cpu"]
+    cases["perf-cpu-input-data"] = ([*cpu_args, "--input-data", str(input_data)], cpu_output)
     rules = os.environ.get("WINMLCLI_RULES_DIR")
     if rules and any((Path(rules) / "OpenVINOExecutionProvider_CPU").glob("*.parquet")):
         cases["analyze-parquet"] = (
@@ -249,7 +265,7 @@ def test_installed_wheel_comparison(tmp_path):
     )
     print(f"Wheel comparison: {report}")
     assert sorted(commands["arm64"]) == sorted(commands["x64"])
-    required = ["catalog", "devices", "perf-cpu", "analyze"]
+    required = ["catalog", "devices", "perf-cpu", "perf-cpu-input-data", "analyze"]
     if checkpoint:
         required.extend(("export", "build-cpu"))
     for case in required:

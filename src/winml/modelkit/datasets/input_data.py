@@ -32,70 +32,13 @@ from typing import TYPE_CHECKING, Any
 import click
 import numpy as np
 
-from .._tensor_inputs import load_named_inputs
+from .._tensor_inputs import load_input_data as load_input_data
 
 
 if TYPE_CHECKING:
     import torch
 
 logger = logging.getLogger(__name__)
-
-
-def load_input_data(
-    path: Path,
-    io_config: dict[str, Any],
-) -> dict[str, np.ndarray]:
-    """Load model inputs from a ``.npz`` file, validated against the model.
-
-    Lets ``winml perf`` / ``winml eval`` run with real input tensors instead
-    of randomly generated ones. Only ``.npz`` (a named-array archive) is
-    supported today; a single-array ``.npy`` carries no input names to bind
-    against and is rejected with guidance to repackage as ``.npz``.
-
-    Validation:
-
-    * the archive's keys must exactly match the model's input names -- any
-      missing or unexpected key is an error (an unexpected key is usually a
-      typo that would otherwise leave a required input silently unset);
-    * an array whose dtype differs from the model's expected input dtype is
-      cast to the expected dtype with a warning, matching the silent casting
-      ``WinMLSession._prepare_inputs`` does on a normal run (e.g. numpy's
-      default int64 literals binding to an int32 input).
-
-    Shapes are taken from the arrays as-is; correctness beyond dtype (e.g. a
-    static dimension the data violates) surfaces as a runtime error from the
-    inference session.
-
-    Args:
-        path: Path to the ``.npz`` file.
-        io_config: Model I/O configuration (``input_names``, ``input_types``).
-
-    Returns:
-        Dictionary of ``input_name -> numpy array``.
-
-    Raises:
-        click.UsageError: On a non-``.npz`` file or a key mismatch.
-    """
-    expected_names = list(io_config["input_names"])
-    expected_types = list(io_config["input_types"])
-    provided = load_named_inputs(Path(path), expected_names)
-
-    # Cast dtype mismatches instead of failing, mirroring the session's
-    # _prepare_inputs, so inputs that would run fine on a normal invocation
-    # (e.g. int64 literals against an int32 input) don't hard-error here.
-    for name, expected_dtype in zip(expected_names, expected_types, strict=True):
-        want = np.dtype(expected_dtype)
-        got = provided[name].dtype
-        if got != want:
-            logger.warning(
-                "--input-data dtype for '%s' is %s; casting to the model's expected %s.",
-                name,
-                got,
-                want,
-            )
-            provided[name] = provided[name].astype(want)
-
-    return provided
 
 
 def _model_batch_size(io_config: dict[str, Any]) -> int:

@@ -57,7 +57,7 @@ class TestLoadInputData:
     def test_dtype_cast_with_warning(self, tmp_path, caplog) -> None:
         io = {"input_names": ["input_ids"], "input_shapes": [[None, 8]], "input_types": ["int32"]}
         path = self._write_npz(tmp_path, input_ids=np.zeros((1, 8), dtype=np.int64))
-        with caplog.at_level(logging.WARNING, logger="winml.modelkit.datasets.input_data"):
+        with caplog.at_level(logging.WARNING, logger="winml.modelkit._tensor_inputs"):
             inputs = load_input_data(path, io)
         assert inputs["input_ids"].dtype == np.int32
         assert "casting" in caplog.text.lower()
