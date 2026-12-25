@@ -86,7 +86,7 @@ class TensorSimilarityMetric:
     consumption by the generic eval report renderer. ``mean`` and ``std``
     are computed over only the finite values so a single bit-identical
     sample (``sqnr_db = +inf``, ``psnr_db = +inf``) does not poison
-    the aggregate.
+    the aggregate. Extrema propagate NaN from any sample, independent of order.
     """
 
     def __init__(self) -> None:
@@ -136,8 +136,8 @@ class TensorSimilarityMetric:
                 mean_val, std_val = math.nan, math.nan
             result[f"{metric}_mean"] = mean_val
             result[f"{metric}_std"] = std_val
-            result[f"{metric}_min"] = float(min(values))
-            result[f"{metric}_max"] = float(max(values))
+            result[f"{metric}_min"] = float(np.min(values))
+            result[f"{metric}_max"] = float(np.max(values))
         return result
 
     def reset(self) -> None:
