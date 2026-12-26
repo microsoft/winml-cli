@@ -1735,6 +1735,59 @@ class TestLoadModel:
         assert call_args.kwargs["force_rebuild"] is False
         assert result is mock_model
 
+    @pytest.mark.parametrize("entry_point", ["load_model", "evaluate"])
+    @pytest.mark.parametrize(
+        ("task", "model_path", "loader_label"),
+        [
+            ("text-generation", "bundle", "GenAI"),
+            (
+                "mask-generation",
+                {"image-encoder": "enc.onnx", "prompt-decoder": "dec.onnx"},
+                "evaluator-managed",
+            ),
+        ],
+    )
+    def test_loaders_without_adapter_selection_reject_device_luid(
+        self, entry_point, task, model_path, loader_label
+    ):
+        import importlib
+
+        eval_mod = importlib.import_module("winml.modelkit.eval.evaluate")
+        config = WinMLEvaluationConfig(
+            model_id="test/model",
+            model_path=model_path,
+            task=task,
+            device="gpu",
+            device_luid="0x00000000_0x00000001",
+            dataset=DatasetConfig(path="test-dataset"),
+        )
+
+        with (
+            patch.object(eval_mod, "_load_genai_causal_lm") as load_genai,
+            patch.object(eval_mod, "get_evaluator_class") as get_evaluator,
+            pytest.raises(ValueError, match="--device-luid") as exc,
+        ):
+            getattr(eval_mod, entry_point)(config)
+
+        assert loader_label in str(exc.value)
+        load_genai.assert_not_called()
+        get_evaluator.assert_not_called()
+
+    def test_unpinned_loaders_preserve_genai_and_evaluator_managed_paths(self):
+        import importlib
+
+        eval_mod = importlib.import_module("winml.modelkit.eval.evaluate")
+        bundle = WinMLEvaluationConfig(task="text-generation", model_path="bundle")
+        composite = WinMLEvaluationConfig(
+            task="mask-generation",
+            model_id="test/model",
+            model_path={"image-encoder": "enc.onnx", "prompt-decoder": "dec.onnx"},
+        )
+        with patch.object(eval_mod, "_load_genai_causal_lm") as load_genai:
+            assert eval_mod.load_model(bundle) is load_genai.return_value
+            assert eval_mod.load_model(composite) is None
+        load_genai.assert_called_once_with(bundle)
+
     def test_load_model_selects_device_luid(self):
         """The candidate device LUID is forwarded to registry selection."""
         import importlib
