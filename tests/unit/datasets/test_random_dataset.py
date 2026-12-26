@@ -61,6 +61,40 @@ def simple_onnx_model(tmp_path: Path) -> Path:
 class TestRandomDataset:
     """Tests for RandomDataset class."""
 
+    def test_model_inputs_that_share_metadata_names_survive_calibration(self, tmp_path):
+        from winml.modelkit.datasets import DatasetCalibrationReader, RandomDataset
+
+        names = [*sorted(DatasetCalibrationReader.DEFAULT_EXCLUDE_KEYS), "_sample_id"]
+        outputs = [f"out_{i}" for i in range(len(names))]
+        graph = helper.make_graph(
+            [
+                helper.make_node("Identity", [name], [out])
+                for name, out in zip(names, outputs, strict=True)
+            ],
+            "metadata_collision",
+            [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4]) for name in names],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, 4]) for out in outputs],
+        )
+        path = tmp_path / "inputs.onnx"
+        onnx.save(helper.make_model(graph), str(path))
+        dataset = RandomDataset(str(path), max_samples=1)
+        sample = dataset[0]
+        reader = DatasetCalibrationReader("test", "random", max_samples=1, model_path=path)
+        feed = reader.get_next()
+        assert feed is not None
+        assert set(feed) == set(names)
+        assert dataset.label_col not in names
+        assert sample[dataset.label_col].item() == 0
+        for name in names:
+            assert feed[name].shape == (1, 4)
+            np.testing.assert_array_equal(feed[name], sample[name].numpy())
+
+        excluded = {names[0]}
+        explicit = DatasetCalibrationReader(
+            "test", "random", model_path=path, exclude_keys=excluded
+        )
+        assert set(explicit.get_next()) == set(names) - excluded
+
     def test_random_inputs_are_generated_only_when_requested(self, simple_onnx_model: Path) -> None:
         from winml.modelkit.datasets import RandomDataset
         from winml.modelkit.onnx import InputTensorSpec
