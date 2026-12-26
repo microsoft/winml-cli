@@ -142,14 +142,14 @@ def _kill_process_tree(pid: int) -> None:
 class _ProcessTreeGuard:
     """Own a subprocess tree through a Windows Job Object or POSIX process group."""
 
-    def __init__(self, process: subprocess.Popen) -> None:
+    def __init__(self, process: subprocess.Popen, *, kill_on_close: bool = True) -> None:
         self._process = process
         self._job: int | None = None
         if platform.system() == "Windows":
-            self._job = self._create_windows_job(process)
+            self._job = self._create_windows_job(process, kill_on_close)
 
     @staticmethod
-    def _create_windows_job(process: subprocess.Popen) -> int:
+    def _create_windows_job(process: subprocess.Popen, kill_on_close: bool) -> int:
         import ctypes
         import ctypes.wintypes as wintypes
 
@@ -196,7 +196,9 @@ class _ProcessTreeGuard:
             raise ctypes.WinError(ctypes.get_last_error())
 
         info = _ExtendedLimitInformation()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = (
+            0x00002000 if kill_on_close else 0
+        )  # KILL_ON_JOB_CLOSE
         if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
             error = ctypes.get_last_error()
             kernel32.CloseHandle(job)

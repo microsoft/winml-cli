@@ -59,6 +59,7 @@ Usage:
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import contextlib
 import functools
@@ -68,11 +69,14 @@ import logging
 import math
 import os
 import platform
+import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
@@ -82,6 +86,7 @@ from pathlib import Path
 # Ensure utils is importable when invoked directly
 sys.path.insert(0, str(Path(__file__).parent))
 
+from run_llm_eval import _ProcessTreeGuard
 from utils.classifier import FailureType, matches_hf_fetch_retry
 from utils.dataset_config import get_dataset_config, register_from_registry
 from utils.recipes import RecipeVariant, copy_recipe_target, discover_recipe_variants
@@ -628,6 +633,21 @@ def _sanitize_output(text: str) -> str:
     return "\n".join(kept)
 
 
+def _kill_posix_descendants(proc: subprocess.Popen) -> None:
+    """Stop descendants, including workers that started their own sessions."""
+    import psutil
+
+    # Discover workers before the group leader exits and they are reparented.
+    # Leave the leader and reaping to the guard and the subprocess owner.
+    with contextlib.suppress(psutil.Error):
+        parent = psutil.Process(proc.pid)
+        if proc.returncode is not None:
+            return
+        for child in reversed(parent.children(recursive=True)):
+            with contextlib.suppress(psutil.Error):
+                child.kill()
+
+
 def _kill_process_tree(pid: int) -> None:
     """Kill a process and all its children.
 
@@ -765,12 +785,16 @@ class _HfDownloadTracker:
         self._active_paths: set[Path] = set()
         self._pid: int | None = None
         self.last_progress = now
+        self.snapshot_started_at = now
 
     def bind(self, pid: int) -> None:
         self._pid = pid
 
     def poll(self, now: float) -> bool:
         open_paths = _process_tree_open_paths(self._pid) if self._pid is not None else set()
+        # A file may grow after its stat while other entries are enumerated.
+        # Only a snapshot started past the deadline can confirm inactivity.
+        self.snapshot_started_at = time.perf_counter()
         current = _snapshot_hf_downloads(self._env)
         progressed = {
             path
@@ -793,37 +817,117 @@ _HF_DOWNLOAD_MONITOR_CODE = "\n".join(
         "from pathlib import Path",
         "sys.path.insert(0, sys.argv[1])",
         "from run_eval import _monitor_hf_downloads",
-        "_monitor_hf_downloads(int(sys.argv[2]), Path(sys.argv[3]))",
+        "pid = sys.stdin.buffer.readline()",
+        "if pid: _monitor_hf_downloads(int(pid), Path(sys.argv[2]), float(sys.argv[3]))",
     )
 )
 
 
-def _monitor_hf_downloads(pid: int, progress_path: Path) -> None:
+def _monitor_hf_downloads(
+    pid: int, progress_path: Path, stall_timeout: float = _DEFAULT_HF_DOWNLOAD_STALL_TIMEOUT
+) -> None:
     """Publish download observations outside the timeout-enforcing interpreter."""
     import psutil
 
     tracker = _HfDownloadTracker(dict(os.environ), time.perf_counter())
     tracker.bind(pid)
     pending_path = progress_path.with_suffix(".tmp")
+    scanning = progress_path.with_suffix(".scanning")
+    ack_path = progress_path.with_suffix(".ack")
+    completed: list[tuple[float, float]] = []
+    active_since: float | None = None
+    stalled_at: float | None = None
     while psutil.pid_exists(pid):
+        scanning.touch()
+        previous_progress = tracker.last_progress
         active = tracker.poll(time.perf_counter())
+        observed_at = time.perf_counter()
+        # A slow scan cannot prove inactivity when the file grew or was
+        # finalized. Once an unchanged active file confirms a stall, retain it.
+        if (
+            active_since is not None
+            and active
+            and stalled_at is None
+            and tracker.last_progress == previous_progress
+            and tracker.snapshot_started_at >= previous_progress + stall_timeout
+        ):
+            # The first scan can finish well after its last file stat. The
+            # stall must belong to the interval the runner will replay.
+            stalled_at = max(active_since, previous_progress + stall_timeout)
+        if completed:
+            with contextlib.suppress(OSError, ValueError):
+                consumed = float(ack_path.read_text(encoding="ascii"))
+                completed = [pair for pair in completed if pair[1] > consumed]
+        if not active and active_since is not None:
+            completed.append((active_since, observed_at))
+            active_since = None
+        elif active and active_since is None:
+            active_since = observed_at
         snapshot = {
-            "observed_at": time.perf_counter(),
+            "observed_at": observed_at,
+            "active_since": active_since,
+            "completed": completed,
+            "stalled_at": stalled_at,
             "active": active,
             "last_progress": tracker.last_progress,
         }
         with contextlib.suppress(OSError):
             pending_path.write_text(json.dumps(snapshot), encoding="utf-8")
             pending_path.replace(progress_path)
+            scanning.unlink()
         time.sleep(_SUBPROCESS_POLL_INTERVAL)
 
 
-def _start_hf_download_monitor(
-    pid: int, env: dict[str, str], progress_path: Path
-) -> subprocess.Popen:
+def _read_download_progress(
+    progress_path: Path,
+    completion: _ChildExit,
+    *,
+    now: float,
+    finished: bool,
+    deadline: float,
+    last_observation: float,
+) -> tuple[dict | None, float, bool]:
+    """Reconcile monitor publication and child exit before a terminal decision."""
+
+    def read() -> dict | None:
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            return json.loads(progress_path.read_text(encoding="utf-8"))
+        return None
+
+    snapshot = read()
+    if snapshot is not None:
+        last_observation = snapshot["observed_at"]
+        if not finished and last_observation > now:
+            now, finished = completion.wait(timeout=0)
+        if snapshot["active"]:
+            deadline = min(deadline, snapshot["last_progress"] + _HF_DOWNLOAD_STALL_TIMEOUT)
+    if finished or now >= deadline:
+        wait_until = last_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
+        scanning = progress_path.with_suffix(".scanning")
+        while scanning.exists():
+            remaining = wait_until - time.perf_counter()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.01, remaining))
+        # A stalled interval or the child itself can finish during publication.
+        snapshot = read() or snapshot
+        if not finished:
+            now, finished = completion.wait(timeout=0)
+    return snapshot, now, finished
+
+
+def _acknowledge_downloads(progress_path: Path, consumed_until: float) -> None:
+    """Let the monitor prune completed intervals after the runner accounts for them."""
+    with contextlib.suppress(OSError):
+        pending = progress_path.with_suffix(".ack.tmp")
+        pending.write_text(str(consumed_until), encoding="ascii")
+        pending.replace(progress_path.with_suffix(".ack"))
+
+
+def _start_hf_download_monitor(env: dict[str, str], progress_path: Path) -> subprocess.Popen:
     kwargs: dict = {
         "env": env,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
@@ -839,18 +943,133 @@ def _start_hf_download_monitor(
                 "-c",
                 _HF_DOWNLOAD_MONITOR_CODE,
                 str(Path(__file__).parent),
-                str(pid),
                 str(progress_path),
+                str(_HF_DOWNLOAD_STALL_TIMEOUT),
             ],
             **kwargs,
         )
 
 
+class _ChildExit:
+    """Observe completion independently of the runner's synchronous logging."""
+
+    def __init__(self, process: subprocess.Popen) -> None:
+        self._done = threading.Event()
+        self._finished_at: float | None = None
+        self._error: OSError | None = None
+        # Thread.start waits for the new thread to initialize. The timeout loop
+        # must be able to start immediately even if the waiter is slow to run.
+        _thread.start_new_thread(self._observe, (process,))
+
+    def _observe(self, process: subprocess.Popen) -> None:
+        try:
+            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+                # Keep the group leader's PID reserved until the runner reaps it.
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+            else:
+                process.wait()
+            self._finished_at = time.perf_counter()
+        except OSError as exc:
+            self._error = exc
+        finally:
+            self._done.set()
+
+    def wait(self, timeout: float) -> tuple[float, bool]:
+        """Return the observation time and whether the child has exited."""
+        self._done.wait(timeout)
+        now = time.perf_counter()
+        # The runner may have been descheduled between the wait and the clock read.
+        if not self._done.is_set():
+            return now, False
+        if self._error is not None:
+            raise self._error
+        assert self._finished_at is not None
+        return self._finished_at, True
+
+
+@functools.cache
+def _report_queue(sink: str) -> queue.Queue:
+    """Use a separate bounded writer for each sink, shared across runs."""
+    pending: queue.Queue = queue.Queue(maxsize=64)
+
+    def write() -> None:
+        while True:
+            callback, args, incomplete = pending.get()
+            try:
+                callback(*args)
+            except OSError, ValueError:
+                incomplete.set()
+
+    _thread.start_new_thread(write, ())
+    return pending
+
+
+def _write_console_report(message: str) -> None:
+    """Do not hold Python's buffered stdout lock while waiting on a pipe."""
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        fd = stream.fileno()
+    except AttributeError, OSError:
+        # Captured output, e.g. StringIO, may have no file descriptor.
+        safe_print(message)
+        return
+    mode = os.fstat(fd).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        safe_print(message)
+        return
+
+    # Own the descriptor while the writer is blocked. The interpreter can
+    # still flush and finalize its own stdout when the reader stops draining.
+    payload = (message + "\n").encode(stream.encoding or "utf-8", errors="backslashreplace")
+    writer = os.dup(fd)
+    try:
+        while payload:
+            written = os.write(writer, payload)
+            if not written:
+                break
+            payload = payload[written:]
+    finally:
+        os.close(writer)
+
+
+def _append_event(path: Path, line: str) -> None:
+    # The worker owns the handle, including the flush on close. A delayed
+    # write can therefore finish safely after the runner has returned.
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(line)
+
+
+@contextlib.contextmanager
+def _subprocess_reports(sink: str, incomplete: threading.Event | None = None):
+    """Drop diagnostics if a backed-up output would block timeout enforcement."""
+    pending = _report_queue(sink)
+    if incomplete is None:
+        incomplete = threading.Event()
+
+    def enqueue(callback, *args) -> None:
+        try:
+            pending.put_nowait((callback, args, incomplete))
+        except queue.Full:
+            incomplete.set()
+
+    try:
+        yield enqueue
+    finally:
+        # Let a healthy writer drain without waiting indefinitely on a blocked one.
+        flushed = threading.Event()
+        enqueue(flushed.set)
+        if not flushed.wait(0.1):
+            incomplete.set()
+
+
 def _run_subprocess(args: list[str], timeout: int) -> dict:
     """Run a subprocess with execution and HF-download-stall timeouts.
 
-    ``timeout`` starts normally when no Hugging Face download is observed. If a
-    Hub download starts, the execution budget is suspended and reset to its
+    ``timeout`` starts immediately before launching the child, after the monitor
+    process is spawned. A Hub download first observed within the execution
+    budget suspends the deadline. The execution budget is reset to its
     full value after the download completes. Downloads get an independent
     inactivity budget: if an ``*.incomplete`` cache file stops changing for
     ``_HF_DOWNLOAD_STALL_TIMEOUT`` seconds, the process is terminated as an HF
@@ -860,6 +1079,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     inherited pipe handles cannot block the timeout loop or output cleanup.
     Download scans run in a separate process; missing or stale observations
     disable download suspension after ``_HF_DOWNLOAD_MONITOR_TIMEOUT`` seconds.
+    ``event_log_complete`` reports whether all events were written before return.
     """
     env = {
         **os.environ,
@@ -872,11 +1092,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     start = time.perf_counter()
     timed_out = False
     hf_download_stalled = False
-    execution_elapsed = 0.0
-    last_poll = start
     download_was_active = False
-    last_download_progress = start
-    last_download_observation = start
     download_state_known = False
     download_monitor_stalled = False
     last_heartbeat = start
@@ -896,11 +1112,13 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
         )
     )
     pid: int | None = None
+    event_log_incomplete = threading.Event()
 
     with (
         (log_dir / "stdout.log").open("w+b") as stdout_file,
         (log_dir / "stderr.log").open("w+b") as stderr_file,
-        (log_dir / "events.jsonl").open("a", encoding="utf-8") as events_file,
+        _subprocess_reports("console") as console,
+        _subprocess_reports("events", event_log_incomplete) as events,
     ):
 
         def report(event: str, message: str, **details) -> None:
@@ -913,14 +1131,12 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                 "elapsed": round(time.perf_counter() - start, 3),
                 **details,
             }
-            with contextlib.suppress(OSError):
-                events_file.write(json.dumps(record) + "\n")
-                events_file.flush()
-            with contextlib.suppress(OSError):
-                safe_print(
-                    f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
-                    f"stage={stage} pid={pid} {message}"
-                )
+            events(_append_event, log_dir / "events.jsonl", json.dumps(record) + "\n")
+            console(
+                _write_console_report,
+                f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
+                f"stage={stage} pid={pid} {message}",
+            )
 
         report(
             "starting",
@@ -937,59 +1153,138 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             "env": env,
         }
         if platform.system() == "Windows":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            # Assign the job before the child can start workers.
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NO_WINDOW | 0x00000004
+            )  # CREATE_SUSPENDED
         else:
             popen_kwargs["start_new_session"] = True
-        try:
-            proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
-        except OSError as exc:
-            report("spawn_failed", str(exc), error=str(exc))
-            raise
-        pid = proc.pid
-        report("spawned", f"timeout={timeout:g}s")
+        # Launch the observer first so its startup cannot delay reaping a short-lived child.
         monitor: subprocess.Popen | None = None
+        proc: subprocess.Popen | None = None
+        tree: _ProcessTreeGuard | None = None
+        completed_normally = False
         try:
             report("monitor_starting", "starting isolated download scan")
             try:
-                monitor = _start_hf_download_monitor(proc.pid, env, progress_path)
+                monitor = _start_hf_download_monitor(env, progress_path)
                 report("monitor_started", f"monitor_pid={monitor.pid}", monitor_pid=monitor.pid)
             except OSError as exc:
                 download_monitor_stalled = True
                 download_state_known = True
                 report("monitor_disabled", "using execution timeout", error=str(exc))
-                logger.warning("Download monitor unavailable; enforcing execution timeout.")
+
+            child_start = time.perf_counter()
+            last_download_observation = last_download_progress = child_start
+            consumed_until = child_start
+            execution_deadline = child_start + timeout
+            try:
+                proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
+                tree = _ProcessTreeGuard(proc, kill_on_close=False)
+                completion = _ChildExit(proc)
+            except OSError as exc:
+                report("spawn_failed", str(exc), error=str(exc))
+                raise
+            pid = proc.pid
+            if monitor is not None:
+                assert monitor.stdin is not None
+                try:
+                    monitor.stdin.write(f"{pid}\n".encode("ascii"))
+                    monitor.stdin.close()
+                except OSError as exc:
+                    download_monitor_stalled = True
+                    download_state_known = True
+                    report("monitor_disabled", "PID handoff failed", error=str(exc))
+            report("spawned", f"timeout={timeout:g}s")
 
             while True:
-                remaining = max(0.01, timeout - execution_elapsed)
-                try:
-                    proc.wait(timeout=min(_SUBPROCESS_POLL_INTERVAL, remaining))
-                    exit_code = proc.returncode
-                    break
-                except subprocess.TimeoutExpired:
-                    now = time.perf_counter()
-                    download_active = False
+                wait_for = _SUBPROCESS_POLL_INTERVAL
+                if not download_was_active:
+                    remaining = max(0.0, execution_deadline - time.perf_counter())
+                    wait_for = min(wait_for, remaining)
+                now, finished = completion.wait(timeout=wait_for)
+                # A late wake-up may still have an on-time download observation.
+                if (
+                    not finished
+                    or download_was_active
+                    or now > execution_deadline
+                    or now - child_start >= _HF_DOWNLOAD_STALL_TIMEOUT
+                ):
+                    # Keep the last observation across a transient read failure. The
+                    # monitor freshness check below still bounds a stalled observer.
+                    download_active = download_was_active and not download_monitor_stalled
+                    resumed_at = None
                     if not download_monitor_stalled:
-                        try:
-                            snapshot = json.loads(progress_path.read_text(encoding="utf-8"))
-                        except OSError, json.JSONDecodeError:
-                            snapshot = None
+                        # Replaying a completed download can resume execution while
+                        # the next scan is still in flight. The original deadline
+                        # is a lower bound on every reset execution deadline.
+                        deadline = execution_deadline
+                        if download_was_active:
+                            deadline = min(
+                                deadline, last_download_progress + _HF_DOWNLOAD_STALL_TIMEOUT
+                            )
+                        snapshot, now, finished = _read_download_progress(
+                            progress_path,
+                            completion,
+                            now=now,
+                            finished=finished,
+                            deadline=deadline,
+                            last_observation=last_download_observation,
+                        )
                         if snapshot is not None:
                             last_download_observation = snapshot["observed_at"]
                             last_download_progress = snapshot["last_progress"]
+                            stalled_at = snapshot.get("stalled_at")
+                            # An entire download can fit between two reads. Replay each
+                            # eligible completion once, using its actual end as the reset.
+                            for began, ended in snapshot.get("completed", []):
+                                if ended <= consumed_until:
+                                    continue
+                                if began > min(now, execution_deadline):
+                                    break
+                                if stalled_at is not None and began <= stalled_at <= min(
+                                    ended, now
+                                ):
+                                    hf_download_stalled = True
+                                    break
+                                execution_deadline = ended + timeout
+                                consumed_until = ended
+                                download_was_active = False
+                                report(
+                                    "execution_resumed", f"execution budget reset to {timeout:g}s"
+                                )
+                            if snapshot.get("completed"):
+                                _acknowledge_downloads(progress_path, consumed_until)
                             download_active = snapshot["active"]
+                            if download_active:
+                                active_since = snapshot.get(
+                                    "active_since", last_download_observation
+                                )
+                                download_active = download_was_active or active_since <= min(
+                                    now, execution_deadline
+                                )
+                                if (
+                                    download_active
+                                    and stalled_at is not None
+                                    and active_since <= stalled_at <= now
+                                ):
+                                    hf_download_stalled = True
                             download_state_known = True
                         if now - last_download_observation >= _HF_DOWNLOAD_MONITOR_TIMEOUT or (
-                            monitor is not None and monitor.poll() is not None
+                            not finished and monitor is not None and monitor.poll() is not None
                         ):
                             download_monitor_stalled = True
+                            resumed_at = min(
+                                now, last_download_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
+                            )
+                            # A delayed first read may discover both the qualifying
+                            # download and its expired watchdog at once.
+                            download_was_active = download_was_active or download_active
                             download_active = False
                             download_state_known = True
                             if monitor is not None:
                                 with contextlib.suppress(OSError):
                                     monitor.kill()
-                            logger.warning(
-                                "Download monitor unavailable or stale; enforcing execution timeout."
-                            )
                             report(
                                 "monitor_disabled",
                                 "stale or exited; using execution timeout",
@@ -1001,18 +1296,16 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                         if not download_was_active:
                             report("download_active", "execution timeout suspended")
                         download_was_active = True
-                        if now - last_download_progress >= _HF_DOWNLOAD_STALL_TIMEOUT:
-                            hf_download_stalled = True
                     else:
                         if download_was_active:
-                            execution_elapsed = 0.0
+                            execution_deadline = (
+                                now if resumed_at is None else resumed_at
+                            ) + timeout
                             download_was_active = False
                             report("execution_resumed", f"execution budget reset to {timeout:g}s")
-                        else:
-                            execution_elapsed += now - last_poll
-                        if execution_elapsed >= timeout and download_state_known:
-                            timed_out = True
-                    last_poll = now
+                        timed_out = not hf_download_stalled and (
+                            now > execution_deadline or (not finished and now == execution_deadline)
+                        )
 
                     if now - last_heartbeat >= _SUBPROCESS_HEARTBEAT_INTERVAL:
                         output_sizes = (
@@ -1031,7 +1324,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             if download_active
                             else "idle"
                         )
-                        execution_remaining = max(0.0, timeout - execution_elapsed)
+                        execution_remaining = max(0.0, execution_deadline - now)
                         output_idle = now - last_output_progress
                         report(
                             "heartbeat",
@@ -1048,9 +1341,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                         )
                         last_heartbeat = now
 
-                    if not timed_out and not hf_download_stalled:
-                        continue
-
+                if timed_out or hf_download_stalled:
                     reason = (
                         "Hugging Face download stalled"
                         if hf_download_stalled
@@ -1064,24 +1355,47 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     )
                     exit_code = -1
                     break
+                if finished:
+                    exit_code = proc.poll()
+                    completed_normally = True
+                    break
         except KeyboardInterrupt:
             report("interrupted", "stopping subprocess tree; logs retained")
-            safe_print("\n  [Ctrl+C] Killing subprocess...")
+            console(_write_console_report, "\n  [Ctrl+C] Killing subprocess...")
             raise
         finally:
+            use_fallback = tree is None
+            if tree is not None:
+                try:
+                    if not completed_normally:
+                        if proc is not None and platform.system() != "Windows":
+                            _kill_posix_descendants(proc)
+                        tree.terminate()
+                except OSError as exc:
+                    use_fallback = True
+                    report("cleanup_fallback", "process group termination failed", error=str(exc))
+                finally:
+                    tree.close()
             report("cleanup_starting", "reaping subprocess and download monitor")
-            if proc.poll() is None:
-                _kill_process_tree(proc.pid)
-                with contextlib.suppress(OSError):
-                    proc.kill()
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=5)
+            if proc is not None:
+                if proc.poll() is None:
+                    # Job termination can be asynchronous. Avoid an expensive
+                    # second process tree walk while the root is exiting.
+                    if use_fallback:
+                        _kill_process_tree(proc.pid)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
             if monitor is not None:
+                if monitor.stdin is not None and not monitor.stdin.closed:
+                    with contextlib.suppress(OSError):
+                        monitor.stdin.close()
                 with contextlib.suppress(OSError):
                     monitor.kill()
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     monitor.wait(timeout=1)
-            report("cleanup_complete", f"process_returncode={proc.poll()}")
+            report("cleanup_complete", f"process_returncode={proc.poll() if proc else None}")
 
         stdout_size = os.fstat(stdout_file.fileno()).st_size
         stderr_size = os.fstat(stderr_file.fileno()).st_size
@@ -1114,6 +1428,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
         "hf_download_stalled": hf_download_stalled,
         "command": " ".join(str(a) for a in args),
         "log_dir": str(log_dir),
+        "event_log_complete": not event_log_incomplete.is_set(),
     }
 
     # Retry once after clearing caches if the failure was due to disk full.
