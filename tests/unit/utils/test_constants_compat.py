@@ -25,6 +25,8 @@ def test_ep_name_to_alias_remains_available() -> None:
     mapping = _load_compat_constant("EP_NAME_TO_ALIAS")
 
     assert mapping["QNNExecutionProvider"] == "qnn"
+    assert mapping["OpenVINOExecutionProvider"] == "openvino"
+    assert mapping["VitisAIExecutionProvider"] == "vitisai"
     assert mapping["NvTensorRTRTXExecutionProvider"] == "nv_tensorrt_rtx"
 
 

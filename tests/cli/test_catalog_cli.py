@@ -328,6 +328,16 @@ class TestCatalogFilterTask:
 
 
 class TestCatalogFilterEp:
+    @pytest.mark.parametrize(
+        "alias,canonical",
+        [("ov", "openvino"), ("OV", "openvino"), ("vitis", "vitisai"), ("ViTiS", "vitisai")],
+    )
+    def test_documented_ep_aliases_match_canonical_filters(self, alias, canonical, tmp_path):
+        expected = _run_json(tmp_path / "canonical.json", "--ep", canonical)
+        actual = _run_json(tmp_path / "alias.json", "--ep", alias)
+        assert expected
+        assert actual == expected
+
     def test_ep_qnn_returns_only_qnn_models(self, tmp_path: Path) -> None:
         models = _run_json(tmp_path / "qnn.json", "--ep", "qnn")
         assert len(models) > 0
