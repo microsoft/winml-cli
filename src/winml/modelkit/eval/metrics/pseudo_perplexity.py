@@ -24,9 +24,11 @@ class PseudoPerplexityMetric:
 
     def update(self, token_log_probs: torch.Tensor) -> None:
         """Add a 1-D tensor of per-token log-probabilities to the aggregate."""
+        import torch
+
         if token_log_probs.numel() == 0:
             return
-        self._sum_log_p += float(token_log_probs.sum().item())
+        self._sum_log_p += float(token_log_probs.sum(dtype=torch.float64).item())
         self._n += int(token_log_probs.numel())
 
     def compute(self) -> dict[str, Any]:
