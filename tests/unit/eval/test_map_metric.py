@@ -141,6 +141,35 @@ class TestMAPMetricPartialMatch:
 class TestMAPMetricBoxConversion:
     """Test box format and coordinate conversion."""
 
+    @pytest.mark.parametrize("ignored", [False, True])
+    def test_no_retained_boxes_need_no_image_size(self, ignored):
+        reference = {
+            "boxes": [[i / 100 for i in range(1, 5)]] if ignored else [],
+            "labels": [-1] if ignored else [],
+        }
+        result = MAPMetric().compute(
+            predictions=[{"boxes": [], "scores": [], "labels": []}],
+            references=[reference],
+            box_coords="normalized",
+        )
+        assert result["num_ground_truths"] == 0
+
+    @pytest.mark.parametrize("fields", [{}, {"image_size": None}])
+    @pytest.mark.parametrize("box_format", ["xyxy", "xywh"])
+    def test_normalized_boxes_require_image_size(self, fields, box_format):
+        reference = {
+            "boxes": [[i / 100 for i in range(1, 5)]],
+            "labels": [1],
+            **fields,
+        }
+        with pytest.raises(ValueError, match=r"image_size.*required"):
+            MAPMetric().compute(
+                predictions=[{"boxes": [], "scores": [], "labels": []}],
+                references=[reference],
+                box_format=box_format,
+                box_coords="normalized",
+            )
+
     def test_xywh_conversion(self) -> None:
         """GT in xywh format should produce same result as xyxy."""
         metric = MAPMetric()

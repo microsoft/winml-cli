@@ -112,9 +112,10 @@ class MAPMetric:
 
         if box_coords == "normalized":
             image_size = ref.get("image_size")
-            if image_size is not None:
-                w, h = image_size
-                boxes = _denormalize_boxes(boxes, w, h)
+            if image_size is None:
+                raise ValueError("image_size is required for normalized reference boxes.")
+            w, h = image_size
+            boxes = _denormalize_boxes(boxes, w, h)
 
         return {"boxes": boxes, "labels": labels}
 
