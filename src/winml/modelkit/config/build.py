@@ -1176,8 +1176,9 @@ def generate_hf_build_config(
             # HF Auto* classes expose from_config(); base `type` annotation can't see it.
             model = resolved_class.from_config(hf_config)  # type: ignore[attr-defined]
 
-        # Extract input shapes and dtypes from export_config -- NO HARDCODED VALUES
-        input_tensors = [t for t in (export_config.input_tensors or []) if t.shape is not None]
+        # Trace the inputs after applying the same overrides used for full-model export.
+        specs = parent_config.export.input_tensors if parent_config.export is not None else None
+        input_tensors = [t for t in (specs or []) if t.shape is not None]
         input_shapes = [t.concrete_shape() for t in input_tensors]
         input_dtypes = [t.dtype for t in input_tensors]
         input_names = [t.name for t in input_tensors]
