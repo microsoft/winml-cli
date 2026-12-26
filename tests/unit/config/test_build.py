@@ -396,6 +396,40 @@ class TestMergeExportOverrides:
 
         assert merged.export.dynamic_axes == {"input_ids": {0: "batch", 1: "seq"}}
 
+    @pytest.mark.parametrize("new_axis", [32, "replacement"])
+    def test_saved_shape_patch_replaces_only_the_previously_inferred_axes(self, new_axis):
+        def build(axis):
+            return WinMLBuildConfig(
+                export=WinMLExportConfig(
+                    input_tensors=[
+                        InputTensorSpec(name="features", shape=(1, axis)),
+                        InputTensorSpec(name="extra", shape=(1, "other")),
+                    ],
+                    dynamic_axes={"features": {0: "batch"}, "result": {0: "batch"}},
+                )
+            )
+
+        saved = build("original").to_dict()
+        base = WinMLBuildConfig.from_dict(json.loads(json.dumps(saved)))
+        patches = [InputTensorSpec(name="features", shape=(1, new_axis))]
+        merged = merge_export_overrides(base, {"input_tensors": patches})
+
+        assert merged.export.dynamic_axes == build(new_axis).export.dynamic_axes
+        assert base.to_dict() == saved
+
+    def test_input_specs_and_explicit_axes_are_checked_against_the_new_shape(self):
+        base = WinMLBuildConfig(
+            export=WinMLExportConfig(
+                input_tensors=[InputTensorSpec(name="features", shape=("old",))]
+            )
+        )
+        patch = InputTensorSpec(name="features", shape=("updated",))
+        merged = merge_export_overrides(
+            base,
+            {"input_tensors": [patch], "dynamic_axes": {"features": {"0": "updated"}}},
+        )
+        assert merged.export.dynamic_axes == {patch.name: {0: patch.shape[0]}}
+
     def test_preserves_unlisted_inputs_and_fields(self) -> None:
         base = self._base()
         patches = [InputTensorSpec(name="input_ids", shape=("batch", "seq"))]
