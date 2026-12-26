@@ -275,6 +275,9 @@ class WinMLBuildConfig:
         """Generate deterministic cache key for caching pipeline outputs."""
         components = self.to_dict()
         components.pop("auto", None)
+        # Compiler logging does not affect the generated artifacts.
+        if components["compile"] is not None:
+            components["compile"].pop("verbose", None)
         json_str = json.dumps(components, sort_keys=True)
         return hashlib.sha256(json_str.encode()).hexdigest()[:16]
 
