@@ -67,6 +67,8 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         needs a first token to condition on and at least one token to score).
         """
         num_tokens = self._int_param("num_tokens")
+        if num_tokens < 2:
+            raise ValueError(f"num_tokens must be at least 2; got {num_tokens}.")
         seqlen = self._int_param("seqlen")
         if seqlen < 2:
             raise ValueError(f"seqlen must be at least 2; got {seqlen}.")
