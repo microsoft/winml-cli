@@ -521,16 +521,17 @@ def resolve_cache(model_id: str) -> CacheInfo:
 
                 for stage in pipeline_stages:
                     ms = manifest_stages.get(stage)
-                    if ms and ms.status == "completed":
-                        filename = ms.filename
-                        artifact = model_dir / filename if filename else None
-                        size_bytes = (
-                            artifact.stat().st_size if artifact and artifact.exists() else 0
-                        )
+                    artifact = (
+                        model_dir / ms.filename
+                        if ms and ms.status == "completed" and ms.filename
+                        else None
+                    )
+                    if artifact is not None and artifact.is_file():
+                        size_bytes = artifact.stat().st_size
                         stage_info = CacheStageInfo(
                             stage=stage,
                             cached=True,
-                            path=str(artifact) if artifact else None,
+                            path=str(artifact),
                             size_mb=round(size_bytes / (1024 * 1024), 2),
                         )
                         total_cached += 1
@@ -562,7 +563,7 @@ def resolve_cache(model_id: str) -> CacheInfo:
             # Parse stage from filename: {cache_key}_{stage}.onnx
             stem = f.stem
             last_sep = stem.rfind("_")
-            if last_sep > 0:
+            if last_sep > 0 and f.is_file():
                 stage_name = stem[last_sep + 1 :]
                 cached_files[stage_name] = f
 
