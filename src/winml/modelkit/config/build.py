@@ -828,6 +828,12 @@ def _merge_compile_override(
     target_changed = provider_changed or override.get("device", device) != device
     if preserve_target:
         override = {**override, "execution_provider": provider, "device": device}
+        # QAIRT selects the QNN session independently of the provider fields.
+        # Keep portable ORT backends when moving to a different provider.
+        if normalize_ep_name(provider) != "QNNExecutionProvider":
+            override.pop("qnn_sdk_root", None)
+            if override.get("compiler") == "qairt":
+                override.pop("compiler")
         options = override.get("provider_options")
         if isinstance(options, dict) and "device_type" in options:
             override["provider_options"] = {k: v for k, v in options.items() if k != "device_type"}

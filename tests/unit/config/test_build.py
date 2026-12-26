@@ -3562,6 +3562,27 @@ class TestConfigOnnxAutoDetect:
         assert data["quant"] == quant.to_dict() | {"samples": 3}
         assert data["compile"] == resolved.to_dict() | {"validate": False}
 
+    @pytest.mark.parametrize(
+        "ep,compiler", [("openvino", "qairt"), ("openvino", "ort_session"), ("qnn", "qairt")]
+    )
+    def test_sparse_onnx_explicit_ep_keeps_only_compatible_compiler_settings(
+        self, tmp_path, ep, compiler
+    ):
+        saved = WinMLCompileConfig.for_qnn(device="npu")
+        saved.ep_config.compiler = compiler
+        saved.ep_config.qnn_sdk_root = tmp_path
+        saved.ep_config.embed_context = True
+        with patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu"]):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target={"ep": ep}
+            )
+        expected = resolved.to_dict() | {"embed_context": True}
+        if ep == saved.ep_config.provider:
+            expected["qnn_sdk_root"] = str(tmp_path)
+        if ep == saved.ep_config.provider or compiler == "ort_session":
+            expected["compiler"] = compiler
+        assert data["compile"] == expected
+
     def test_sparse_onnx_explicit_device_keeps_compatible_provider_options(self, tmp_path):
         options = {"device_type": "GPU", "htp_performance_mode": "burst"}
         data, _, resolved = self._run_sparse_onnx(
