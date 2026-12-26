@@ -583,6 +583,69 @@ class TestQuantizePrecisionValidation:
         assert "not a supported quantization precision" in r.output
         assert ran["called"] is False
 
+    @pytest.mark.parametrize("invalid", ["banana", "w4a4", "fp32"])
+    def test_rejects_invalid_later_precision_before_pipeline_runs(self, tmp_path, invalid):
+        from winml.modelkit.quant import Quantizer, QuantizeResult
+
+        model, _ = TestQuantizeCliConfigPrecedence._setup(tmp_path)
+        output = tmp_path / "new" / "result.onnx"
+        with patch.object(
+            Quantizer, "run", return_value=QuantizeResult(success=True, output_path=output)
+        ) as run:
+            result = self._invoke(
+                ["-m", str(model), "-p", "int8", "-p", invalid, "-o", str(output)]
+            )
+
+        assert result.exit_code != 0, result.output
+        assert invalid in result.output
+        assert "not a supported quantization precision" in result.output
+        run.assert_not_called()
+        assert not output.parent.exists()
+
+    @pytest.mark.parametrize(
+        "precisions, options, use_config",
+        [
+            (("int8", "w8a16", "int16", "auto"), [], False),
+            (("int16", "int8"), ["--weight-type", "int8"], False),
+            (("int8", "int16"), ["--activation-type", "int8"], False),
+            (("INT16", "dynamic", "int4", "W4A32", "fp16"), ["--reduce-range"], False),
+            (("auto", "int8", "dynamic", "int16"), [], True),
+            (("int16", "auto"), ["--activation-type", "int8"], True),
+        ],
+    )
+    def test_each_pipeline_pass_matches_its_standalone_config(
+        self, tmp_path, precisions, options, use_config
+    ):
+        from winml.modelkit.quant import Quantizer, QuantizeResult
+
+        model, path = TestQuantizeCliConfigPrecedence._setup(tmp_path)
+        args = ["-m", str(model), *options]
+        config_flags = []
+        if use_config:
+            path.write_text('{"quant": {"weight_type": "int8", "activation_type": "uint16"}}')
+            config_flags = ["-c", str(path)]
+        expected = []
+        for p in precisions:
+            # Only passes without explicit static dtypes inherit these JSON defaults.
+            defaults = config_flags if p in {"auto", "dynamic"} else []
+            single, _ = TestQuantizeCliConfigPrecedence._captured_config(
+                [*args, *defaults, "-p", p], tmp_path
+            )
+            expected.append(single)
+        flags = [flag for p in precisions for flag in ("-p", p)]
+        with patch.object(
+            Quantizer,
+            "run",
+            autospec=True,
+            return_value=QuantizeResult(success=True, output_path=tmp_path / "result.onnx"),
+        ) as run:
+            result = self._invoke([*args, *config_flags, *flags])
+
+        assert result.exit_code == 0, result.output
+        run.assert_called_once()
+        passes = run.call_args.args[0].passes
+        assert [step.config for step in passes] == expected
+
 
 class TestQuantizeMultiPrecisionDiskFull:
     """The multi-precision pipeline drives Quantizer directly (bypassing
