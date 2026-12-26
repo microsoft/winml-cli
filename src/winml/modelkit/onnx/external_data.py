@@ -26,7 +26,13 @@ import numpy as np
 import onnx
 from onnx import external_data_helper
 
-from .persistence import _cleanup_partial_save, _raise_save_error, load_onnx, save_onnx
+from .persistence import (
+    ONNXSaveError,
+    _cleanup_partial_save,
+    _raise_save_error,
+    load_onnx,
+    save_onnx,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -233,19 +239,33 @@ def copy_onnx_model(
     Args:
         src: Source ONNX model path.
         dst: Destination ONNX model path.
+
+    Raises:
+        ONNXSaveError: A destination overlaps a source file or the copy fails.
     """
     src = Path(src).resolve()
     dst = Path(dst).resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        try:
-            external_files = get_external_data_files(src)
-        except Exception:
-            # Not a valid ONNX file or can't parse — fall back to simple copy
-            shutil.copy2(src, dst)
-            return
+        external_files = get_external_data_files(src)
+    except Exception:
+        # Preserve the simple file copy fallback for unparseable inputs.
+        external_files = []
 
+    # Check before entering the cleanup handler. A failed self-copy must not
+    # cause an original model or external weight to be treated as a partial save.
+    dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
+    inputs = [src, *(src.parent / name for name in external_files)]
+    for target in (dst, dst_data):
+        if (
+            target is not None
+            and target.exists()
+            and any(path.exists() and target.samefile(path) for path in inputs)
+        ):
+            raise ONNXSaveError(f"Copy destination overlaps an input file: {target}", path=target)
+
+    try:
         if not external_files:
             # No external data — simple copy
             shutil.copy2(src, dst)
@@ -261,7 +281,7 @@ def copy_onnx_model(
         # A failed copy (commonly disk-full) can leave a truncated destination
         # and/or .data sidecar behind. Remove them and surface a clear error
         # instead of letting a later stage load the corrupt model.
-        _cleanup_partial_save(dst, dst.parent / f"{dst.name}.data")
+        _cleanup_partial_save(dst, dst_data)
         _raise_save_error(e, dst)
 
     logger.debug(

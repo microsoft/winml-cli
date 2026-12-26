@@ -137,6 +137,57 @@ class TestHasExternalData:
 class TestCopyOnnxModel:
     """Tests for copy_onnx_model()."""
 
+    @pytest.mark.parametrize("external", [False, True])
+    def test_self_copy_preserves_inputs(self, tmp_path: Path, external: bool) -> None:
+        src = tmp_path / "model.onnx"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=external,
+            location=src.name + ".data",
+            size_threshold=0,
+        )
+        originals = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, src)
+
+        for path, content in originals.items():
+            assert path.read_bytes() == content
+
+    def test_copy_rejects_hard_link_to_source(self, tmp_path: Path) -> None:
+        src = tmp_path / "model.onnx"
+        dst = tmp_path / "out.onnx"
+        onnx.save(_make_small_model(), src)
+        dst.hardlink_to(src)
+        original = src.read_bytes()
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert dst.samefile(src)
+        assert src.read_bytes() == original
+
+    @pytest.mark.parametrize("target", ["out.onnx", "out.onnx.data"])
+    def test_copy_rejects_destination_overlapping_weights(
+        self, tmp_path: Path, target: str
+    ) -> None:
+        src = tmp_path / "model.onnx"
+        dst = tmp_path / "out.onnx"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=True,
+            location=target,
+            size_threshold=0,
+        )
+        originals = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert {path: path.read_bytes() for path in tmp_path.iterdir()} == originals
+
     def test_copy_no_external_data(self, tmp_path: Path) -> None:
         """Copy model without external data — simple file copy."""
         model = _make_small_model()
@@ -293,6 +344,10 @@ class TestCopyOnnxModelDiskFull:
         src = tmp_path / "src.onnx"
         dst = tmp_path / "out" / "dst.onnx"
         onnx.save(_make_small_model(), str(src))  # valid, no external data
+        # This model has no external data, so the copy never writes this file.
+        unrelated = dst.with_name(dst.name + ".data")
+        unrelated.parent.mkdir()
+        unrelated.touch()
 
         def _failing_copy2(_s: object, d: object, *_a: object, **_k: object) -> None:
             from pathlib import Path as _Path
@@ -312,3 +367,4 @@ class TestCopyOnnxModelDiskFull:
         assert "disk space" in str(err).lower()
         # The truncated destination must not be left behind.
         assert not dst.exists()
+        assert unrelated.exists()
