@@ -1872,8 +1872,9 @@ class TestFindSubmodulesByClass:
         assert len(results) == 1
         assert results[0].input_names == ["value"]
 
-    def test_torchinfo_uses_resolved_names_for_keyword_only_input(self) -> None:
-        """The hierarchy pass must bind keyword-only model inputs by name."""
+    @pytest.mark.parametrize("dtype", ["float32", "bool", "bfloat16"])
+    def test_torchinfo_uses_resolved_names_for_keyword_only_input(self, dtype: str) -> None:
+        """Bind keyword-only inputs by name and preserve their resolved dtype."""
         import torch
         from torch import nn
 
@@ -1895,12 +1896,13 @@ class TestFindSubmodulesByClass:
             KeywordOnlyWrapper(),
             "TargetLayer",
             input_shapes=[(1, 8)],
-            input_dtypes=["float32"],
+            input_dtypes=[dtype],
             input_names=["required_input"],
         )
 
         assert len(results) == 1
         assert results[0].input_names == ["value"]
+        assert results[0].input_dtypes == [dtype]
 
     def test_unnamed_input_uses_positional_torchinfo_binding(self) -> None:
         """A missing tensor name must retain positional model invocation."""

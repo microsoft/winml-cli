@@ -1583,6 +1583,7 @@ def _get_dtype_map() -> dict[str, torch.dtype]:
     import torch
 
     return {
+        "bfloat16": torch.bfloat16,
         "float16": torch.float16,
         "float32": torch.float32,
         "float64": torch.float64,
@@ -1793,7 +1794,7 @@ def _build_dummy_inputs(
         torch_dtype = dtype_map.get(dtype_str, torch.float32) if dtype_str else torch.float32
         configured_name = input_names[i] if input_names and i < len(input_names) else None
         input_name = configured_name or f"input_{i}"
-        if torch_dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+        if not torch_dtype.is_floating_point:
             inputs[input_name] = torch.ones(shape, dtype=torch_dtype)
         else:
             inputs[input_name] = torch.randn(shape, dtype=torch_dtype)
