@@ -842,10 +842,9 @@ def _read_download_progress(progress_path: Path, deadline: float, now: float) ->
     for attempt in range(_HF_PUBLICATION_RETRIES + 1):
         if attempt:
             time.sleep(_HF_PUBLICATION_RETRY_SECONDS)
-        try:
+        # A missing or locked publication leaves the last valid snapshot in effect.
+        with contextlib.suppress(OSError, json.JSONDecodeError):
             snapshot = json.loads(progress_path.read_text(encoding="utf-8"))
-        except OSError, json.JSONDecodeError:
-            pass
         if now < deadline or (
             snapshot is not None and (snapshot["active"] or snapshot["observed_at"] >= deadline)
         ):
