@@ -5,12 +5,13 @@
 
 """Unit tests for align_labels and _filter_unsupported_labels."""
 
+import json
 from unittest.mock import patch
 
 import pytest
 from datasets import ClassLabel, Dataset, Features, Sequence, Value
 
-from winml.modelkit.eval import DatasetConfig, WinMLEvaluator
+from winml.modelkit.eval import DatasetConfig, WinMLEvaluationConfig, WinMLEvaluator
 from winml.modelkit.utils.eval_utils import DatasetValidationError
 
 
@@ -69,6 +70,30 @@ def make_ner_dataset(tag_seqs, names):
 
 
 class TestGetLabelMappingPriority:
+    @pytest.mark.parametrize("nested_build_config", [False, True])
+    def test_json_roundtrip_preserves_user_mapping_and_aligned_labels(self, nested_build_config):
+        names = [f"class{i}" for i in range(2)]
+        ev = make_evaluator(label2id={name: i for i, name in enumerate(names)})
+        mapping = {name: len(names) - i - 1 for i, name in enumerate(names)}
+        config = WinMLEvaluationConfig(dataset=DatasetConfig(path="test", label_mapping=mapping))
+        serialized = json.loads(json.dumps(config.to_dict()))
+        if nested_build_config:
+            from winml.modelkit.config import WinMLBuildConfig
+
+            restored = WinMLBuildConfig.from_dict({"eval": serialized}).eval
+            assert restored is not None
+        else:
+            restored = WinMLEvaluationConfig.from_dict(serialized)
+        dataset = make_dataset(list(range(len(names))), names)
+        expected = ev.align_labels(dataset, config.dataset)
+        actual = ev.align_labels(dataset, restored.dataset)
+        assert actual.to_dict() == expected.to_dict()
+        assert restored.dataset.label_mapping == mapping
+
+    @pytest.mark.parametrize("dataset", [{}, {"label_mapping": None}])
+    def test_missing_mapping_still_defaults_to_none(self, dataset):
+        assert WinMLEvaluationConfig.from_dict({"dataset": dataset}).dataset.label_mapping is None
+
     def test_user_mapping_wins(self):
         ev = make_evaluator(label2id={"cat": 0, "dog": 1})
         ds_config = DatasetConfig(
