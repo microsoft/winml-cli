@@ -136,6 +136,22 @@ class TestKeypointAPMetricImperfect:
 class TestKeypointAPMetricMismatch:
     """A non-COCO keypoint layout must fail early with a clear message."""
 
+    @pytest.mark.parametrize("extra", [1, 2])
+    @pytest.mark.parametrize("kind", ["prediction", "reference"])
+    def test_partial_keypoint_rejected_even_without_matching_instances(self, extra, kind):
+        points = _coco_person_keypoints(100.0, 100.0)
+        points.extend(points[:extra])
+        predictions = []
+        references = []
+        if kind == "prediction":
+            predictions.append({"image_id": 1, "keypoints": points, "score": 1.0})
+        else:
+            references.append(
+                {"image_id": 1, "keypoints": points, "bbox": [0, 0, 200, 200], "area": 40000}
+            )
+        with pytest.raises(ValueError, match=rf"{kind}.*triples"):
+            KeypointAPMetric().compute(predictions, references)
+
     def test_mismatched_keypoint_count_raises(self):
         # Model predicts 52 keypoints (e.g. SynthPose) against COCO-17 ground truth.
         pred_kpts = [0.0, 0.0, 1.0] * 52
