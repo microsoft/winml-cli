@@ -1496,6 +1496,8 @@ def build(
                         else:
                             component_config.compile = copy.deepcopy(config.compile)
                         component_config.convert = copy.deepcopy(config.convert)
+                        if config.skip_optimize:
+                            component_config.skip_optimize = True
 
                         try:
                             component_config.validate()
