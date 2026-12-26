@@ -307,11 +307,7 @@ def config(
     ep_name = _reject_ep_source(ep, "winml config")
 
     try:
-        from ..config import (
-            WinMLBuildConfig,
-            generate_hf_build_config,
-            generate_onnx_build_config,
-        )
+        from ..config import generate_hf_build_config, generate_onnx_build_config
 
         # Hub-hosted ONNX (e.g. ``onnx-community/sam3-tracker-ONNX/onnx/...``)
         # is downloaded once and treated as a local .onnx file thereafter.
@@ -395,7 +391,15 @@ def config(
             cli_utils.is_cli_provided(ctx, name) for name in ("device", "precision", "ep")
         )
         if hf_model and _hf_is_onnx:
-            onnx_override = WinMLBuildConfig.from_dict(override) if override is not None else None
+            # A config file alone historically disables omitted ONNX stages.
+            # Keep explicit target settings sparse. Compilation already defaults off.
+            if (
+                override is not None
+                and not policy_overrides_config
+                and backend != "cgc"
+                and not cli_utils.is_cli_provided(ctx, "quant")
+            ):
+                override.setdefault("quant", None)
             config_obj = generate_onnx_build_config(
                 hf_model,
                 task=task,
@@ -403,7 +407,7 @@ def config(
                 precision=precision,
                 ep=ep_name,
                 backend=backend,
-                override=onnx_override,
+                override=override,
             )
 
             # Apply --no-quant / --no-compile overrides

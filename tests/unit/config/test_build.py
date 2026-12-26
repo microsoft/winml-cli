@@ -3449,6 +3449,43 @@ class TestConfigOnnxAutoDetect:
         assert output_data["quant"] is not None
         assert output_data["compile"] is None
 
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"optim": {"gelu_fusion": True}},
+            {"quant": {"samples": 3}},
+            {"compile": {"embed_context": True}},
+            {"quant": None},
+            {"compile": None},
+        ],
+    )
+    def test_sparse_onnx_override_keeps_explicit_target_settings(self, tmp_path, override) -> None:
+        onnx_file = tmp_path / "model.onnx"
+        onnx_file.touch()
+        override_file = tmp_path / "override.json"
+        override_file.write_text(json.dumps(override), encoding="utf-8")
+        output_file = tmp_path / "result.json"
+        target = {"device": "npu", "ep": "qnn", "precision": "w8a16"}
+        quant, compile_config = resolve_quant_compile_config(**target)
+        assert quant is not None and compile_config is not None
+        args = ["-m", str(onnx_file), "-c", str(override_file), "-o", str(output_file), "--compile"]
+        for key, value in target.items():
+            args.extend([f"--{key}", value])
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+        ):
+            result = CliRunner().invoke(config_command, args)
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(output_file.read_text(encoding="utf-8"))
+        assert data["export"] is None
+        assert data["optim"] == override.get("optim", {})
+        for stage, resolved in (("quant", quant), ("compile", compile_config)):
+            patch_data = override.get(stage, {})
+            expected = None if patch_data is None else resolved.to_dict() | patch_data
+            assert data[stage] == expected
+
     def test_config_onnx_suffix_not_exists_uses_hf(
         self,
         tmp_path,

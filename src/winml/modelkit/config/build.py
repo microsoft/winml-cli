@@ -678,6 +678,11 @@ def generate_onnx_build_config(
 
     # User override has highest priority — applied last
     if override:
+        if isinstance(override, dict):
+            override = _deserialize_sparse_build_override(override)
+            override.pop("export", None)
+            if "compile" in override:
+                config = _merge_compile_override(config, override.pop("compile"))
         config = merge_config(config, override)
         # Preserve export=None sentinel for ONNX builds.
         # merge_config may reconstruct a default WinMLExportConfig from the
