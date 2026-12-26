@@ -1623,6 +1623,35 @@ class TestIgnoredCacheFlags:
 class TestEvalFormatJson:
     """Test --format json produces structured JSON to stdout."""
 
+    def test_json_stdout_is_the_complete_report_without_progress(self, tmp_path):
+        from winml.modelkit.commands.eval import eval as eval_cmd
+
+        output = tmp_path / "report.json"
+        args = [
+            "-m",
+            "test/model",
+            "--task",
+            "text-classification",
+            "--device",
+            "cpu",
+            "--dataset",
+            "test-data",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+        with (
+            patch("winml.modelkit.eval.evaluate.load_model"),
+            patch("winml.modelkit.eval.evaluate.get_evaluator_class") as resolve,
+        ):
+            resolve.return_value.return_value.compute.return_value = {}
+            result = CliRunner().invoke(eval_cmd, args)
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == json.loads(output.read_text(encoding="utf-8"))
+        assert "Loading model" in result.stderr
+
     def test_format_json_produces_valid_json(self):
         """_write_and_display with json_mode=True emits parseable JSON."""
         from unittest.mock import MagicMock
