@@ -329,7 +329,7 @@ class TestShouldSkipWinmlQuant:
 
     @pytest.mark.parametrize(
         "ep",
-        ["vitisai", "VitisAI", "VITISAI", "VitisAIExecutionProvider"],
+        ["vitis", "vitisai", "VitisAI", "VITISAI", "VitisAIExecutionProvider"],
     )
     def test_vitisai_skips_quant(self, run_eval, ep):
         assert run_eval._should_skip_winml_quant(ep) is True
@@ -3040,7 +3040,7 @@ class TestReleaseRegistry:
         path.write_text(json.dumps({"schema_version": 1, "models": rows}), encoding="utf-8")
         return path, entries, by_column
 
-    @pytest.mark.parametrize("ep", ["OPENVINO", "openvino", "OpenVINOExecutionProvider"])
+    @pytest.mark.parametrize("ep", ["ov", "OPENVINO", "openvino", "OpenVINOExecutionProvider"])
     def test_target_precision_and_registry_metadata(self, run_eval, release_table, ep):
         path, registry, by_column = release_table
         loader = sys.modules["utils.registry"].load_release_registry
@@ -3181,7 +3181,7 @@ class TestReleaseRegistry:
         path, registry, _ = release_table
         with pytest.raises(ValueError, match="no target"):
             sys.modules["utils.registry"].load_release_registry(
-                path, registry, ep="ov", device="gpu"
+                path, registry, ep="unknown-ep", device="gpu"
             )
 
     def test_missing_registry_entry_keeps_table_model_task(self, run_eval, release_table):
