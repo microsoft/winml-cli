@@ -69,6 +69,7 @@ import logging
 import math
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess
@@ -979,6 +980,39 @@ class _ChildExit:
         return self._finished_at, True
 
 
+@functools.cache
+def _console_queue() -> queue.Queue:
+    """Share one bounded writer so a blocked console cannot accumulate threads."""
+    pending: queue.Queue = queue.Queue(maxsize=64)
+
+    def write() -> None:
+        while True:
+            callback, args = pending.get()
+            with contextlib.suppress(OSError, ValueError):
+                callback(*args)
+
+    _thread.start_new_thread(write, ())
+    return pending
+
+
+@contextlib.contextmanager
+def _subprocess_console():
+    """Keep terminal output best-effort. The retained event file remains complete."""
+    pending = _console_queue()
+
+    def enqueue(callback, *args) -> None:
+        with contextlib.suppress(queue.Full):
+            pending.put_nowait((callback, args))
+
+    try:
+        yield enqueue
+    finally:
+        # Give ordinary consoles a chance to flush without waiting for a full pipe.
+        flushed = threading.Event()
+        enqueue(flushed.set)
+        flushed.wait(0.1)
+
+
 def _run_subprocess(args: list[str], timeout: int) -> dict:
     """Run a subprocess with execution and HF-download-stall timeouts.
 
@@ -1031,6 +1065,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
         (log_dir / "stdout.log").open("w+b") as stdout_file,
         (log_dir / "stderr.log").open("w+b") as stderr_file,
         (log_dir / "events.jsonl").open("a", encoding="utf-8") as events_file,
+        _subprocess_console() as console,
     ):
 
         def report(event: str, message: str, **details) -> None:
@@ -1046,11 +1081,11 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             with contextlib.suppress(OSError):
                 events_file.write(json.dumps(record) + "\n")
                 events_file.flush()
-            with contextlib.suppress(OSError):
-                safe_print(
-                    f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
-                    f"stage={stage} pid={pid} {message}"
-                )
+            console(
+                safe_print,
+                f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
+                f"stage={stage} pid={pid} {message}",
+            )
 
         report(
             "starting",
@@ -1087,7 +1122,9 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                 download_monitor_stalled = True
                 download_state_known = True
                 report("monitor_disabled", "using execution timeout", error=str(exc))
-                logger.warning("Download monitor unavailable; enforcing execution timeout.")
+                console(
+                    logger.warning, "Download monitor unavailable; enforcing execution timeout."
+                )
 
             child_start = time.perf_counter()
             last_download_observation = last_download_progress = child_start
@@ -1130,11 +1167,14 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     download_active = download_was_active and not download_monitor_stalled
                     resumed_at = None
                     if not download_monitor_stalled:
-                        deadline = (
-                            last_download_progress + _HF_DOWNLOAD_STALL_TIMEOUT
-                            if download_was_active
-                            else execution_deadline
-                        )
+                        # Replaying a completed download can resume execution while
+                        # the next scan is still in flight. The original deadline
+                        # is a lower bound on every reset execution deadline.
+                        deadline = execution_deadline
+                        if download_was_active:
+                            deadline = min(
+                                deadline, last_download_progress + _HF_DOWNLOAD_STALL_TIMEOUT
+                            )
                         snapshot, now, finished = _read_download_progress(
                             progress_path,
                             completion,
@@ -1197,8 +1237,9 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             if monitor is not None:
                                 with contextlib.suppress(OSError):
                                     monitor.kill()
-                            logger.warning(
-                                "Download monitor unavailable or stale; enforcing execution timeout."
+                            console(
+                                logger.warning,
+                                "Download monitor unavailable or stale; enforcing execution timeout.",
                             )
                             report(
                                 "monitor_disabled",
@@ -1276,7 +1317,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     break
         except KeyboardInterrupt:
             report("interrupted", "stopping subprocess tree; logs retained")
-            safe_print("\n  [Ctrl+C] Killing subprocess...")
+            console(safe_print, "\n  [Ctrl+C] Killing subprocess...")
             raise
         finally:
             use_fallback = tree is None
