@@ -1142,6 +1142,10 @@ def generate_hf_build_config(
             parent_config = _merge_compile_override(parent_config, compile_override)
 
     if policy_overrides_config:
+        # An explicit target can re-enable quantization after a JSON null.
+        # Start from the generated calibration settings so the model identity survives.
+        if parent_config.quant is None:
+            parent_config.quant = generated_quant
         _apply_target_policy(
             parent_config,
             device=device,
