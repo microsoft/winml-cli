@@ -340,6 +340,20 @@ from winml.modelkit.eval.mask_generation_evaluator import (  # noqa: E402
 
 
 class TestPreprocessForProfileSam2:
+    @pytest.mark.parametrize("portrait", [False, True])
+    def test_narrow_image_retains_content_through_mask_resize(self, portrait):
+        target = SAM2_PROFILE.target_size
+        size = (1, 3 * target) if portrait else (3 * target, 1)
+        image = Image.new("RGB", size, color="white")
+        pixels, _, _, height, width = _preprocess_for_profile(SAM2_PROFILE, image)
+        assert (width, height) == ((1, target) if portrait else (target, 1))
+        # Use the content channel as a mask so any retained padding is visible.
+        mask = _postprocess_for_profile(
+            SAM2_PROFILE, pixels[0, 0], image.height, image.width, height, width
+        )
+        assert mask.shape == (image.height, image.width)
+        assert mask.all()
+
     def test_shape_and_dtype(self) -> None:
         img = Image.new("RGB", (640, 480), color=(128, 128, 128))
         pv, sx, sy, new_h, new_w = _preprocess_for_profile(SAM2_PROFILE, img)
