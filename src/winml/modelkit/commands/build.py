@@ -2165,9 +2165,11 @@ def _build_hf_pipeline(
 
     # Clean old artifacts on rebuild
     if rebuild:
-        pattern = f"{cache_key}_*.onnx" if cache_key else "*.onnx"
-        for old in output_dir.glob(pattern):
-            old.unlink()
+        from ..build.common import _clean_rebuild_outputs
+
+        _clean_rebuild_outputs(
+            output_dir, export_path, optimized_path, quantized_path, compiled_path, final_path
+        )
 
     current_path = export_path
 
@@ -2305,10 +2307,11 @@ def _build_onnx_pipeline(
     stage_timings: list[tuple[str, float | None]] = []
 
     if rebuild:
-        for old in output_dir.glob("*.onnx"):
-            old.unlink()
-        for old in output_dir.glob("*.onnx.data"):
-            old.unlink()
+        from ..build.common import _clean_rebuild_outputs
+
+        _clean_rebuild_outputs(
+            output_dir, optimized_path, quantized_path, compiled_path, final_path, source=onnx_path
+        )
 
     # Copy input ONNX to output dir
     current_path = output_dir / onnx_path.name

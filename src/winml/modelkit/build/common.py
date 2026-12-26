@@ -32,6 +32,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _clean_rebuild_outputs(output_dir: Path, *stages: Path, source: Path | None = None) -> None:
+    """Remove only the named outputs for this build, before rerunning its stages."""
+    if any(stage.parent != output_dir for stage in stages):
+        raise ValueError("Build artifacts must be directly inside the output directory.")
+
+    outputs = list(stages)
+    if source is not None:
+        from ..onnx import get_external_data_files
+
+        # ONNX rebuilds also clean the stage-specific external data files.
+        outputs.extend(stage.with_suffix(".onnx.data") for stage in stages)
+        destinations = {path.resolve() for path in outputs}
+        source = source.resolve()
+        if source in destinations:
+            raise ValueError("Input model would be overwritten. Choose another output directory.")
+        # An input can keep external weights inside a nested output directory.
+        if any(path.exists() for path in outputs) and any(
+            (source.parent / name).resolve() in destinations
+            for name in get_external_data_files(source)
+        ):
+            raise ValueError("Input weights would be overwritten. Choose another output directory.")
+
+    for path in outputs:
+        path.unlink(missing_ok=True)
+
+
 @dataclass
 class StagesResult:
     """Outcome of :func:`run_build_stages`.
