@@ -42,6 +42,10 @@ class _ModelLoaderKind(Enum):
     PRETRAINED = auto()
 
 
+class _UnsupportedAdapterSelectionError(ValueError):
+    """The selected loader cannot honor an explicit adapter LUID."""
+
+
 def _select_model_loader(config: WinMLEvaluationConfig) -> _ModelLoaderKind:
     """Select the model-loading path shared by loading and CLI diagnostics."""
     if config.runtime == "pytorch":
@@ -358,6 +362,20 @@ def load_model(
     from ..utils import cli as cli_utils
 
     loader = _select_model_loader(config)
+    # These loaders create their own sessions and bypass registry.auto_device.
+    if config.device_luid is not None and loader in (
+        _ModelLoaderKind.GENAI,
+        _ModelLoaderKind.EVALUATOR_MANAGED,
+    ):
+        source = (
+            "GenAI bundles"
+            if loader is _ModelLoaderKind.GENAI
+            else "evaluator-managed composite inputs"
+        )
+        raise _UnsupportedAdapterSelectionError(
+            f"--device-luid (eval.device_luid) is not supported for {source}."
+        )
+
     if loader is _ModelLoaderKind.PYTORCH:
         if config.model_id is None:
             raise ValueError("model_id is required for native Hugging Face evaluation.")
@@ -827,6 +845,8 @@ def evaluate(
         console.print("\n[bold]Loading model...[/bold]")
         try:
             model = load_model(config)
+        except _UnsupportedAdapterSelectionError:
+            raise
         except Exception as error:
             raise ValueError(
                 f"Failed to load model '{config.model_id}'. "
