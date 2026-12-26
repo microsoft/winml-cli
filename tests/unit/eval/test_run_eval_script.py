@@ -14,6 +14,7 @@ for EPs run on the unquantized variant (currently VitisAI).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
 import sys
@@ -399,6 +400,31 @@ class TestKillProcessTree:
 
 
 class TestRunSubprocessTimeouts:
+    @staticmethod
+    @contextlib.contextmanager
+    def _controlled_child(run_eval, **kwargs):
+        """Use the test clock for completion and never assign mock PIDs to OS jobs."""
+
+        def observe(child):
+            def wait(timeout):
+                try:
+                    child.wait(timeout=timeout)
+                except run_eval.subprocess.TimeoutExpired:
+                    return run_eval.time.perf_counter(), False
+                return run_eval.time.perf_counter(), True
+
+            return SimpleNamespace(wait=wait)
+
+        with (
+            patch.object(run_eval.subprocess, "Popen", **kwargs),
+            patch.object(run_eval, "_ProcessTreeGuard") as guard,
+            patch.object(run_eval, "_ChildExit", side_effect=observe),
+            patch.object(run_eval, "_kill_process_tree") as fallback,
+        ):
+            yield guard.return_value
+            guard.return_value.close.assert_called_once()
+            fallback.assert_not_called()
+
     _HF_CACHE_ENV_VARS = (
         "HF_HOME",
         "HF_HUB_CACHE",
@@ -523,20 +549,19 @@ class TestRunSubprocessTimeouts:
         with (
             self._cache_env(run_eval, **{cache_variable: tmp_path}),
             patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
-            patch.object(run_eval.subprocess, "Popen", return_value=proc),
+            self._controlled_child(run_eval, return_value=proc) as tree,
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
             patch.object(run_eval, "_process_tree_open_paths", side_effect=open_paths),
-            patch.object(run_eval, "_kill_process_tree") as kill_tree,
             patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 2.0),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
 
         assert observed, "The actual cache snapshot must detect the owned download"
         if result["timeout"]:
-            kill_tree.assert_called_once_with(proc.pid)
+            tree.terminate.assert_called_once()
             proc.kill.assert_called_once()
         else:
-            kill_tree.assert_not_called()
+            tree.terminate.assert_not_called()
             proc.kill.assert_not_called()
         return result
 
@@ -614,16 +639,15 @@ class TestRunSubprocessTimeouts:
             patch.object(
                 run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=MagicMock())
             ),
-            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            self._controlled_child(run_eval, return_value=child) as tree,
             patch.object(run_eval, "_start_hf_download_monitor", return_value=monitor),
-            patch.object(run_eval, "_kill_process_tree") as kill_tree,
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=deadline)
 
         assert result["timeout"] is True
         assert result["exit_code"] == -1
         assert result["hf_download_stalled"] is False
-        kill_tree.assert_called_once_with(child.pid)
+        tree.terminate.assert_called_once()
 
     @pytest.mark.parametrize(
         "startup,finish,observations,expect_timeout",
@@ -677,9 +701,8 @@ class TestRunSubprocessTimeouts:
             patch.object(
                 run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=MagicMock())
             ),
-            patch.object(run_eval.subprocess, "Popen", side_effect=spawn),
+            self._controlled_child(run_eval, side_effect=spawn),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
-            patch.object(run_eval, "_kill_process_tree"),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=budget)
 
@@ -713,7 +736,7 @@ class TestRunSubprocessTimeouts:
 
         with (
             patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
-            patch.object(run_eval.subprocess, "Popen", side_effect=spawn),
+            self._controlled_child(run_eval, side_effect=spawn),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
@@ -734,6 +757,24 @@ class TestRunSubprocessTimeouts:
         monitor.kill.assert_called_once()
         monitor.wait.assert_called_once()
 
+    def test_failed_guard_setup_reaps_spawned_child_and_monitor(self, run_eval):
+        child = MagicMock(pid=123)
+        child.poll.return_value = None
+        monitor = MagicMock(pid=456)
+        with (
+            patch.object(run_eval, "_start_hf_download_monitor", return_value=monitor),
+            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_ProcessTreeGuard", side_effect=OSError("job failure")),
+            patch.object(run_eval, "_kill_process_tree") as fallback,
+            pytest.raises(OSError, match="job failure"),
+        ):
+            run_eval._run_subprocess(["controlled-child"], timeout=1)
+        fallback.assert_called_once_with(child.pid)
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        monitor.kill.assert_called_once()
+        monitor.wait.assert_called_once()
+
     def test_broken_pid_handoff_keeps_child_supervised(self, run_eval):
         monitor = MagicMock(pid=456)
         monitor.stdin.write.side_effect = BrokenPipeError
@@ -742,7 +783,7 @@ class TestRunSubprocessTimeouts:
         child.poll.return_value = child.returncode
         with (
             patch.object(run_eval, "_start_hf_download_monitor", return_value=monitor),
-            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            self._controlled_child(run_eval, return_value=child),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=5)
         assert result["exit_code"] == child.returncode
@@ -786,14 +827,14 @@ class TestRunSubprocessTimeouts:
             patch.object(
                 run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=MagicMock())
             ),
-            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            self._controlled_child(run_eval, return_value=child),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
         assert result["timeout"] is expired
 
-    @pytest.mark.parametrize("publish", [True, False])
-    def test_deadline_waits_briefly_for_in_flight_observation(self, run_eval, publish):
+    @pytest.mark.parametrize("publish_at", [0.56, None])
+    def test_deadline_waits_for_in_flight_observation(self, run_eval, publish_at):
         now = 0.0
         child = MagicMock(pid=123, returncode=0)
         child.poll.side_effect = lambda: 0 if child.kill.called or now >= 0.8 else None
@@ -802,6 +843,9 @@ class TestRunSubprocessTimeouts:
         clock = SimpleNamespace(perf_counter=lambda: now)
 
         def start_monitor(env, progress_path):
+            scanning = progress_path.with_suffix(".scanning")
+            scanning.touch()
+
             def write(observed, active):
                 snapshot = {"observed_at": observed, "active": active, "last_progress": observed}
                 progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
@@ -810,8 +854,9 @@ class TestRunSubprocessTimeouts:
                 nonlocal now
                 now += delay
                 assert now < 0.75, "The wait for a stalled monitor must be bounded"
-                if publish:
-                    write(0.45, True)
+                if publish_at is not None and now >= publish_at:
+                    write(0.49, True)
+                    scanning.unlink(missing_ok=True)
 
             write(0.25, False)
             clock.sleep = publish_pending
@@ -829,13 +874,154 @@ class TestRunSubprocessTimeouts:
         child.wait.side_effect = wait
         with (
             patch.object(run_eval, "time", clock),
-            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", 0.4),
+            self._controlled_child(run_eval, return_value=child),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
-            patch.object(run_eval, "_kill_process_tree"),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
-        assert result["timeout"] is not publish
-        assert child.kill.called is not publish
+        assert result["timeout"] is (publish_at is None)
+        assert child.kill.called is (publish_at is None)
+
+    @pytest.mark.parametrize("budget", [0.5, 2.0])
+    def test_completed_stalled_download_cannot_reset_execution_timeout(self, run_eval, budget):
+        now = 0.0
+        child = MagicMock(pid=123, returncode=0)
+        child.poll.return_value = 0
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+
+        def start_monitor(env, progress_path):
+            def wait(timeout):
+                nonlocal now
+                now = 1.5
+                snapshot = {
+                    "observed_at": 1.3,
+                    "active": False,
+                    "last_progress": 0.3,
+                    "completed": [[0.25, 1.3]],
+                    "stalled_at": 0.8,
+                }
+                progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
+                return 0
+
+            child.wait.side_effect = wait
+            return monitor
+
+        with (
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
+            patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 0.5),
+            self._controlled_child(run_eval, return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
+        ):
+            result = run_eval._run_subprocess(["controlled-child"], timeout=budget)
+
+        assert result["hf_download_stalled"] is True
+        assert result["timeout"] is False
+        assert result["exit_code"] == -1
+
+    def test_completion_recorded_as_wait_expires_precedes_delayed_clock_read(self, run_eval):
+        child = MagicMock()
+        now = 0.25
+        with (
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
+            patch.object(run_eval._thread, "start_new_thread") as start,
+            patch.object(run_eval.os, "waitid", create=True),
+        ):
+            completion = run_eval._ChildExit(child)
+            observe, args = start.call_args.args
+
+            def expired(timeout):
+                nonlocal now
+                observe(*args)
+                now += 1.0
+                return False
+
+            with patch.object(completion._done, "wait", side_effect=expired):
+                assert completion.wait(timeout=0.25) == (0.25, True)
+
+    def test_reporting_delay_does_not_turn_a_completed_child_into_a_timeout(self, run_eval):
+        def slow_report(message):
+            if "[spawned]" in message:
+                time.sleep(1.2)
+
+        with patch.object(run_eval, "safe_print", side_effect=slow_report):
+            result = run_eval._run_subprocess([sys.executable, "-c", "pass"], timeout=1.0)
+
+        assert result["exit_code"] == 0
+        assert result["timeout"] is False
+
+    def test_late_exit_still_terminates_descendant_after_root_is_reaped(self, run_eval, tmp_path):
+        import psutil
+
+        marker = tmp_path / "worker.pid"
+        script = "\n".join(
+            [
+                "import subprocess, sys, time",
+                "from pathlib import Path",
+                "worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+                f"marker = Path({str(marker)!r})",
+                "marker.with_suffix('.tmp').write_text(str(worker.pid))",
+                "marker.with_suffix('.tmp').replace(marker)",
+                "time.sleep(1.2)",
+            ]
+        )
+
+        worker = None
+
+        def delay_report(message):
+            nonlocal worker
+            if "[spawned]" in message:
+                deadline = time.perf_counter() + 1.8
+                while not marker.exists() and time.perf_counter() < deadline:
+                    time.sleep(0.01)
+                worker = psutil.Process(int(marker.read_text()))
+                time.sleep(max(0, deadline - time.perf_counter()))
+
+        try:
+            with patch.object(run_eval, "safe_print", side_effect=delay_report):
+                result = run_eval._run_subprocess([sys.executable, "-c", script], timeout=1)
+            assert result["timeout"] is True
+            assert worker is not None
+            with contextlib.suppress(psutil.NoSuchProcess):
+                if worker.status() != psutil.STATUS_ZOMBIE:
+                    worker.wait(timeout=2)
+        finally:
+            if worker is not None:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    worker.kill()
+
+    @pytest.mark.parametrize("resumed_at", [None, 0.65, 1.0])
+    def test_monitor_retains_stall_across_later_progress_or_completion(
+        self, run_eval, tmp_path, resumed_at
+    ):
+        import psutil
+
+        progress = tmp_path / "progress.json"
+        now = 0.25
+        tracker = MagicMock(last_progress=now)
+
+        def scan(at):
+            assert progress.with_suffix(".scanning").exists()
+            if at == 1.0 and resumed_at is not None:
+                tracker.last_progress = resumed_at
+            return at == 0.25 or (at == 1.0 and resumed_at is not None)
+
+        def tick(interval):
+            nonlocal now
+            assert not progress.with_suffix(".scanning").exists()
+            now += 0.75 if now < 1.0 else 0.1
+
+        tracker.poll.side_effect = scan
+        with (
+            patch.object(run_eval, "_HfDownloadTracker", return_value=tracker),
+            patch.object(psutil, "pid_exists", side_effect=[True, True, True, False]),
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=tick)),
+        ):
+            run_eval._monitor_hf_downloads(123, progress, stall_timeout=0.5)
+
+        snapshot = json.loads(progress.read_text(encoding="utf-8"))
+        assert snapshot["stalled_at"] == (None if resumed_at == 0.65 else 0.75)
+        assert snapshot["active"] is False
 
     def test_monitor_tracks_first_observation_of_each_active_period(self, run_eval, tmp_path):
         import psutil
@@ -1033,7 +1219,10 @@ class TestRunSubprocessTimeouts:
         assert len(monitors) == 1
         assert monitors[0].poll() is not None
 
-    def test_stale_active_download_monitor_cannot_suspend_timeout_forever(self, run_eval, tmp_path):
+    @pytest.mark.parametrize("report_delay", [0, 1.5])
+    def test_stale_active_download_monitor_cannot_suspend_timeout_forever(
+        self, run_eval, tmp_path, report_delay
+    ):
         # Exercise the timeout clock, not Windows process startup/cleanup latency.
         now = 100.0
         proc = MagicMock(pid=123, returncode=None)
@@ -1051,6 +1240,11 @@ class TestRunSubprocessTimeouts:
         def kill():
             proc.poll.return_value = -1
 
+        def report(message):
+            nonlocal now
+            if "[download_active]" in message:
+                now += report_delay
+
         def start_monitor(env, progress_path):
             progress_path.write_text(
                 json.dumps({"observed_at": now, "active": True, "last_progress": now}),
@@ -1065,10 +1259,10 @@ class TestRunSubprocessTimeouts:
             self._cache_env(run_eval, HF_HOME=tmp_path),
             patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", 0.5),
             patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 5.0),
+            patch.object(run_eval, "safe_print", side_effect=report),
             patch.object(run_eval.time, "perf_counter", side_effect=lambda: now),
-            patch.object(run_eval.subprocess, "Popen", return_value=proc),
+            self._controlled_child(run_eval, return_value=proc),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
-            patch.object(run_eval, "_kill_process_tree"),
         ):
             result = run_eval._run_subprocess(
                 [sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.5
@@ -1076,7 +1270,7 @@ class TestRunSubprocessTimeouts:
 
         assert result["timeout"] is True
         assert result["hf_download_stalled"] is False
-        assert result["elapsed"] < 2.0
+        assert result["elapsed"] <= max(1.0, report_delay + 0.5)
         events = [
             json.loads(line)["event"]
             for line in (Path(result["log_dir"]) / "events.jsonl").read_text().splitlines()
