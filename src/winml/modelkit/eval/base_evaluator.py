@@ -22,6 +22,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _load_local_split(path: str, split: str) -> Dataset:
+    """Load a saved dataset, selecting the requested split from a DatasetDict."""
+    from datasets import DatasetDict, load_from_disk
+
+    dataset = load_from_disk(path)
+    if isinstance(dataset, DatasetDict):
+        if split not in dataset:
+            raise DatasetValidationError(
+                f"Local dataset has no split {split!r}; available splits: {sorted(dataset)}."
+            )
+        dataset = dataset[split]
+    return cast("Dataset", dataset)
+
+
 def _ensure_evaluate_transformers_compat() -> None:
     """Restore the TensorFlow model marker expected by ``evaluate``."""
     import transformers
@@ -90,7 +104,7 @@ class WinMLEvaluator:
         """Load dataset, shuffle, sample, and align labels."""
         from pathlib import Path
 
-        from datasets import Dataset, load_dataset, load_from_disk
+        from datasets import Dataset, load_dataset
 
         ds = self.config.dataset
         logger.info(
@@ -103,7 +117,7 @@ class WinMLEvaluator:
         try:
             ds_path = Path(ds.path).expanduser() if ds.path else None
             if ds_path and ds_path.is_dir():
-                dataset = load_from_disk(str(ds_path))
+                dataset = _load_local_split(str(ds_path), ds.split)
             else:
                 dataset = load_dataset(
                     ds.path,
