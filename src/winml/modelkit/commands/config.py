@@ -387,9 +387,10 @@ def config(
 
         config_obj: WinMLBuildConfig | None = None
         output_data: dict[str, Any] | list[Any]
-        policy_overrides_config = any(
-            cli_utils.is_cli_provided(ctx, name) for name in ("device", "precision", "ep")
+        explicit_targets = frozenset(
+            name for name in ("device", "precision", "ep") if cli_utils.is_cli_provided(ctx, name)
         )
+        policy_overrides_config = bool(explicit_targets)
         if hf_model and _hf_is_onnx:
             # A config file alone historically disables omitted ONNX stages.
             # Keep explicit target settings sparse. Compilation already defaults off.
@@ -408,6 +409,7 @@ def config(
                 ep=ep_name,
                 backend=backend,
                 override=override,
+                explicit_targets=explicit_targets,
             )
 
             # Apply --no-quant / --no-compile overrides

@@ -611,6 +611,7 @@ def generate_onnx_build_config(
     override: BuildConfigOverride | None = None,
     no_compile: bool = False,
     backend: RuntimeBackend | None = None,
+    explicit_targets: frozenset[str] | None = None,
 ) -> WinMLBuildConfig:
     """Generate build config for a pre-exported ONNX model (Scenario D).
 
@@ -626,6 +627,8 @@ def generate_onnx_build_config(
             "int16", or "w{x}a{y}" e.g. "w8a16").
         ep: Explicit execution provider override.
         override: Partial WinMLBuildConfig to merge on top of auto-detected.
+        explicit_targets: Target flags explicitly passed by the CLI. These take
+            precedence over conflicting JSON fields. Omit for override-last API behavior.
         no_compile: If True, drop the compile stage (compile=None) regardless
             of device/precision policy or override. Applied last so it always wins.
 
@@ -650,7 +653,9 @@ def generate_onnx_build_config(
 
     # Detect model state and apply resolved configs accordingly
     # Priority: compiled > quantized > raw (default)
-    if is_compiled_onnx(onnx_path_resolved):
+    compiled = is_compiled_onnx(onnx_path_resolved)
+    quantized = False
+    if compiled:
         # Skip all stages — quant=None, compile=None
         config.quant = None
         config.compile = None
@@ -665,7 +670,8 @@ def generate_onnx_build_config(
             backend=backend,
         )
 
-        if is_quantized_onnx(onnx_path_resolved):
+        quantized = is_quantized_onnx(onnx_path_resolved)
+        if quantized:
             # Skip optimize+quantize, compile with resolved policy.
             config.quant = None
             config.skip_optimize = True
@@ -676,14 +682,29 @@ def generate_onnx_build_config(
             config.quant = resolved_quant
             config.compile = resolved_compile
 
-    # User override has highest priority — applied last
+    # Keep sparse tuning options and explicit null stages. Only explicit CLI
+    # targets outrank JSON, and the CLI cannot re-enable a completed stage.
     if override:
         quant_override = override.get("quant") if isinstance(override, dict) else None
         if isinstance(override, dict):
             override = _deserialize_sparse_build_override(override)
             override.pop("export", None)
+            preserve_target = False
+            if explicit_targets is not None:
+                preserve_target = compiled or bool(explicit_targets & {"device", "ep"})
+                if (
+                    compiled
+                    or quantized
+                    or ("precision" in explicit_targets and config.quant is None)
+                ):
+                    override.pop("quant", None)
+                elif "precision" in explicit_targets and isinstance(override.get("quant"), dict):
+                    for key in ("mode", "weight_type", "activation_type", "rtn_bits"):
+                        override["quant"].pop(key, None)
             if "compile" in override:
-                config = _merge_compile_override(config, override.pop("compile"))
+                config = _merge_compile_override(
+                    config, override.pop("compile"), preserve_target=preserve_target
+                )
         config = merge_config(config, override)
         # A live calibration reader is not a JSON field. Keep its identity even
         # when the merge constructed a quant section from scratch.
@@ -773,10 +794,14 @@ def merge_export_overrides(
 def _merge_compile_override(
     config: WinMLBuildConfig,
     override: WinMLCompileConfig | dict[str, Any] | None,
+    *,
+    preserve_target: bool = False,
 ) -> WinMLBuildConfig:
     """Merge a serialized compile section through its public flat schema."""
     if override is None:
         config.compile = None
+        return config
+    if preserve_target and config.compile is None:
         return config
     if isinstance(override, WinMLCompileConfig):
         config.compile = copy.deepcopy(override)
@@ -800,14 +825,21 @@ def _merge_compile_override(
     provider_changed = normalize_ep_name(
         override.get("execution_provider", provider)
     ) != normalize_ep_name(provider)
-    if provider_changed:
+    target_changed = provider_changed or override.get("device", device) != device
+    if preserve_target:
+        override = {**override, "execution_provider": provider, "device": device}
+        options = override.get("provider_options")
+        if isinstance(options, dict) and "device_type" in options:
+            override["provider_options"] = {k: v for k, v in options.items() if k != "device_type"}
+    elif provider_changed:
         # A new provider can require a different device. Let it resolve the
         # default unless this override specifies a device explicitly.
         merged.pop("device", None)
-    if provider_changed or override.get("device", device) != device:
-        # Options, file-backed keys and resolved bindings belong to the original target.
+    if target_changed:
+        # Drop options, file-backed keys and resolved bindings from the losing target.
+        stale = override if preserve_target else merged
         for key in ("provider_options", "provider_option_file_keys", "ep_device"):
-            merged.pop(key, None)
+            stale.pop(key, None)
     defaults = merged.get("provider_options")
     merged.update(override)
     if isinstance(defaults, dict) and isinstance(override.get("provider_options"), dict):
