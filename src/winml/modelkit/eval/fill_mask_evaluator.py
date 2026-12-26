@@ -65,11 +65,7 @@ class WinMLFillMaskEvaluator(WinMLEvaluator):
 
     def _max_length(self) -> int | None:
         """Fixed seq_len from the ONNX model, else None (HF PyTorch / dynamic)."""
-        io_config = getattr(self.model, "io_config", None) or {}
-        shapes = io_config.get("input_shapes") or [[]]
-        if len(shapes[0]) > 1 and isinstance(shapes[0][1], int):
-            return shapes[0][1]
-        return None
+        return self._fixed_seq_length()
 
     def _logits(self, outputs: Any) -> torch.Tensor:
         if not isinstance(outputs, dict):
