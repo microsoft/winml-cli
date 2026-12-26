@@ -2028,6 +2028,16 @@ class TestBuildPipelineStageControls:
         assert (output_dir / optimized_name).is_file()
         assert (output_dir / "model.onnx").is_file()
 
+    @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
+    def test_rebuild_keeps_other_models_in_output_directory(self, tmp_path, payloads, input_kind):
+        out = tmp_path / "out"
+        out.mkdir()
+        other = out / "reference.onnx"
+        self._write_model(other, "raw")
+        original = other.read_bytes()
+        self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
+        assert other.read_bytes() == original
+
     @pytest.mark.parametrize("graph_kind", ["qdq", "qoperator"])
     @pytest.mark.parametrize("quant_mode", ["fp16", "static"])
     @pytest.mark.parametrize(

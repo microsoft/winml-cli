@@ -634,6 +634,22 @@ class TestCacheKey:
         # variant_b should survive
         assert (tmp_path / "txtcls_def456_model.onnx").exists()
 
+    @pytest.mark.parametrize("cache_key", [None, "variant"])
+    def test_rebuild_preserves_other_files_with_the_same_prefix(
+        self, tmp_path, sample_config, mock_pipeline, cache_key
+    ):
+        prefix = f"{cache_key}_" if cache_key else ""
+        other = tmp_path / f"{prefix}reference.onnx"
+        other.touch()
+        build_hf_model(
+            config=sample_config,
+            output_dir=tmp_path,
+            model_id="test",
+            cache_key=cache_key,
+            rebuild=True,
+        )
+        assert other.is_file()
+
 
 # =============================================================================
 # BUILD MANIFEST TESTS

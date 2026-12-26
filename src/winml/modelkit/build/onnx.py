@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import run_build_stages
+from .common import _clean_rebuild_outputs, run_build_stages
 from .hf import BuildResult
 
 
@@ -128,14 +128,9 @@ def build_onnx_model(
 
     # Rebuild: clean old ONNX artifacts to prevent stale files
     if rebuild:
-        pattern = f"{cache_key}_*.onnx" if cache_key else "*.onnx"
-        for old in output_dir.glob(pattern):
-            old.unlink()
-            logger.debug("Removed old artifact: %s", old.name)
-        data_pattern = f"{cache_key}_*.onnx.data" if cache_key else "*.onnx.data"
-        for old in output_dir.glob(data_pattern):
-            old.unlink()
-            logger.debug("Removed old external data sidecar: %s", old.name)
+        _clean_rebuild_outputs(
+            output_dir, optimized_path, quantized_path, compiled_path, final_path, source=onnx_path
+        )
 
     stages_completed: list[str] = []
     stages_skipped: list[str] = []

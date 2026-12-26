@@ -447,6 +447,94 @@ class TestBuildOnnxPreQuantized:
 class TestBuildOnnxReuse:
     """Test artifact reuse and rebuild."""
 
+    @staticmethod
+    def _save_input(source: Path, location: str) -> None:
+        import numpy as np
+        import onnx
+
+        tensor = onnx.numpy_helper.from_array(np.arange(16, dtype=np.float32), name="weights")
+        graph = onnx.helper.make_graph([], "fixture", [], [], initializer=[tensor])
+        onnx.save_model(
+            onnx.helper.make_model(graph),
+            source,
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location=location,
+            size_threshold=0,
+        )
+
+    @pytest.mark.parametrize("cache_key", [None, "variant"])
+    @pytest.mark.parametrize("weight_collision", [False, True])
+    def test_rebuild_preserves_input_and_unrelated_onnx_files(
+        self, tmp_path, sample_onnx_config_minimal, mock_onnx_pipeline, cache_key, weight_collision
+    ):
+        prefix = f"{cache_key}_" if cache_key else ""
+        source = tmp_path / f"{prefix}original.onnx"
+        self._save_input(
+            source, f"{prefix}model.onnx.data" if weight_collision else source.name + ".data"
+        )
+        other = tmp_path / f"{prefix}unrelated.onnx"
+        other.touch()
+        originals = {path: path.read_bytes() for path in tmp_path.iterdir()}
+        stale = tmp_path / f"{prefix}quantized.onnx"
+        stale.touch()
+        stale_data = stale.with_suffix(".onnx.data")
+        stale_data.touch()
+
+        def rebuild():
+            build_onnx_model(
+                source,
+                config=sample_onnx_config_minimal,
+                output_dir=tmp_path,
+                cache_key=cache_key,
+                rebuild=True,
+            )
+
+        if weight_collision:
+            with pytest.raises(ValueError, match="Input weights"):
+                rebuild()
+        else:
+            rebuild()
+
+        for path, content in originals.items():
+            assert path.read_bytes() == content
+        assert stale.exists() is weight_collision
+        assert stale_data.exists() is weight_collision
+
+    @pytest.mark.parametrize("filename", ["model.onnx.data", "source.onnx", "source.onnx.data"])
+    def test_rebuild_preserves_external_weights_in_a_nested_output_directory(
+        self, tmp_path, sample_onnx_config_minimal, mock_onnx_pipeline, filename
+    ):
+        from winml.modelkit.onnx import copy_onnx_model
+
+        mock_onnx_pipeline["copy"].side_effect = copy_onnx_model
+        output = tmp_path / "output"
+        output.mkdir()
+        source = tmp_path / "source.onnx"
+        weights = output / filename
+        self._save_input(source, weights.relative_to(tmp_path).as_posix())
+        original = weights.read_bytes()
+        with pytest.raises(ValueError, match="Input weights"):
+            build_onnx_model(
+                source, config=sample_onnx_config_minimal, output_dir=output, rebuild=True
+            )
+        mock_onnx_pipeline["copy"].assert_not_called()
+        assert weights.read_bytes() == original
+
+    def test_rebuild_refuses_to_replace_its_own_source(
+        self, tmp_path, fake_onnx, sample_onnx_config_minimal, mock_onnx_pipeline
+    ):
+        source = fake_onnx.rename(tmp_path / "model.onnx")
+        original = source.read_bytes()
+        previous = tmp_path / "optimized.onnx"
+        previous.touch()
+        with pytest.raises(ValueError, match="output directory"):
+            build_onnx_model(
+                source, config=sample_onnx_config_minimal, output_dir=tmp_path, rebuild=True
+            )
+        assert source.read_bytes() == original
+        assert previous.exists()
+
     def test_reuses_existing_artifact(
         self, tmp_path: Path, fake_onnx: Path, sample_onnx_config, mock_onnx_pipeline
     ) -> None:
@@ -465,15 +553,17 @@ class TestBuildOnnxReuse:
         mock_onnx_pipeline["optimize"].assert_not_called()
 
     def test_rebuild_overwrites_existing(
-        self, tmp_path: Path, fake_onnx: Path, sample_onnx_config, mock_onnx_pipeline
+        self, tmp_path: Path, sample_onnx_config, mock_onnx_pipeline
     ) -> None:
         """rebuild=True re-runs pipeline even if model.onnx exists."""
+        source = tmp_path / "input.onnx"
+        self._save_input(source, source.name + ".data")
         output_dir = tmp_path / "output"
         output_dir.mkdir()
         (output_dir / "model.onnx").write_text("old")
 
         result = build_onnx_model(
-            fake_onnx,
+            source,
             config=sample_onnx_config,
             output_dir=output_dir,
             rebuild=True,
