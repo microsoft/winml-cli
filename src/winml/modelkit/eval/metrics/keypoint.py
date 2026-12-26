@@ -181,7 +181,12 @@ class KeypointAPMetric:
         """
         for kind, items in (("prediction", predictions), ("reference", references)):
             for item in items:
-                count = len(item["keypoints"]) // 3
+                count, remainder = divmod(len(item["keypoints"]), 3)
+                if remainder:
+                    raise ValueError(
+                        f"Invalid {kind} keypoints: expected complete triples, "
+                        f"got {len(item['keypoints'])} values."
+                    )
                 if count != num_sigmas:
                     raise ValueError(
                         f"Keypoint count mismatch: {kind} has {count} keypoints but the "
