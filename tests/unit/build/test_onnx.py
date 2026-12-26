@@ -501,19 +501,24 @@ class TestBuildOnnxReuse:
         assert stale.exists() is weight_collision
         assert stale_data.exists() is weight_collision
 
+    @pytest.mark.parametrize("filename", ["model.onnx.data", "source.onnx", "source.onnx.data"])
     def test_rebuild_preserves_external_weights_in_a_nested_output_directory(
-        self, tmp_path, sample_onnx_config_minimal, mock_onnx_pipeline
+        self, tmp_path, sample_onnx_config_minimal, mock_onnx_pipeline, filename
     ):
+        from winml.modelkit.onnx import copy_onnx_model
+
+        mock_onnx_pipeline["copy"].side_effect = copy_onnx_model
         output = tmp_path / "output"
         output.mkdir()
         source = tmp_path / "source.onnx"
-        weights = output / "model.onnx.data"
+        weights = output / filename
         self._save_input(source, weights.relative_to(tmp_path).as_posix())
         original = weights.read_bytes()
         with pytest.raises(ValueError, match="Input weights"):
             build_onnx_model(
                 source, config=sample_onnx_config_minimal, output_dir=output, rebuild=True
             )
+        mock_onnx_pipeline["copy"].assert_not_called()
         assert weights.read_bytes() == original
 
     def test_rebuild_refuses_to_replace_its_own_source(
