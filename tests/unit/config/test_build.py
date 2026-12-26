@@ -3563,23 +3563,36 @@ class TestConfigOnnxAutoDetect:
         assert data["compile"] == resolved.to_dict() | {"validate": False}
 
     @pytest.mark.parametrize(
-        "ep,compiler", [("openvino", "qairt"), ("openvino", "ort_session"), ("qnn", "qairt")]
+        "target,compiler",
+        [
+            ({"ep": "openvino"}, "qairt"),
+            ({"ep": "openvino"}, "ort_session"),
+            ({"ep": "qnn"}, "qairt"),
+            ({"ep": "qnn", "device": "gpu"}, "qairt"),
+            ({"ep": "qnn", "device": "gpu"}, "ort_session"),
+        ],
     )
     def test_sparse_onnx_explicit_ep_keeps_only_compatible_compiler_settings(
-        self, tmp_path, ep, compiler
+        self, tmp_path, target, compiler
     ):
         saved = WinMLCompileConfig.for_qnn(device="npu")
         saved.ep_config.compiler = compiler
         saved.ep_config.qnn_sdk_root = tmp_path
         saved.ep_config.embed_context = True
-        with patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu"]):
+        with patch(
+            "winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu", "gpu"]
+        ):
             data, _, resolved = self._run_sparse_onnx(
-                tmp_path, {"compile": saved.to_dict()}, target={"ep": ep}
+                tmp_path, {"compile": saved.to_dict()}, target=target
             )
         expected = resolved.to_dict() | {"embed_context": True}
-        if ep == saved.ep_config.provider:
+        same_target = (
+            resolved.ep_config.provider == saved.ep_config.provider
+            and resolved.ep_config.device == saved.ep_config.device
+        )
+        if same_target:
             expected["qnn_sdk_root"] = str(tmp_path)
-        if ep == saved.ep_config.provider or compiler == "ort_session":
+        if same_target or compiler == "ort_session":
             expected["compiler"] = compiler
         assert data["compile"] == expected
 
