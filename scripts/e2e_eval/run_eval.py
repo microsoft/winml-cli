@@ -122,6 +122,8 @@ _DEFAULT_HF_DOWNLOAD_STALL_TIMEOUT = 120
 _HF_DOWNLOAD_STALL_TIMEOUT = float(_DEFAULT_HF_DOWNLOAD_STALL_TIMEOUT)
 _SUBPROCESS_POLL_INTERVAL = 0.25
 _HF_DOWNLOAD_MONITOR_TIMEOUT = 5.0
+_HF_PUBLICATION_RETRIES = 5
+_HF_PUBLICATION_RETRY_SECONDS = 0.01
 _SUBPROCESS_HEARTBEAT_INTERVAL = 30.0
 _SUBPROCESS_LOG_ROOT = Path(__file__).resolve().parents[2] / "temp" / "e2e-eval-logs"
 _PRIORITY_RANK = {f"P{index}": index for index in range(4)}
@@ -806,17 +808,25 @@ def _monitor_hf_downloads(pid: int, progress_path: Path) -> None:
     tracker = _HfDownloadTracker(dict(os.environ), time.perf_counter())
     tracker.bind(pid)
     pending_path = progress_path.with_suffix(".tmp")
+    ack_path = progress_path.with_suffix(".ack")
+    completed: list[tuple[float, float]] = []
     active_since: float | None = None
     while psutil.pid_exists(pid):
         active = tracker.poll(time.perf_counter())
         observed_at = time.perf_counter()
-        if not active:
+        if completed:
+            with contextlib.suppress(OSError, ValueError):
+                consumed = float(ack_path.read_text(encoding="ascii"))
+                completed = [pair for pair in completed if pair[1] > consumed]
+        if not active and active_since is not None:
+            completed.append((active_since, observed_at))
             active_since = None
-        elif active_since is None:
+        elif active and active_since is None:
             active_since = observed_at
         snapshot = {
             "observed_at": observed_at,
             "active_since": active_since,
+            "completed": completed,
             "active": active,
             "last_progress": tracker.last_progress,
         }
@@ -824,6 +834,31 @@ def _monitor_hf_downloads(pid: int, progress_path: Path) -> None:
             pending_path.write_text(json.dumps(snapshot), encoding="utf-8")
             pending_path.replace(progress_path)
         time.sleep(_SUBPROCESS_POLL_INTERVAL)
+
+
+def _read_download_progress(progress_path: Path, deadline: float, now: float) -> dict | None:
+    """Allow a bounded handoff for a scan observed before the execution deadline."""
+    snapshot = None
+    for attempt in range(_HF_PUBLICATION_RETRIES + 1):
+        if attempt:
+            time.sleep(_HF_PUBLICATION_RETRY_SECONDS)
+        try:
+            snapshot = json.loads(progress_path.read_text(encoding="utf-8"))
+        except OSError, json.JSONDecodeError:
+            pass
+        if now < deadline or (
+            snapshot is not None and (snapshot["active"] or snapshot["observed_at"] >= deadline)
+        ):
+            break
+    return snapshot
+
+
+def _acknowledge_downloads(progress_path: Path, consumed_until: float) -> None:
+    """Let the monitor prune completed intervals after the runner accounts for them."""
+    with contextlib.suppress(OSError):
+        pending = progress_path.with_suffix(".ack.tmp")
+        pending.write_text(str(consumed_until), encoding="ascii")
+        pending.replace(progress_path.with_suffix(".ack"))
 
 
 def _start_hf_download_monitor(env: dict[str, str], progress_path: Path) -> subprocess.Popen:
@@ -958,6 +993,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
 
             child_start = time.perf_counter()
             last_download_observation = last_download_progress = child_start
+            consumed_until = child_start
             execution_deadline = child_start + timeout
             try:
                 proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
@@ -990,16 +1026,30 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
 
                 now = time.perf_counter()
                 # A late wake-up may still have an on-time download observation.
-                if not finished or (not download_was_active and now > execution_deadline):
-                    download_active = False
+                if not finished or download_was_active or now > execution_deadline:
+                    # Keep the last observation across a transient read failure. The
+                    # monitor freshness check below still bounds a stalled observer.
+                    download_active = download_was_active and not download_monitor_stalled
                     if not download_monitor_stalled:
-                        try:
-                            snapshot = json.loads(progress_path.read_text(encoding="utf-8"))
-                        except OSError, json.JSONDecodeError:
-                            snapshot = None
+                        snapshot = _read_download_progress(progress_path, execution_deadline, now)
                         if snapshot is not None:
                             last_download_observation = snapshot["observed_at"]
                             last_download_progress = snapshot["last_progress"]
+                            # An entire download can fit between two reads. Replay each
+                            # eligible completion once, using its actual end as the reset.
+                            for began, ended in snapshot.get("completed", []):
+                                if ended <= consumed_until:
+                                    continue
+                                if began > execution_deadline:
+                                    break
+                                execution_deadline = ended + timeout
+                                consumed_until = ended
+                                download_was_active = False
+                                report(
+                                    "execution_resumed", f"execution budget reset to {timeout:g}s"
+                                )
+                            if snapshot.get("completed"):
+                                _acknowledge_downloads(progress_path, consumed_until)
                             download_active = snapshot["active"]
                             if download_active and not download_was_active:
                                 active_since = snapshot.get(
@@ -1037,7 +1087,9 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             execution_deadline = now + timeout
                             download_was_active = False
                             report("execution_resumed", f"execution budget reset to {timeout:g}s")
-                        timed_out = now >= execution_deadline
+                        timed_out = now > execution_deadline or (
+                            not finished and now == execution_deadline
+                        )
 
                     if now - last_heartbeat >= _SUBPROCESS_HEARTBEAT_INTERVAL:
                         output_sizes = (
