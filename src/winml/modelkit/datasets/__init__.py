@@ -29,7 +29,7 @@ from .text import TextDataset
 
 
 if TYPE_CHECKING:
-    from collections.abc import Set
+    from collections.abc import Iterator, Set
 
     import numpy as np
 
@@ -67,8 +67,18 @@ def _resolve_dataset_class(task: str) -> tuple[type, str]:
     return TASK_DATASET_MAPPING[task], task
 
 
+def _iter_calibration_samples(dataset: Any) -> Iterator[dict[str, Any]]:
+    """Use the dataset's filtered view when its indexed rows include rejected candidates."""
+    iter_valid = getattr(dataset, "iter_valid", None)
+    if callable(iter_valid):
+        yield from iter_valid()
+    else:
+        for index in range(len(dataset)):
+            yield dataset[index]
+
+
 def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
-    """Whether the dataset's first sample shares any field with the ONNX input names.
+    """Whether the first valid sample shares any field with the ONNX input names.
 
     Used to detect a calibration modality mismatch (e.g. a text dataset's ``input_ids``
     for an audio model that wants ``input_values``). Conservative: an empty model-input
@@ -78,10 +88,10 @@ def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
     if not input_names:
         return True
     try:
-        sample = dataset[0]
+        sample = next(_iter_calibration_samples(dataset), None)
     except Exception:
         return True
-    return bool(set(sample.keys()) & input_names)
+    return sample is None or bool(set(sample.keys()) & input_names)
 
 
 def universal_calib_dataset(
@@ -259,8 +269,9 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         logger.info(
             "Created DatasetCalibrationReader: task=%s, samples=%d",
             task,
-            len(self._dataset),
+            len(self),
         )
+        self._samples = _iter_calibration_samples(self._dataset)
 
     def _extract_io_config(self, model_path: Any) -> dict | None:
         """Extract io_config from ONNX model for shape and dtype.
@@ -299,10 +310,12 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         Uses format_data() to filter to valid ONNX inputs and cast to
         expected dtypes (e.g., int64 -> int32 for QNN compatibility).
         """
-        if self._index >= len(self._dataset):
+        if self._index >= len(self):
             return None
 
-        sample = self._dataset[self._index]
+        sample = next(self._samples, None)
+        if sample is None:
+            return None
         self._index += 1
 
         return format_data(
@@ -314,10 +327,11 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
     def rewind(self) -> None:
         """Reset to beginning."""
         self._index = 0
+        self._samples = _iter_calibration_samples(self._dataset)
 
     def __len__(self) -> int:
-        """Return number of samples."""
-        return len(self._dataset)
+        """Return the sample limit. Lazy filtering can yield fewer samples."""
+        return min(len(self._dataset), self.max_samples)
 
 
 __all__ = [  # noqa: RUF022
