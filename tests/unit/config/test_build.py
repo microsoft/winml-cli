@@ -954,6 +954,28 @@ class TestHfOverridePolicyPrecedence:
         assert isinstance(result.export.output_tensors[0], OutputTensorSpec)
         assert result.to_dict()["export"]["output_tensors"] == [{"name": "logits"}]
 
+    def test_submodule_trace_uses_merged_export_inputs(
+        self, mock_hf_config, mock_model_class, mock_loader_config, mock_export_config
+    ) -> None:
+        inputs = mock_export_config.input_tensors
+        patch_spec = {"name": inputs[0].name, "shape": [2, 8], "dtype": "int32"}
+        override = {"export": {"input_tensors": [patch_spec]}}
+        args = mock_hf_config, mock_model_class, mock_loader_config, mock_export_config
+        expected = self._run(*args, override_data=override).export.input_tensors
+
+        with patch(
+            "winml.modelkit.config.build._find_submodules_by_class", return_value=[]
+        ) as trace:
+            self._run(*args, module="Block", override_data=override)
+
+        trace.assert_called_once()
+        assert trace.call_args.kwargs["input_shapes"] == [
+            spec.concrete_shape() for spec in expected
+        ]
+        assert trace.call_args.kwargs["input_dtypes"] == [spec.dtype for spec in expected]
+        assert trace.call_args.kwargs["input_names"] == [spec.name for spec in expected]
+        assert len(expected) == len(inputs)
+
     def test_sparse_json_uses_quant_compat_deserializer(
         self,
         mock_hf_config: MagicMock,
