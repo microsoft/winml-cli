@@ -50,9 +50,13 @@ class KNNAccuracyMetric:
             as percentages in [0, 100].
 
         Raises:
-            ValueError: If fewer than 2 samples or k < 1.
+            ValueError: If input shapes do not match, fewer than 2 samples, or k < 1.
         """
+        if embeddings.ndim != 2 or embeddings.shape[1] == 0:
+            raise ValueError("embeddings must have shape (N, D) with at least one feature.")
         n = len(embeddings)
+        if labels.ndim != 1 or len(labels) != n:
+            raise ValueError(f"labels must have shape ({n},), got {labels.shape}.")
         if n < 2:
             raise ValueError(f"At least 2 samples required for kNN, got {n}.")
         if self.k < 1:
