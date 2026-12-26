@@ -1121,7 +1121,8 @@ class TestRunSubprocessTimeouts:
             with patch.object(completion._done, "wait", side_effect=expired):
                 assert completion.wait(timeout=0.25) == (0.25, True)
 
-    def test_blocked_console_cannot_delay_timeout_enforcement(self, run_eval, tmp_path):
+    @pytest.mark.parametrize("sink", ["console", "event log"])
+    def test_blocked_report_cannot_delay_timeout_enforcement(self, run_eval, tmp_path, sink):
         blocked = threading.Event()
         release = threading.Event()
         marker = tmp_path / "overran"
@@ -1130,16 +1131,38 @@ class TestRunSubprocessTimeouts:
         )
 
         def slow_report(message):
-            if "[spawned]" in message:
+            if sink == "console" and "[spawned]" in message:
                 blocked.set()
                 release.wait(3)
 
+        original_open = Path.open
+
+        def open_log(path, *args, **kwargs):
+            stream = original_open(path, *args, **kwargs)
+            if sink == "event log" and path.name == "events.jsonl":
+                write = stream.write
+
+                def slow_write(line):
+                    if json.loads(line)["event"] == "spawned":
+                        blocked.set()
+                        release.wait(3)
+                    return write(line)
+
+                stream.write = slow_write
+            return stream
+
         try:
-            with patch.object(run_eval, "safe_print", side_effect=slow_report):
+            with (
+                patch.object(run_eval, "safe_print", side_effect=slow_report),
+                patch.object(Path, "open", open_log),
+            ):
                 result = run_eval._run_subprocess([sys.executable, "-c", script], timeout=0.5)
             assert blocked.is_set()
             assert result["timeout"]
             assert not marker.exists()
+            if sink == "console":
+                log = Path(result["log_dir"]) / "events.jsonl"
+                assert json.loads(log.read_text().splitlines()[-1])["event"] == "exited"
         finally:
             release.set()
 

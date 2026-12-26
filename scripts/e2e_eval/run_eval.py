@@ -981,8 +981,8 @@ class _ChildExit:
 
 
 @functools.cache
-def _console_queue() -> queue.Queue:
-    """Share one bounded writer so a blocked console cannot accumulate threads."""
+def _report_queue(sink: str) -> queue.Queue:
+    """Use a separate bounded writer for each sink, shared across runs."""
     pending: queue.Queue = queue.Queue(maxsize=64)
 
     def write() -> None:
@@ -995,10 +995,17 @@ def _console_queue() -> queue.Queue:
     return pending
 
 
+def _append_event(path: Path, line: str) -> None:
+    # The worker owns the handle, including the flush on close. A delayed
+    # write can therefore finish safely after the runner has returned.
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(line)
+
+
 @contextlib.contextmanager
-def _subprocess_console():
-    """Keep terminal output best-effort. The retained event file remains complete."""
-    pending = _console_queue()
+def _subprocess_reports(sink: str):
+    """Drop diagnostics if a backed-up output would block timeout enforcement."""
+    pending = _report_queue(sink)
 
     def enqueue(callback, *args) -> None:
         with contextlib.suppress(queue.Full):
@@ -1007,7 +1014,7 @@ def _subprocess_console():
     try:
         yield enqueue
     finally:
-        # Give ordinary consoles a chance to flush without waiting for a full pipe.
+        # Let a healthy writer drain without waiting indefinitely on a blocked one.
         flushed = threading.Event()
         enqueue(flushed.set)
         flushed.wait(0.1)
@@ -1064,8 +1071,8 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     with (
         (log_dir / "stdout.log").open("w+b") as stdout_file,
         (log_dir / "stderr.log").open("w+b") as stderr_file,
-        (log_dir / "events.jsonl").open("a", encoding="utf-8") as events_file,
-        _subprocess_console() as console,
+        _subprocess_reports("console") as console,
+        _subprocess_reports("events") as events,
     ):
 
         def report(event: str, message: str, **details) -> None:
@@ -1078,9 +1085,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                 "elapsed": round(time.perf_counter() - start, 3),
                 **details,
             }
-            with contextlib.suppress(OSError):
-                events_file.write(json.dumps(record) + "\n")
-                events_file.flush()
+            events(_append_event, log_dir / "events.jsonl", json.dumps(record) + "\n")
             console(
                 safe_print,
                 f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
