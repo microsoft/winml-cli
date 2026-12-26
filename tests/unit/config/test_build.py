@@ -1653,6 +1653,37 @@ class TestBuildSubmoduleConfig:
         assert result.quant.model_id is None
         assert result.quant.samples == 1
 
+    @pytest.mark.parametrize("precision", ["fp16", "int4", "w8a16", "int16"])
+    def test_submodule_preserves_resolved_precision_without_parent_calibration(
+        self, parent_config: WinMLBuildConfig, precision: str
+    ) -> None:
+        quant, _ = resolve_quant_compile_config(device="npu", precision=precision)
+        assert quant is not None
+        quant.task = "feature-extraction"
+        quant.model_id = "parent"
+        quant.dataset_name = "parent-data"
+        parent_config.quant = quant
+        sub_info = SubmoduleInfo(
+            class_name="Layer",
+            module_path="layer",
+            input_shapes=[[1, 8]],
+            output_shapes=[[1, 8]],
+            input_dtypes=["float32"],
+            output_dtypes=["float32"],
+        )
+
+        child = _build_submodule_config(sub_info, parent_config)
+        restored = WinMLBuildConfig.from_dict(json.loads(json.dumps(child.to_dict())))
+
+        assert restored.quant is not None
+        assert restored.quant.mode == quant.mode
+        assert restored.quant.weight_type == quant.weight_type
+        assert restored.quant.activation_type == quant.activation_type
+        assert restored.quant.rtn_bits == quant.rtn_bits
+        assert restored.quant.samples == 1
+        assert restored.quant.task is restored.quant.model_id is restored.quant.dataset_name is None
+        assert quant.dataset_name == "parent-data"
+
     def test_disabled_parent_quant_stays_disabled(
         self,
         parent_config: WinMLBuildConfig,
