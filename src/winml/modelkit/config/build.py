@@ -1362,7 +1362,7 @@ def _build_submodule_config(
         - Inherited model_type from parent; task intentionally omitted
         - module_path and model_class from sub_info
         - Inherited optim/compile from parent
-        - Quant with task=None, model_id=None (RandomDataset fallback)
+        - Parent precision with submodule-specific random calibration
     """
 
     # Build InputTensorSpec for EACH input tensor (not just the first).
@@ -1413,11 +1413,14 @@ def _build_submodule_config(
             # opset_version and batch_size use dataclass defaults from WinMLExportConfig
         ),
         optim=copy.deepcopy(parent_config.optim),
-        # Submodule builds use RandomDataset for calibration:
-        # quantize_onnx() falls back to "random" when task/model_id are None,
-        # and RandomDataset reads input specs from the ONNX model file.
+        # Keep the resolved precision. Submodules have their own input shapes,
+        # so calibration uses RandomDataset instead of the parent's dataset.
         quant=(
             WinMLQuantizationConfig(
+                mode=parent_config.quant.mode,
+                weight_type=parent_config.quant.weight_type,
+                activation_type=parent_config.quant.activation_type,
+                rtn_bits=parent_config.quant.rtn_bits,
                 samples=1,
                 task=None,
                 model_id=None,
