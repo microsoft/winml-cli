@@ -781,7 +781,20 @@ def _merge_compile_override(
         )
 
     merged = config.compile.to_dict() if config.compile is not None else {}
+    provider = merged.get("execution_provider")
+    device = merged.get("device")
+    if (
+        normalize_ep_name(override.get("execution_provider", provider))
+        != normalize_ep_name(provider)
+        or override.get("device", device) != device
+    ):
+        # Options, file-backed keys and resolved bindings belong to the original target.
+        for key in ("provider_options", "provider_option_file_keys", "ep_device"):
+            merged.pop(key, None)
+    defaults = merged.get("provider_options")
     merged.update(override)
+    if isinstance(defaults, dict) and isinstance(override.get("provider_options"), dict):
+        merged["provider_options"] = defaults | override["provider_options"]
     config.compile = WinMLCompileConfig.from_dict(merged)
     return config
 

@@ -3449,17 +3449,8 @@ class TestConfigOnnxAutoDetect:
         assert output_data["quant"] is not None
         assert output_data["compile"] is None
 
-    @pytest.mark.parametrize(
-        "override",
-        [
-            {"optim": {"gelu_fusion": True}},
-            {"quant": {"samples": 3}},
-            {"compile": {"embed_context": True}},
-            {"quant": None},
-            {"compile": None},
-        ],
-    )
-    def test_sparse_onnx_override_keeps_explicit_target_settings(self, tmp_path, override) -> None:
+    @staticmethod
+    def _run_sparse_onnx(tmp_path, override):
         onnx_file = tmp_path / "model.onnx"
         onnx_file.touch()
         override_file = tmp_path / "override.json"
@@ -3480,11 +3471,51 @@ class TestConfigOnnxAutoDetect:
         assert result.exit_code == 0, result.output
         data = json.loads(output_file.read_text(encoding="utf-8"))
         assert data["export"] is None
+        return data, quant, compile_config
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"optim": {"gelu_fusion": True}},
+            {"quant": {"samples": 3}},
+            {"compile": {"embed_context": True}},
+            {"quant": None},
+            {"compile": None},
+        ],
+    )
+    def test_sparse_onnx_override_keeps_explicit_target_settings(self, tmp_path, override) -> None:
+        data, quant, compile_config = self._run_sparse_onnx(tmp_path, override)
         assert data["optim"] == override.get("optim", {})
         for stage, resolved in (("quant", quant), ("compile", compile_config)):
             patch_data = override.get(stage, {})
             expected = None if patch_data is None else resolved.to_dict() | patch_data
             assert data[stage] == expected
+
+    @pytest.mark.parametrize(
+        "patch_data",
+        [
+            {"provider_options": {"htp_performance_mode": "burst"}},
+            {"execution_provider": "QNNExecutionProvider", "provider_options": {}},
+            {"provider_options": {"device_type": "GPU"}},
+        ],
+    )
+    def test_sparse_onnx_provider_options_merge_by_key(self, tmp_path, patch_data):
+        data, _, resolved = self._run_sparse_onnx(tmp_path, {"compile": patch_data})
+        defaults = resolved.ep_config.provider_options
+        assert "device_type" in defaults
+        assert data["compile"]["provider_options"] == defaults | patch_data["provider_options"]
+
+    @pytest.mark.parametrize(
+        "patch_data",
+        [
+            {"execution_provider": "vitisai"},
+            {"execution_provider": "vitisai", "provider_options": {"target": "custom"}},
+            {"device": "gpu", "provider_options": {"setting": "value"}},
+        ],
+    )
+    def test_sparse_onnx_changing_target_drops_old_options(self, tmp_path, patch_data):
+        data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": patch_data})
+        assert data["compile"]["provider_options"] == patch_data.get("provider_options", {})
 
     def test_config_onnx_suffix_not_exists_uses_hf(
         self,
