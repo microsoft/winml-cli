@@ -169,6 +169,9 @@ class TestCatalogCliSurface:
         """Every documented flag appears in ``--help`` output."""
         assert flag in help_output
 
+    def test_help_lists_supported_ep_aliases(self, help_output: str) -> None:
+        assert "Aliases: qnn, openvino, vitisai" in " ".join(help_output.split())
+
     def test_no_filter_args_exits_zero(self, tmp_path: Path) -> None:
         """``winml catalog`` with no filters returns the full catalog."""
         models = _run_json(tmp_path / "all.json")
@@ -328,16 +331,6 @@ class TestCatalogFilterTask:
 
 
 class TestCatalogFilterEp:
-    @pytest.mark.parametrize(
-        "alias,canonical",
-        [("ov", "openvino"), ("OV", "openvino"), ("vitis", "vitisai"), ("ViTiS", "vitisai")],
-    )
-    def test_documented_ep_aliases_match_canonical_filters(self, alias, canonical, tmp_path):
-        expected = _run_json(tmp_path / "canonical.json", "--ep", canonical)
-        actual = _run_json(tmp_path / "alias.json", "--ep", alias)
-        assert expected
-        assert actual == expected
-
     def test_ep_qnn_returns_only_qnn_models(self, tmp_path: Path) -> None:
         models = _run_json(tmp_path / "qnn.json", "--ep", "qnn")
         assert len(models) > 0

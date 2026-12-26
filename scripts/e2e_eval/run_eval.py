@@ -3386,7 +3386,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-type", help="Filter by model_type")
     parser.add_argument("--group", help="Filter by group")
     parser.add_argument("--device", default="auto", help="Target device (default: auto)")
-    parser.add_argument("--ep", default=None, help="Execution provider (e.g. qnn, dml, ov)")
+    parser.add_argument("--ep", default=None, help="Execution provider (e.g. qnn, dml, openvino)")
     parser.add_argument(
         "--pin-single-dml-gpu",
         action="store_true",
