@@ -568,6 +568,27 @@ class TestFindBuildArtifacts:
         assert onnx_path.name == "model.onnx"
         assert m is None
 
+    @pytest.mark.parametrize("unknown", ["model.onnx", "aaa_model.onnx"])
+    def test_task_match_takes_priority_over_an_unlabelled_file(self, tmp_path, unknown):
+        from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
+
+        unlabelled = tmp_path / unknown
+        unlabelled.touch()
+        target = tmp_path / "variant_model.onnx"
+        target.touch()
+        info = WinMLManifest(task="feature-extraction", final_artifact=target.name)
+        info.save(tmp_path / f"variant_{MANIFEST_FILENAME}")
+
+        path, manifest = _find_build_artifacts(tmp_path, task=info.task)
+        assert path == target
+        assert manifest == info.to_dict()
+
+    @pytest.mark.parametrize("filename", ["model.onnx", "variant_model.onnx"])
+    def test_explicit_task_still_accepts_legacy_file_without_manifest(self, tmp_path, filename):
+        path = tmp_path / filename
+        path.touch()
+        assert _find_build_artifacts(tmp_path, task="feature-extraction") == (path, None)
+
     def test_task_filter_selects_matching(self, tmp_path: Any) -> None:
         """When task= is specified, only return artifacts whose manifest matches."""
         import json

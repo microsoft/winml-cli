@@ -137,8 +137,8 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     (``{cache_key}_model.onnx``) so that ``InferenceEngine.load()`` can load
     directly from ``~/.cache/winml/artifacts/{slug}/`` without a full rebuild.
 
-    When *task* is provided, only returns artifacts whose manifest ``task``
-    matches.  A cache directory may contain multiple task variants (e.g.
+    When *task* is provided, prefer an exact manifest match. Fall back to a
+    legacy file without a manifest only after checking all variants (e.g.
     ``feat_*`` for feature-extraction and ``txtcls_*`` for text-classification);
     using the wrong ONNX (different output head) would produce garbage results.
 
@@ -149,28 +149,31 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     Raises:
         FileNotFoundError: if no matching ``*model.onnx`` is found.
     """
+    candidates: list[tuple[Path, dict | None]] = []
     # Try plain layout first (bare build output)
     plain_onnx = build_dir / "model.onnx"
     plain_manifest = build_dir / MANIFEST_FILENAME
     if plain_onnx.exists():
         manifest = json.loads(plain_manifest.read_text()) if plain_manifest.exists() else None
-        if task is None or manifest is None or manifest.get("task") == task:
+        if task is None or (manifest is not None and manifest.get("task") == task):
             return plain_onnx, manifest
+        if manifest is None:
+            candidates.append((plain_onnx, None))
 
     # Cache-key-prefixed layout: {cache_key}_model.onnx
     # Scan all candidates and match by task when specified.
-    candidates: list[tuple[Path, dict | None]] = []
     for onnx_path in sorted(build_dir.glob("*_model.onnx")):
         prefix = onnx_path.name.rsplit("_model.onnx", 1)[0]
         manifest_path = build_dir / f"{prefix}_{MANIFEST_FILENAME}"
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
-        if task is not None:
-            if manifest is None or manifest.get("task") == task:
+        if task is not None and manifest is not None:
+            if manifest.get("task") == task:
                 return onnx_path, manifest
         else:
             candidates.append((onnx_path, manifest))
 
     if candidates:
+        # With an explicit task only manifestless fallbacks remain.
         # task=None: if all variants share the same task, pick the first.
         # If multiple different tasks exist, raise to force the caller to specify.
         tasks = {m.get("task") for _, m in candidates if m is not None}
