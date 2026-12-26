@@ -212,6 +212,5 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
 def _step_nll(logits: np.ndarray, target: int) -> float:
     """``-log P(target)`` at one position, from raw (unnormalized) logits."""
     x = logits.astype(np.float64)
-    m = x.max()
-    logsumexp = m + np.log(np.exp(x - m).sum())
-    return float(logsumexp - x[target])
+    shifted = x - x.max()
+    return float(np.log(np.exp(shifted).sum()) - shifted[target])
