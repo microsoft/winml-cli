@@ -1623,7 +1623,11 @@ class TestIgnoredCacheFlags:
 class TestEvalFormatJson:
     """Test --format json produces structured JSON to stdout."""
 
-    def test_json_stdout_is_the_complete_report_without_progress(self, tmp_path):
+    @pytest.mark.parametrize("output_format", ["json", "text"])
+    def test_eval_preserves_worker_stdout_and_routes_progress(self, tmp_path, output_format):
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+
         from winml.modelkit.commands.eval import eval as eval_cmd
 
         output = tmp_path / "report.json"
@@ -1637,20 +1641,36 @@ class TestEvalFormatJson:
             "--dataset",
             "test-data",
             "--format",
-            "json",
+            output_format,
             "--output",
             str(output),
         ]
+
+        def worker_sees_distinct_streams():
+            return sys.stdout is not sys.stderr
+
+        seen = []
+
+        def load_model(_config):
+            seen.append(pool.submit(worker_sees_distinct_streams).result(timeout=5))
+            return object()
+
         with (
-            patch("winml.modelkit.eval.evaluate.load_model"),
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch("winml.modelkit.eval.evaluate.load_model", side_effect=load_model),
             patch("winml.modelkit.eval.evaluate.get_evaluator_class") as resolve,
         ):
             resolve.return_value.return_value.compute.return_value = {}
             result = CliRunner().invoke(eval_cmd, args)
 
         assert result.exit_code == 0, result.output
-        assert json.loads(result.stdout) == json.loads(output.read_text(encoding="utf-8"))
-        assert "Loading model" in result.stderr
+        assert seen == [True]
+        if output_format == "json":
+            assert json.loads(result.stdout) == json.loads(output.read_text(encoding="utf-8"))
+            assert "Loading model" in result.stderr
+        else:
+            assert "Loading model" in result.stdout
+            assert "Evaluation:" in result.stdout
 
     def test_format_json_produces_valid_json(self):
         """_write_and_display with json_mode=True emits parseable JSON."""

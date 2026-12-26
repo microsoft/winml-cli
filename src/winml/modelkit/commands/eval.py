@@ -7,10 +7,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -488,8 +486,9 @@ def eval(
     try:
         _warn_ignored_model_build_controls(ctx, cfg, config_fields)
         logger.debug("Effective eval config: %s", cfg.to_dict())
-        # Keep evaluator and model-loading progress off the JSON output stream.
-        with contextlib.redirect_stdout(sys.stderr) if json_mode else contextlib.nullcontext():
+        if json_mode:
+            result = evaluate(cfg, progress_console=Console(stderr=True))
+        else:
             result = evaluate(cfg)
         _write_and_display(result, cfg.output_path, json_mode=json_mode)
     except Exception as e:
@@ -965,6 +964,7 @@ def _run_dataset_script(cfg: WinMLEvaluationConfig, trust_remote_code: bool) -> 
         raise click.UsageError("--trust-remote-code is required to execute a dataset script.")
 
     import subprocess
+    import sys
 
     script_path = Path(cfg.dataset.build_script)
     if not script_path.exists():
