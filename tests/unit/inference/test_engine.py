@@ -568,26 +568,24 @@ class TestFindBuildArtifacts:
         assert onnx_path.name == "model.onnx"
         assert m is None
 
-    @pytest.mark.parametrize("unknown", ["model.onnx", "aaa_model.onnx"])
-    def test_task_match_takes_priority_over_an_unlabelled_file(self, tmp_path, unknown):
+    @pytest.mark.parametrize("filename", ["model.onnx", "aaa_model.onnx"])
+    def test_explicit_task_prefers_exact_match_over_legacy_file(self, tmp_path, filename):
         from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
 
-        unlabelled = tmp_path / unknown
-        unlabelled.touch()
+        legacy = tmp_path / filename
+        legacy.touch()
+        info = WinMLManifest(task="feature-extraction")
+        assert _find_build_artifacts(tmp_path, task=info.task) == (legacy, None)
+
+        # Even a partially written sibling must not hide the usable file.
+        (tmp_path / "broken_model.onnx").touch()
+        (tmp_path / f"broken_{MANIFEST_FILENAME}").touch()
+        assert _find_build_artifacts(tmp_path, task=info.task) == (legacy, None)
+
         target = tmp_path / "variant_model.onnx"
         target.touch()
-        info = WinMLManifest(task="feature-extraction", final_artifact=target.name)
         info.save(tmp_path / f"variant_{MANIFEST_FILENAME}")
-
-        path, manifest = _find_build_artifacts(tmp_path, task=info.task)
-        assert path == target
-        assert manifest == info.to_dict()
-
-    @pytest.mark.parametrize("filename", ["model.onnx", "variant_model.onnx"])
-    def test_explicit_task_still_accepts_legacy_file_without_manifest(self, tmp_path, filename):
-        path = tmp_path / filename
-        path.touch()
-        assert _find_build_artifacts(tmp_path, task="feature-extraction") == (path, None)
+        assert _find_build_artifacts(tmp_path, task=info.task) == (target, info.to_dict())
 
     def test_task_filter_selects_matching(self, tmp_path: Any) -> None:
         """When task= is specified, only return artifacts whose manifest matches."""
