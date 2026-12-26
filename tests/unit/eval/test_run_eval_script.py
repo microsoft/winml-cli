@@ -586,6 +586,39 @@ class TestRunSubprocessTimeouts:
         )
         assert classifier.matches_hf_fetch_retry(result["stderr"]) is True
 
+    def test_execution_timeout_before_first_download_observation(self, run_eval, tmp_path):
+        # The child would exit after its budget but before a slow first monitor scan.
+        now = 0.0
+        deadline = 0.5
+        child = MagicMock(pid=123, returncode=0)
+        child.poll.side_effect = lambda: 0 if child.kill.called or now >= 2 * deadline else None
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+
+        def wait(timeout):
+            nonlocal now
+            if child.kill.called:
+                return -1
+            now += timeout
+            if now >= 2 * deadline:
+                return 0
+            raise run_eval.subprocess.TimeoutExpired("controlled-child", timeout)
+
+        child.wait.side_effect = wait
+        with (
+            self._cache_env(run_eval, HF_HOME=tmp_path),
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
+            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", return_value=monitor),
+            patch.object(run_eval, "_kill_process_tree") as kill_tree,
+        ):
+            result = run_eval._run_subprocess(["controlled-child"], timeout=deadline)
+
+        assert result["timeout"] is True
+        assert result["exit_code"] == -1
+        assert result["hf_download_stalled"] is False
+        kill_tree.assert_called_once_with(child.pid)
+
     def test_unrelated_hf_download_does_not_suspend_execution_timeout(self, run_eval, tmp_path):
         incomplete = tmp_path / "hub" / "models--acme--model" / "blobs" / "model.incomplete"
         sibling_script = self._download_script(incomplete, [0.1] * 20)

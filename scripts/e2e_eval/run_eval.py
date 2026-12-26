@@ -1010,7 +1010,8 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             report("execution_resumed", f"execution budget reset to {timeout:g}s")
                         else:
                             execution_elapsed += now - last_poll
-                        if execution_elapsed >= timeout and download_state_known:
+                        # Only an observed active download can suspend the execution budget.
+                        if execution_elapsed >= timeout:
                             timed_out = True
                     last_poll = now
 
