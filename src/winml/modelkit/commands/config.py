@@ -128,7 +128,8 @@ def _merge_export_overrides(cfg: Any, export_overrides: dict[str, Any]) -> Any:
 @click.option(
     "--module",
     default=None,
-    help="Generate configs for submodules matching this class name (e.g., ResNetConvLayer)",
+    help="Generate configs for submodules matching this class name (e.g., ResNetConvLayer). "
+    "Requires a non-composite HuggingFace model.",
 )
 @cli_utils.build_config_option(
     help="JSON config file with overrides (WinMLBuildConfig format)",
@@ -425,6 +426,11 @@ def config(
                 hf_model, model_type, task, trust_remote_code=trust_remote_code
             )
             if pipeline_components:
+                if module is not None:
+                    raise click.UsageError(
+                        "--module is not supported for composite models. "
+                        "Omit --module to generate one config per component."
+                    )
                 # Export controls target a single export graph; a composite model
                 # has one export per sub-component with distinct inputs. Reject on
                 # raw flag presence — before loading/validating the JSON — so the

@@ -384,6 +384,25 @@ class TestConfigCliInterface:
             f"got exit_code={result.exit_code}: {result.output}"
         )
 
+    def test_composite_model_rejects_module_selection(
+        self, runner: CliRunner, tmp_path: Path, mock_generate_config: MagicMock
+    ) -> None:
+        """A module request must never silently generate whole component configs."""
+        from winml.modelkit.commands.config import config
+
+        output = tmp_path / "out" / "config.json"
+        with patch(
+            "winml.modelkit.commands.config._resolve_composite_model_components",
+            return_value={"part_a": "feature-extraction", "part_b": "text-generation"},
+        ):
+            result = runner.invoke(config, ["-m", "test", "--module", "Block", "-o", str(output)])
+
+        assert result.exit_code == 2, result.output
+        assert "--module" in result.output
+        assert "composite" in result.output
+        mock_generate_config.assert_not_called()
+        assert not output.parent.exists()
+
     def test_output_to_file(
         self,
         runner: CliRunner,
