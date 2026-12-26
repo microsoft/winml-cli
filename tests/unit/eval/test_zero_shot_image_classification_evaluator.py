@@ -185,6 +185,19 @@ class TestEvaluatorSetup:
 
 
 class TestEvaluatorCompute:
+    def test_missing_class_label_is_not_scored_as_last_candidate(self):
+        ev, pipe = _make_evaluator()
+        pipe.return_value = [{"label": ev._candidate_labels[-1], "score": 1.0}]
+        data = ev.data.select([0, 1])
+        ev.data = data.select([0])
+        expected = ev.compute()
+        pipe.reset_mock()
+        ev.data = data.map(
+            lambda row, idx: {"label": -1 if idx else row["label"]}, with_indices=True
+        )
+        assert ev.compute() == expected
+        pipe.assert_called_once()
+
     def test_compute_perfect_accuracy(self):
         ev, _ = _make_evaluator()
 

@@ -172,9 +172,12 @@ class WinMLZeroShotClassificationEvaluator(WinMLEvaluator):
         predictions: list[str] = []
         references: list[str] = []
         for sample in tqdm(self.data, desc="Evaluating zero-shot (accuracy)"):
+            raw = sample[self._label_col]
+            # ClassLabel reserves -1 for missing labels, not the last class.
+            if raw is None or (class_names is not None and raw == -1):
+                continue
             result = self.pipe(sample[self._input_col], **pipe_kwargs)
             predictions.append(result["labels"][0])
-            raw = sample[self._label_col]
             references.append(class_names[int(raw)] if class_names else str(raw))
 
         return ClassificationMetric().compute(predictions, references, candidate_labels)
