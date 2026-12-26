@@ -82,6 +82,35 @@ def create_annotation_image(label_map):
 
 
 class TestValidateSchema:
+    def test_remapped_input_column_is_used_during_dataset_preparation(self):
+        from unittest.mock import patch
+
+        from winml.modelkit.eval import DatasetConfig, WinMLEvaluationConfig
+
+        image = create_dummy_image(4, 3)
+        annotation = create_annotation_image(np.zeros((image.height, image.width)))
+        data = make_seg_dataset([image], [annotation]).rename_column("image", "photo")
+        config = WinMLEvaluationConfig(
+            task="image-segmentation",
+            dataset=DatasetConfig(
+                path="test-data",
+                samples=len(data),
+                shuffle=False,
+                columns_mapping={"input_column": "photo"},
+            ),
+        )
+        with (
+            patch("datasets.load_dataset", return_value=data),
+            patch.object(WinMLImageSegmentationEvaluator, "prepare_pipeline"),
+        ):
+            evaluator = WinMLImageSegmentationEvaluator(config, MockModel())
+        assert evaluator.data.column_names == data.column_names
+
+    def test_missing_remapped_image_column_names_the_requested_column(self):
+        ev = make_evaluator(columns_mapping={"input_column": "photo"})
+        with pytest.raises(DatasetValidationError, match="missing 'photo' column"):
+            ev._validate_schema(make_seg_dataset([], []))
+
     def test_valid_schema_passes(self):
         ev = make_evaluator()
         img = create_dummy_image(4, 3)
