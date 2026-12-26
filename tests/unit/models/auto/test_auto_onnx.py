@@ -839,32 +839,33 @@ class TestFromOnnxCacheDirAndKey:
         mock_get_model_dir.assert_called_once()
         assert mock_get_model_dir.call_args.args[0].startswith("onnx-")
 
-    def test_passes_cache_key_to_build_onnx_model(self, fake_onnx: Path, tmp_path: Path):
-        """from_onnx computes and passes a cache_key to build_onnx_model."""
-        with (
-            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
-            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
-            patch(
-                "winml.modelkit.session.resolve_device",
-                return_value=EPDeviceTarget(ep="CPUExecutionProvider", device="cpu"),
-            ),
-            patch("winml.modelkit.build.build_onnx_model") as mock_build,
-            patch("winml.modelkit.models.auto.get_winml_class") as mock_get_class,
+    def test_explicit_task_controls_cache_key_and_manifest(
+        self, fake_onnx: Path, tmp_path: Path, cpu_ep_device
+    ) -> None:
+        from winml.modelkit.config import WinMLBuildConfig
+        from winml.modelkit.loader import get_task_abbrev
+        from winml.modelkit.utils import WinMLManifest
+
+        task = "image-classification"
+        configured_task = "feature-extraction"
+        config = WinMLBuildConfig.from_dict({"loader": {"task": configured_task}, "export": None})
+        options = {
+            "ep_device": cpu_ep_device,
+            "task": task,
+            "cache_dir": tmp_path,
+            "skip_optimize": True,
+        }
+        with patch.dict(
+            "winml.modelkit.models.winml.base.SESSION_CLASSES", {"winml-ort": MagicMock()}
         ):
-            mock_build.return_value = _make_build_result(tmp_path)
-            mock_get_class.return_value = lambda **kw: MagicMock()
+            model = WinMLAutoModel.from_onnx(fake_onnx, config=config, **options)
+            (manifest,) = WinMLManifest.find(model.onnx_path.parent)
+            default = WinMLAutoModel.from_onnx(fake_onnx, **options)
 
-            WinMLAutoModel.from_onnx(
-                fake_onnx,
-                task="image-classification",
-                device="cpu",
-            )
-
-        call_kwargs = mock_build.call_args.kwargs
-        assert "cache_key" in call_kwargs
-        # cache_key must be non-empty and contain the task abbreviation
-        assert call_kwargs["cache_key"]
-        assert "imgcls" in call_kwargs["cache_key"]
+        assert manifest.task == task
+        assert model.onnx_path.name.startswith(f"{get_task_abbrev(task)}_")
+        assert model.onnx_path == default.onnx_path
+        assert config.loader.task == configured_task
 
     def test_taskless_onnx_uses_default_cache_abbrev(
         self, fake_onnx: Path, tmp_path: Path, cpu_ep_device: EPDeviceTarget

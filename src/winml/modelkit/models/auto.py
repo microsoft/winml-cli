@@ -268,8 +268,11 @@ class WinMLAutoModel:
                 **compile_provider_options,
             }
 
-        # Resolve task from explicit arg or generated config
+        # The explicit task takes precedence over loader overrides for the wrapper,
+        # cache key and manifest. Only update the generated config.
         resolved_task = task or (config.loader.task if config.loader else None)
+        if config.loader is not None:
+            config.loader.task = resolved_task
 
         # Skip build for compiled models or explicit skip.
         # Check is_compiled_onnx directly — don't rely on config shape alone

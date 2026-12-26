@@ -207,7 +207,7 @@ def build_onnx_model(
 
     manifest = WinMLManifest(
         source="onnx",
-        task=config.loader.task if config.loader is not None else None,
+        task=config.loader.task,
         input_onnx=str(onnx_path),
         timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         elapsed_seconds=round(elapsed, 3),
