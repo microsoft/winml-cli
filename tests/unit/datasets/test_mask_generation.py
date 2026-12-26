@@ -22,6 +22,7 @@ from datasets.features import Features, Value
 from datasets.features import Image as HFImage
 from PIL import Image as PILImage
 
+from winml.modelkit.datasets import DatasetCalibrationReader
 from winml.modelkit.datasets.mask_generation import (
     MaskGenerationDataset,
     _bbox_from_mask,
@@ -274,6 +275,60 @@ class TestCoverageFilter:
         fake = _build_fake_ds(n_rows=10)
         ds = _make_ds(monkeypatch, fake)
         assert len(list(ds.iter_valid(max_samples=4))) == 4
+
+
+class TestFilteredCalibration:
+    @staticmethod
+    def _reader(fake, input_name, max_samples):
+        io_config = {
+            "input_names": [input_name],
+            "input_shapes": [[32, 40]],
+            "input_types": [np.dtype("float32")],
+        }
+        with (
+            patch("winml.modelkit.datasets.mask_generation.load_dataset", return_value=fake),
+            patch("winml.modelkit.onnx.get_io_config", return_value=io_config),
+        ):
+            return DatasetCalibrationReader(
+                "offline", "mask-generation", model_path="model.onnx", max_samples=max_samples
+            )
+
+    def test_filtered_first_row_still_detects_modality_mismatch(self):
+        fake = _build_fake_ds(n_rows=2)
+        fake[0]["mask"] = PILImage.new("L", fake[0]["image"].size)
+        reader = self._reader(fake, "features", max_samples=1)
+
+        feed = reader.get_next()
+        assert feed is not None
+        assert set(feed) == {"features"}
+        assert feed["features"].shape == np.asarray(fake[1]["mask"]).shape
+        assert reader.get_next() is None
+
+    def test_skip_gaps_cap_valid_rows_and_rewind(self):
+        fake = _build_fake_ds(n_rows=5)
+        for index in (0, 2):
+            fake[index]["mask"] = PILImage.new("L", fake[index]["image"].size)
+        fake[3]["mask"] = _make_pil(np.roll(np.asarray(fake[3]["mask"]), 3, axis=0))
+        reader = self._reader(fake, "gt_mask", max_samples=2)
+
+        for _ in range(2):
+            for index in (1, 3):
+                feed = reader.get_next()
+                assert feed is not None
+                np.testing.assert_array_equal(feed["gt_mask"], np.asarray(fake[index]["mask"]) > 0)
+            assert reader.get_next() is None
+            reader.rewind()
+        assert len(reader) == reader.max_samples
+
+    @pytest.mark.parametrize("rows", [0, 2])
+    def test_no_valid_samples_exhausts_without_random_fallback(self, rows):
+        fake = _build_fake_ds(n_rows=rows)
+        for index in range(rows):
+            fake[index]["mask"] = PILImage.new("L", fake[index]["image"].size)
+        reader = self._reader(fake, "features", max_samples=2)
+        assert reader.get_next() is None
+        reader.rewind()
+        assert reader.get_next() is None
 
 
 class TestValidation:
