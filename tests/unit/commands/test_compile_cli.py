@@ -397,6 +397,65 @@ class TestCompileCliEpOptions:
 class TestCompileCliConfigPriority:
     """Verify compile CLI device precedence across CLI and JSON config."""
 
+    @pytest.mark.parametrize("compiler_from_cli", [False, True])
+    def test_qairt_uses_config_sdk_root(
+        self,
+        runner: CliRunner,
+        fake_onnx: Path,
+        compile_cli_mocks: CompileCliMocks,
+        compiler_from_cli: bool,
+    ) -> None:
+        sdk = fake_onnx.parent / "sdk"
+        sdk.mkdir()
+        config_path = fake_onnx.parent / "compile.json"
+        section = {"qnn_sdk_root": str(sdk)}
+        args = ["-m", str(fake_onnx), "-c", str(config_path)]
+        if compiler_from_cli:
+            args.extend(["--compiler", "qairt"])
+        else:
+            section["compiler"] = "qairt"
+        config_path.write_text(json.dumps({"compile": section}))
+
+        result = runner.invoke(compile, args)
+
+        _assert_successful_compile_call(result, compile_cli_mocks, fake_onnx)
+        assert compile_cli_mocks.compile_config.ep_config.qnn_sdk_root == sdk
+
+    @pytest.mark.parametrize("override", ["sdk", "compiler", "list", None])
+    def test_missing_config_sdk_root_only_rejected_when_used(
+        self,
+        runner: CliRunner,
+        fake_onnx: Path,
+        compile_cli_mocks: CompileCliMocks,
+        override: str | None,
+    ) -> None:
+        missing = fake_onnx.parent / "missing"
+        config_path = fake_onnx.parent / "compile.json"
+        config_path.write_text(
+            json.dumps({"compile": {"compiler": "qairt", "qnn_sdk_root": str(missing)}})
+        )
+        args = ["-m", str(fake_onnx), "-c", str(config_path)]
+        if override == "sdk":
+            args.extend(["--qnn-sdk-root", str(fake_onnx.parent)])
+        elif override == "compiler":
+            args.extend(["--compiler", "ort"])
+        elif override == "list":
+            args.append("--list")
+
+        result = runner.invoke(compile, args)
+
+        if override is None:
+            assert result.exit_code == 2
+            assert "compile.qnn_sdk_root" in result.output
+            compile_cli_mocks.compile_onnx.assert_not_called()
+        elif override == "list":
+            assert result.exit_code == 0, result.output
+            compile_cli_mocks.compile_onnx.assert_not_called()
+        else:
+            _assert_successful_compile_call(result, compile_cli_mocks, fake_onnx)
+            expected = fake_onnx.parent if override == "sdk" else None
+            assert compile_cli_mocks.compile_config.ep_config.qnn_sdk_root == expected
+
     def test_config_device_used_when_cli_device_omitted(
         self, runner: CliRunner, fake_onnx: Path, compile_cli_mocks: CompileCliMocks
     ) -> None:
