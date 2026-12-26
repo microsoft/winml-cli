@@ -45,6 +45,28 @@ class TestLevenshtein:
 
 
 class TestEmptyMetric:
+    @pytest.mark.parametrize("references", ["", [""], ["", ""]])
+    def test_empty_reference_strings_are_skipped(self, references):
+        metric = TextSimilarityMetric()
+        empty = metric.compute()
+        metric.update("anything", references)
+        assert metric.compute() == empty
+
+    @pytest.mark.parametrize("empty_first", [False, True])
+    def test_empty_references_do_not_change_valid_sample_metrics(self, empty_first):
+        metric = TextSimilarityMetric()
+        valid = TextSimilarityMetric()
+        references = ["", "a cat on a rock", ""]
+        expected_references = references.copy()
+        if empty_first:
+            metric.update("discarded prediction", [""])
+        metric.update("a cat on a stone", references)
+        valid.update("a cat on a stone", references[1])
+        if not empty_first:
+            metric.update("discarded prediction", [""])
+        assert metric.compute() == valid.compute()
+        assert references == expected_references
+
     def test_no_samples_returns_none(self) -> None:
         m = TextSimilarityMetric()
         result = m.compute()
