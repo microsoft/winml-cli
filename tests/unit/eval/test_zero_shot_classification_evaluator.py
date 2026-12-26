@@ -433,6 +433,21 @@ def _pipe_returning(predictions: list[str]) -> MagicMock:
 
 
 class TestCompute:
+    def test_missing_class_label_is_not_scored_as_last_candidate(self):
+        ds = _make_classlabel_dataset(["known", "unknown", "missing"], [0, -1, None])
+        predictions = [CANDIDATE_LABELS[-1]] * len(ds)
+        pipe = _pipe_returning(predictions)
+        expected = make_evaluator(ds.select([0]), pipe=_pipe_returning(predictions)).compute()
+        assert make_evaluator(ds, pipe=pipe).compute() == expected
+        pipe.assert_called_once()
+
+    def test_minus_one_as_a_string_is_a_valid_candidate(self):
+        ds = _make_string_dataset(["example"], ["-1"])
+        ev = make_evaluator(
+            ds, columns_mapping={"candidate_labels": "-1,0"}, pipe=_pipe_returning(["-1"])
+        )
+        assert ev.compute()["accuracy"] == 1.0
+
     def test_perfect_accuracy_and_f1(self) -> None:
         ds = _make_classlabel_dataset(
             ["a", "b", "c", "d"],
