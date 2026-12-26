@@ -47,7 +47,7 @@ import hashlib
 import inspect
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, overload
 
@@ -748,14 +748,27 @@ def merge_export_overrides(
     export_overrides = dict(export_overrides)
     input_spec_patches = export_overrides.pop("input_tensors", None)
 
-    merged = merge_config(config, {"export": export_overrides}) if export_overrides else config
-
     if input_spec_patches is not None:
-        base_tensors = merged.export.input_tensors if merged.export is not None else None
+        base_tensors = config.export.input_tensors if config.export is not None else None
         patched = _patch_input_tensors(base_tensors, input_spec_patches)
-        merged = merge_config(merged, {"export": {"input_tensors": patched}})
+        if config.export is not None and config.export.dynamic_axes:
+            # Saved configs include inferred axes alongside explicit ones. Remove
+            # symbols from the old shapes before deriving axes from the new ones.
+            axes = copy.deepcopy(config.export.dynamic_axes)
+            for spec in base_tensors or []:
+                if not spec.name or spec.name not in axes:
+                    continue
+                for index, dim in enumerate(spec.shape or ()):
+                    if isinstance(dim, str) and axes[spec.name].get(index) == dim:
+                        del axes[spec.name][index]
+                if not axes[spec.name]:
+                    del axes[spec.name]
+            export = replace(config.export, input_tensors=patched, dynamic_axes=axes or None)
+            config = replace(config, export=export)
+        else:
+            export_overrides["input_tensors"] = patched
 
-    return merged
+    return merge_config(config, {"export": export_overrides}) if export_overrides else config
 
 
 def _merge_compile_override(
