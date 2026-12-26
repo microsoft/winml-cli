@@ -86,7 +86,11 @@ class KNNAccuracyMetric:
                 - top5_predictions: list of N lists, each containing up to 5
                   class labels ranked by vote weight (descending).
         """
-        # L2-normalize (no-op if already normalized, safe either way)
+        # Scale before squaring to avoid overflow/underflow on finite embeddings.
+        # Keep at least float32 precision so float16 zero-vector guards are representable.
+        embeddings = np.asarray(embeddings, dtype=np.result_type(embeddings.dtype, np.float32))
+        scale = np.max(np.abs(embeddings), axis=1, keepdims=True)
+        embeddings = embeddings / np.where(scale > 0, scale, 1)
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         norms = np.maximum(norms, 1e-9)
         embeddings = embeddings / norms
