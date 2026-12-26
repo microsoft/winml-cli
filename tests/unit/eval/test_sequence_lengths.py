@@ -12,6 +12,7 @@ import torch
 
 from winml.modelkit.eval import (
     WinMLEvaluator,
+    WinMLFeatureExtractionEvaluator,
     WinMLFillMaskEvaluator,
     WinMLQuestionAnsweringEvaluator,
     WinMLTextClassificationEvaluator,
@@ -58,6 +59,7 @@ def test_padding_does_not_truncate_to_an_image_channel_dimension():
 @pytest.mark.parametrize(
     "kind,key",
     [
+        (WinMLFeatureExtractionEvaluator, "max_length"),
         (WinMLTextClassificationEvaluator, "max_length"),
         (WinMLTokenClassificationEvaluator, "tokenizer_params"),
         (WinMLQuestionAnsweringEvaluator, "max_seq_len"),
