@@ -314,6 +314,37 @@ class TestValidation:
         assert ds.image_col == "truth"
         assert ds.mask_col == "rgb"
 
+    def test_explicit_columns_resolve_ambiguous_image_features(self, monkeypatch):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        fake.features["preview"] = HFImage()
+        fake[0]["preview"] = fake[0]["rgb"].copy()
+
+        with pytest.raises(ValueError, match="auto-detect"):
+            _make_ds(monkeypatch, fake)
+        ds = _make_ds(monkeypatch, fake, image_col="rgb", mask_col="truth")
+
+        sample = ds[0]
+        assert sample is not None
+        np.testing.assert_array_equal(sample["gt_mask"], np.asarray(fake[0]["truth"]) > 0)
+
+    @pytest.mark.parametrize("override", [{"image_col": "rgb"}, {"mask_col": "truth"}])
+    def test_single_override_reserves_its_column_before_order_fallback(self, monkeypatch, override):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        fake.features = Features(dict(reversed(fake.features.items())))
+
+        ds = _make_ds(monkeypatch, fake, **override)
+
+        assert ds.image_col == "rgb"
+        assert ds.mask_col == "truth"
+
+    @pytest.mark.parametrize(
+        "mask_col,reason", [("absent", "not found"), ("rgb", "different columns")]
+    )
+    def test_explicit_columns_must_exist_and_be_distinct(self, monkeypatch, mask_col, reason):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        with pytest.raises(ValueError, match=reason):
+            _make_ds(monkeypatch, fake, image_col="rgb", mask_col=mask_col)
+
     def test_explicit_single_column_override_keeps_other_column_auto_detected(self, monkeypatch):
         fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="mask")
 
