@@ -192,13 +192,6 @@ class ImageSegmentationDataset(BaseTaskDataset):
                     # Fallback: if no clear pattern, add to both for later decision
                     image_candidates.append(col_name)
 
-        # Assign columns based on patterns and fallbacks
-        if not image_candidates:
-            # Look for any Image feature as potential image column
-            for col_name, feature in features.items():
-                if isinstance(feature, Image):
-                    image_candidates.append(col_name)
-
         # Prioritize column assignment
         if image_candidates:
             # Prefer 'image' if available, otherwise use first candidate
@@ -213,6 +206,12 @@ class ImageSegmentationDataset(BaseTaskDataset):
                 (col for col in mask_candidates if col.lower() in preferred_mask_names),
                 mask_candidates[0],
             )
+            if not image_candidates:
+                # A name can match a mask keyword even for an input photo.
+                # Reserve the selected mask before falling back to another Image.
+                self._image_col = next(
+                    (col for col in mask_candidates if col != self._mask_col), ""
+                )
 
         # Handle case where image was classified as mask (if only 2 Image columns)
         image_features = [col for col, feat in features.items() if isinstance(feat, Image)]
