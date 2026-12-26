@@ -72,6 +72,7 @@ import platform
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -999,6 +1000,36 @@ def _report_queue(sink: str) -> queue.Queue:
     return pending
 
 
+def _write_console_report(message: str) -> None:
+    """Do not hold Python's buffered stdout lock while waiting on a pipe."""
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        fd = stream.fileno()
+    except AttributeError, OSError:
+        # Captured output, e.g. StringIO, may have no file descriptor.
+        safe_print(message)
+        return
+    mode = os.fstat(fd).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        safe_print(message)
+        return
+
+    # Own the descriptor while the writer is blocked. The interpreter can
+    # still flush and finalize its own stdout when the reader stops draining.
+    payload = (message + "\n").encode(stream.encoding or "utf-8", errors="backslashreplace")
+    writer = os.dup(fd)
+    try:
+        while payload:
+            written = os.write(writer, payload)
+            if not written:
+                break
+            payload = payload[written:]
+    finally:
+        os.close(writer)
+
+
 def _append_event(path: Path, line: str) -> None:
     # The worker owns the handle, including the flush on close. A delayed
     # write can therefore finish safely after the runner has returned.
@@ -1098,7 +1129,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             }
             events(_append_event, log_dir / "events.jsonl", json.dumps(record) + "\n")
             console(
-                safe_print,
+                _write_console_report,
                 f"  [{datetime.now():%Y-%m-%d %H:%M:%S}] [{event}] "
                 f"stage={stage} pid={pid} {message}",
             )
@@ -1326,7 +1357,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     break
         except KeyboardInterrupt:
             report("interrupted", "stopping subprocess tree; logs retained")
-            console(safe_print, "\n  [Ctrl+C] Killing subprocess...")
+            console(_write_console_report, "\n  [Ctrl+C] Killing subprocess...")
             raise
         finally:
             use_fallback = tree is None

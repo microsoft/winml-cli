@@ -486,7 +486,7 @@ class TestRunSubprocessTimeouts:
                 "import run_eval",
                 setup,
                 "pid = int(sys.stdin.buffer.readline())",
-                "run_eval._monitor_hf_downloads(pid, Path(sys.argv[2]))",
+                "run_eval._monitor_hf_downloads(pid, Path(sys.argv[2]), float(sys.argv[3]))",
             ]
         )
 
@@ -629,9 +629,17 @@ class TestRunSubprocessTimeouts:
     def test_stalled_hf_download_uses_independent_timeout(self, run_eval, tmp_path):
         incomplete = tmp_path / "hub" / "models--acme--model" / "blobs" / "model.incomplete"
         script = self._download_script(incomplete, [5.0])
+        # Handle enumeration alone can exceed the assertion budget on Windows.
+        # Supply only the child's known open path. The XDG case below exercises
+        # real handle discovery without a subsecond scan requirement.
+        owned = {run_eval._normalized_path(incomplete)}
+        monitor_script = self._monitor_script(
+            f"run_eval._process_tree_open_paths = lambda pid: {owned!r}"
+        )
 
         with (
             self._cache_env(run_eval, HF_HOME=tmp_path),
+            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_CODE", monitor_script),
             patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 0.5),
         ):
             result = run_eval._run_subprocess([sys.executable, "-c", script], timeout=5)
@@ -1172,6 +1180,42 @@ class TestRunSubprocessTimeouts:
             result = run_eval._run_subprocess([sys.executable, "-c", "pass"], timeout=5)
         assert result["exit_code"] == 0
         assert result["event_log_complete"] is False
+
+    def test_full_stdout_pipe_does_not_lock_interpreter_shutdown(self, run_eval, tmp_path):
+        # Keep the read end open without draining it. A worker using buffered
+        # print on this pipe would hold stdout's lock during finalization.
+        script = "\n".join(
+            [
+                "import os, sys",
+                "from pathlib import Path",
+                "from unittest.mock import patch",
+                "sys.path.insert(0, sys.argv[1])",
+                "import run_eval",
+                "run_eval._SUBPROCESS_LOG_ROOT = Path(sys.argv[2])",
+                "fd = sys.stdout.fileno()",
+                "os.set_blocking(fd, False)",
+                "try:",
+                "    while os.write(fd, b'x' * 4096): pass",
+                "except BlockingIOError: pass",
+                "finally: os.set_blocking(fd, True)",
+                "with patch.object(run_eval, '_start_hf_download_monitor', side_effect=OSError):",
+                "    result = run_eval._run_subprocess([sys.executable, '-c', 'pass'], timeout=5)",
+                "sys.exit(result['exit_code'])",
+            ]
+        )
+        env = dict(run_eval.os.environ)
+        env.pop("PYTHONUNBUFFERED", None)
+        with run_eval.subprocess.Popen(
+            [sys.executable, "-c", script, str(Path(run_eval.__file__).parent), str(tmp_path)],
+            stdout=run_eval.subprocess.PIPE,
+            stderr=run_eval.subprocess.PIPE,
+            env=env,
+        ) as proc:
+            try:
+                assert proc.wait(timeout=12) == 0, proc.stderr.read()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
 
     def test_monitor_warning_does_not_block_interpreter_shutdown(self, run_eval, tmp_path):
         # logging.shutdown waits for handlers even if their writer thread is a daemon.
