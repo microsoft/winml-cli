@@ -99,11 +99,11 @@ class TextDataset(BaseTaskDataset):
         if self._max_length is None:
             self._max_length = self.DEFAULT_SEQ_LEN
 
-        # io_config overrides (highest priority)
+        # Only a fixed sequence axis constrains the tokenizer's padding length.
         if self._io_config:
             onnx_name = self._io_mapping.get("input_ids", "input_ids")
-            if onnx_name in self._io_config:
-                shape = self._io_config[onnx_name]["shape"]
+            shape = self._io_config.get(onnx_name, {}).get("shape")
+            if shape is not None and len(shape) == 2 and isinstance(shape[1], int) and shape[1] > 0:
                 self._max_length = shape[1]
                 logger.info("max_length=%d from io_config[%s]", self._max_length, onnx_name)
 
