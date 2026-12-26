@@ -1306,6 +1306,7 @@ class TestRunSubprocessTimeouts:
 
         def scan(at):
             nonlocal now
+            tracker.snapshot_started_at = at
             now += 1.0
             return True
 
@@ -1322,9 +1323,9 @@ class TestRunSubprocessTimeouts:
         snapshot = json.loads(progress.read_text(encoding="utf-8"))
         assert snapshot["active_since"] <= snapshot["stalled_at"] <= snapshot["observed_at"]
 
-    @pytest.mark.parametrize("grew_during_scan", [True, False])
+    @pytest.mark.parametrize("growth", ["before_stat", "after_stat", None])
     def test_delayed_scan_distinguishes_growth_from_confirmed_inactivity(
-        self, run_eval, tmp_path, grew_during_scan
+        self, run_eval, tmp_path, growth
     ):
         import psutil
 
@@ -1333,16 +1334,27 @@ class TestRunSubprocessTimeouts:
         incomplete = tmp_path / "hub" / "model.incomplete"
         incomplete.parent.mkdir()
         observations = []
+        snapshot = run_eval._snapshot_hf_downloads
+
+        def slow_snapshot(env):
+            nonlocal now
+            files = snapshot(env)
+            if len(observations) == 1 and growth == "after_stat":
+                # The file grows while the remaining cache entries are scanned.
+                with incomplete.open("ab") as stream:
+                    stream.write(b"x")
+                now += 0.75
+            return files
 
         def open_paths(pid):
             nonlocal now
             assert progress.with_suffix(".scanning").exists()
-            if len(observations) == 1:
+            if len(observations) == 1 and growth != "after_stat":
                 now += 0.75
             if len(observations) == 3:
                 incomplete.unlink()
                 return set()
-            if len(observations) != 1 or grew_during_scan:
+            if len(observations) != 1 or growth == "before_stat":
                 with incomplete.open("ab") as stream:
                     stream.write(b"x")
             return {run_eval._normalized_path(incomplete)}
@@ -1356,6 +1368,7 @@ class TestRunSubprocessTimeouts:
         with (
             self._cache_env(run_eval, HF_HOME=tmp_path),
             patch.object(run_eval, "_process_tree_open_paths", side_effect=open_paths),
+            patch.object(run_eval, "_snapshot_hf_downloads", side_effect=slow_snapshot),
             patch.object(psutil, "pid_exists", side_effect=[True] * 4 + [False]),
             patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=tick)),
         ):
@@ -1364,7 +1377,7 @@ class TestRunSubprocessTimeouts:
         first, delayed, resumed, final = observations
         assert delayed["observed_at"] - first["observed_at"] > 0.5
         assert resumed["last_progress"] > delayed["last_progress"]
-        expected = None if grew_during_scan else first["last_progress"] + 0.5
+        expected = None if growth else first["last_progress"] + 0.5
         assert delayed["stalled_at"] == resumed["stalled_at"] == final["stalled_at"] == expected
         assert final["active"] is False
 
@@ -1374,7 +1387,7 @@ class TestRunSubprocessTimeouts:
         progress = tmp_path / "progress.json"
         now = 0.45
         observations = []
-        tracker = MagicMock(last_progress=now)
+        tracker = MagicMock(last_progress=now, snapshot_started_at=now)
         tracker.poll.side_effect = [True, True, False, True, False]
 
         def tick(interval):
@@ -1386,6 +1399,7 @@ class TestRunSubprocessTimeouts:
                 )
             now += interval
             tracker.last_progress = now
+            tracker.snapshot_started_at = now
 
         with (
             patch.object(run_eval, "_HfDownloadTracker", return_value=tracker),
@@ -1643,6 +1657,7 @@ class TestRunSubprocessTimeouts:
         tracker = MagicMock()
         tracker.poll.return_value = True
         tracker.last_progress = time.perf_counter()
+        tracker.snapshot_started_at = tracker.last_progress
         original_replace = Path.replace
         attempts = []
 

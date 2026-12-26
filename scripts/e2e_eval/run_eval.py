@@ -785,12 +785,16 @@ class _HfDownloadTracker:
         self._active_paths: set[Path] = set()
         self._pid: int | None = None
         self.last_progress = now
+        self.snapshot_started_at = now
 
     def bind(self, pid: int) -> None:
         self._pid = pid
 
     def poll(self, now: float) -> bool:
         open_paths = _process_tree_open_paths(self._pid) if self._pid is not None else set()
+        # A file may grow after its stat while other entries are enumerated.
+        # Only a snapshot started past the deadline can confirm inactivity.
+        self.snapshot_started_at = time.perf_counter()
         current = _snapshot_hf_downloads(self._env)
         progressed = {
             path
@@ -845,7 +849,7 @@ def _monitor_hf_downloads(
             and active
             and stalled_at is None
             and tracker.last_progress == previous_progress
-            and observed_at >= previous_progress + stall_timeout
+            and tracker.snapshot_started_at >= previous_progress + stall_timeout
         ):
             # The first scan can finish well after its last file stat. The
             # stall must belong to the interval the runner will replay.
