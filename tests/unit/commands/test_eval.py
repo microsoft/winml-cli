@@ -1629,6 +1629,7 @@ class TestEvalFormatJson:
         from concurrent.futures import ThreadPoolExecutor
 
         from winml.modelkit.commands.eval import eval as eval_cmd
+        from winml.modelkit.export.htp import ExportStep, HTPExportMonitor
 
         output = tmp_path / "report.json"
         args = [
@@ -1646,28 +1647,37 @@ class TestEvalFormatJson:
             str(output),
         ]
 
-        def worker_sees_distinct_streams():
-            return sys.stdout is not sys.stderr
+        def export_in_worker():
+            assert sys.stdout is not sys.stderr
+            with HTPExportMonitor(
+                str(tmp_path / "export.onnx"), verbose=False, enable_report=False
+            ) as monitor:
+                monitor.update(ExportStep.MODEL_PREP, model_class="test-model")
 
-        seen = []
-
-        def load_model(_config):
-            seen.append(pool.submit(worker_sees_distinct_streams).result(timeout=5))
+        def from_pretrained(*args, **kwargs):
+            pool.submit(export_in_worker).result(timeout=10)
             return object()
 
         with (
             ThreadPoolExecutor(max_workers=1) as pool,
-            patch("winml.modelkit.eval.evaluate.load_model", side_effect=load_model),
+            patch("winml.modelkit.session.resolve_device"),
+            patch("winml.modelkit.session.WinMLEPRegistry"),
+            patch(
+                "winml.modelkit.models.WinMLAutoModel.from_pretrained", side_effect=from_pretrained
+            ),
+            patch("winml.modelkit.export.htp.monitor.MetadataWriter"),
             patch("winml.modelkit.eval.evaluate.get_evaluator_class") as resolve,
         ):
             resolve.return_value.return_value.compute.return_value = {}
             result = CliRunner().invoke(eval_cmd, args)
 
         assert result.exit_code == 0, result.output
-        assert seen == [True]
         if output_format == "json":
             assert json.loads(result.stdout) == json.loads(output.read_text(encoding="utf-8"))
             assert "Loading model" in result.stderr
+            assert "HTP ONNX export process" in result.stderr
+            assert "Model preparation" in result.stderr
+            assert "Export summary" in result.stderr
         else:
             assert "Loading model" in result.stdout
             assert "Evaluation:" in result.stdout

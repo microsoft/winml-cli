@@ -53,6 +53,7 @@ class ConsoleWriter(StepAwareWriter):
             os.environ["PYTHONIOENCODING"] = "utf-8:replace"
 
         self.console = console or Console(
+            stderr=True,
             width=self.CONSOLE_WIDTH,
             force_terminal=True,
             legacy_windows=False,
