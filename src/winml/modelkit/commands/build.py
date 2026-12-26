@@ -2274,7 +2274,7 @@ def _build_onnx_pipeline(
     Returns list of (stage_name, elapsed_seconds | None) for summary,
     or None if build was reused.
     """
-    from ..build.common import ensure_pre_quantized_stamped
+    from ..build.common import _clean_rebuild_outputs, ensure_pre_quantized_stamped
     from ..onnx import copy_onnx_model, is_quantized_onnx
 
     max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
@@ -2307,10 +2307,14 @@ def _build_onnx_pipeline(
     stage_timings: list[tuple[str, float | None]] = []
 
     if rebuild:
-        from ..build.common import _clean_rebuild_outputs
-
         _clean_rebuild_outputs(
-            output_dir, optimized_path, quantized_path, compiled_path, final_path, source=onnx_path
+            output_dir,
+            optimized_path,
+            quantized_path,
+            compiled_path,
+            final_path,
+            source=onnx_path,
+            metadata=(config_path, analyze_result_path),
         )
 
     # Copy input ONNX to output dir

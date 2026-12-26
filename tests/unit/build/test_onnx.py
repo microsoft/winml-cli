@@ -448,7 +448,7 @@ class TestBuildOnnxReuse:
     """Test artifact reuse and rebuild."""
 
     @staticmethod
-    def _save_input(source: Path, location: str) -> None:
+    def _save_input(source: Path, location: str | None = None) -> None:
         import numpy as np
         import onnx
 
@@ -457,7 +457,7 @@ class TestBuildOnnxReuse:
         onnx.save_model(
             onnx.helper.make_model(graph),
             source,
-            save_as_external_data=True,
+            save_as_external_data=location is not None,
             all_tensors_to_one_file=True,
             location=location,
             size_threshold=0,
@@ -501,13 +501,20 @@ class TestBuildOnnxReuse:
         assert stale.exists() is weight_collision
         assert stale_data.exists() is weight_collision
 
-    @pytest.mark.parametrize("filename", ["model.onnx.data", "source.onnx", "source.onnx.data"])
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "model.onnx.data",
+            "source.onnx",
+            "source.onnx.data",
+            "winml_build_config.json",
+            "analyze_result.json",
+            "build_manifest.json",
+        ],
+    )
     def test_rebuild_preserves_external_weights_in_a_nested_output_directory(
         self, tmp_path, sample_onnx_config_minimal, mock_onnx_pipeline, filename
     ):
-        from winml.modelkit.onnx import copy_onnx_model
-
-        mock_onnx_pipeline["copy"].side_effect = copy_onnx_model
         output = tmp_path / "output"
         output.mkdir()
         source = tmp_path / "source.onnx"
@@ -520,6 +527,49 @@ class TestBuildOnnxReuse:
             )
         mock_onnx_pipeline["copy"].assert_not_called()
         assert weights.read_bytes() == original
+
+    @pytest.mark.parametrize("filename", ["source.onnx", "source.onnx.data"])
+    def test_rebuild_rejects_linked_copy_targets_before_cleanup(
+        self, tmp_path, sample_onnx_config_minimal, filename
+    ):
+        source = tmp_path / "source.onnx"
+        self._save_input(source, source.name + ".data")
+        output = tmp_path / "output"
+        output.mkdir()
+        previous = output / "quantized.onnx"
+        previous.touch()
+        reference = tmp_path / "reference.onnx"
+        self._save_input(reference)
+        original = reference.read_bytes()
+        (output / filename).hardlink_to(reference)
+
+        with pytest.raises(ValueError, match="linked"):
+            build_onnx_model(
+                source,
+                config=sample_onnx_config_minimal,
+                output_dir=output,
+                rebuild=True,
+                skip_optimize=True,
+            )
+        assert previous.exists()
+        assert reference.read_bytes() == original
+
+    def test_rebuild_ignores_unused_linked_sidecar(self, tmp_path, sample_onnx_config_minimal):
+        source = tmp_path / "source.onnx"
+        self._save_input(source)
+        output = tmp_path / "output"
+        output.mkdir()
+        unused = output / "source.onnx.data"
+        unused.hardlink_to(source)
+
+        build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=output,
+            rebuild=True,
+            skip_optimize=True,
+        )
+        assert unused.samefile(source)
 
     def test_rebuild_refuses_to_replace_its_own_source(
         self, tmp_path, fake_onnx, sample_onnx_config_minimal, mock_onnx_pipeline

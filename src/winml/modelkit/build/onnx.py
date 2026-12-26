@@ -113,6 +113,7 @@ def build_onnx_model(
     compiled_path = output_dir / _name("compiled.onnx")
     final_path = output_dir / _name("model.onnx")
     config_path = output_dir / _name("winml_build_config.json")
+    analyze_result_path = output_dir / _name("analyze_result.json")
     manifest_path = output_dir / _name(MANIFEST_FILENAME)
 
     # Check for existing artifact (skip build if present and not rebuilding)
@@ -129,7 +130,13 @@ def build_onnx_model(
     # Rebuild: clean old ONNX artifacts to prevent stale files
     if rebuild:
         _clean_rebuild_outputs(
-            output_dir, optimized_path, quantized_path, compiled_path, final_path, source=onnx_path
+            output_dir,
+            optimized_path,
+            quantized_path,
+            compiled_path,
+            final_path,
+            source=onnx_path,
+            metadata=(config_path, analyze_result_path, manifest_path),
         )
 
     stages_completed: list[str] = []
@@ -159,7 +166,7 @@ def build_onnx_model(
         hack_max_optim_iterations=hack_max_optim_iterations,
         skip_optimize=skip_optimize or config.skip_optimize,
         allow_unsupported_nodes=allow_unsupported_nodes,
-        analyze_result_path=output_dir / _name("analyze_result.json"),
+        analyze_result_path=analyze_result_path,
         onnx_kwargs=onnx_kwargs,
     )
     stages_completed.extend(stages.stages_completed)

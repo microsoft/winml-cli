@@ -32,7 +32,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _clean_rebuild_outputs(output_dir: Path, *stages: Path, source: Path | None = None) -> None:
+def _clean_rebuild_outputs(
+    output_dir: Path, *stages: Path, source: Path | None = None, metadata: tuple[Path, ...] = ()
+) -> None:
     """Remove only the named outputs for this build, before rerunning its stages."""
     if any(stage.parent != output_dir for stage in stages):
         raise ValueError("Build artifacts must be directly inside the output directory.")
@@ -44,20 +46,31 @@ def _clean_rebuild_outputs(output_dir: Path, *stages: Path, source: Path | None 
         # ONNX rebuilds also clean the stage-specific external data files.
         outputs.extend(stage.with_suffix(".onnx.data") for stage in stages)
         destinations = {path.resolve() for path in outputs}
-        # A rebuild can copy the source into the output directory before any
-        # stage runs. Check both copy destinations without cleaning them.
-        copied = (output_dir / source.name).resolve()
+        copied = output_dir / source.name
         source = source.resolve()
-        if copied != source:
-            destinations.update((copied, copied.with_name(f"{copied.name}.data").resolve()))
         if source in destinations:
             raise ValueError("Input model would be overwritten. Choose another output directory.")
-        # An input can keep external weights inside a nested output directory.
-        if any(path.exists() for path in destinations) and any(
-            (source.parent / name).resolve() in destinations
-            for name in get_external_data_files(source)
-        ):
-            raise ValueError("Input weights would be overwritten. Choose another output directory.")
+
+        # Copying follows links, unlike unlinking the stage outputs. Check the
+        # original directory entries before deleting any previous artifacts.
+        copy_targets: tuple[Path, ...] = (
+            () if copied.resolve() == source else (copied, copied.with_name(f"{copied.name}.data"))
+        )
+        if any(path.exists(follow_symlinks=False) for path in (*outputs, *metadata, *copy_targets)):
+            external_files = get_external_data_files(source)
+            # Inline models write only the graph. Metadata is checked but never deleted.
+            if not external_files:
+                copy_targets = copy_targets[:1]
+            for target in (*metadata, *copy_targets):
+                if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
+                    raise ValueError(f"Cannot overwrite a linked build destination: {target}")
+                destinations.add(target.resolve())
+
+            # An input can keep external weights inside a nested output directory.
+            if any((source.parent / name).resolve() in destinations for name in external_files):
+                raise ValueError(
+                    "Input weights would be overwritten. Choose another output directory."
+                )
 
     for path in outputs:
         path.unlink(missing_ok=True)
