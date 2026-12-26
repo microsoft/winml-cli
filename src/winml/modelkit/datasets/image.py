@@ -52,7 +52,8 @@ class ImageDataset(BaseTaskDataset):
         """
         if self._dataset_name is None:
             self._dataset_name = "timm/mini-imagenet"
-            self._data_split = "train"
+            if self._data_split is None:
+                self._data_split = "train"
             self._config.setdefault("streaming", True)
 
     def _load_and_sample(self, revision: str | None = None) -> Any:
