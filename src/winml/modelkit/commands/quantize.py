@@ -387,7 +387,7 @@ def _run_multi_precision(
     console: Console,
 ) -> None:
     """Execute a multi-pass quantization pipeline from ordered precision strings."""
-    from ..config.precision import extract_weight_bits
+    from ..config import extract_weight_bits
     from ..quant import Quantizer, WinMLQuantizationConfig, expand_precision
     from ..quant.quantizer import _check_input_model_opset
 
@@ -399,38 +399,47 @@ def _run_multi_precision(
             ctx, "No selected pass uses calibration data.", console=console
         )
 
-    # Extract rtn_bits from the first weight-only precision in the list.
-    rtn_bits = next(
-        (extract_weight_bits(p.lower()) for p in precision if is_weight_only_precision(p.lower())),
-        4,
-    )
-
-    # Resolve weight/activation types from the first static precision in the list
-    # (same logic as single-pass path) so -p int16 -p fp16 uses int16, not uint8.
-    first_static = next(
-        (p for p in precision if _cli_precision_to_mode(p) == "static"),
-        None,
-    )
-    resolved_weight, resolved_activation = _resolve_quant_types(
-        first_static, weight_type, activation_type
-    )
-
-    config = WinMLQuantizationConfig(
-        rtn_bits=rtn_bits,
-        samples=samples,
-        calibration_method=cast('Literal["minmax", "entropy", "percentile"]', method),
-        weight_type=cast('Literal["uint8", "int8", "uint16", "int16"]', resolved_weight),
-        activation_type=cast('Literal["uint8", "int8", "uint16", "int16"]', resolved_activation),
-        per_channel=per_channel,
-        symmetric=symmetric,
-        reduce_range=reduce_range,
-        task=task,
-        model_id=model_id,
-    )
-
+    # Resolve every pass before creating any outputs or running the pipeline.
+    # Only explicit type flags override a named static precision. Auto and
+    # dynamic passes can still use the defaults supplied by the config file.
+    cli_weight = weight_type if cli_utils.is_cli_provided(ctx, "weight_type") else None
+    cli_activation = activation_type if cli_utils.is_cli_provided(ctx, "activation_type") else None
     passes = []
-    for mode in modes:
-        passes.extend(expand_precision(mode, config))
+    for value, mode in zip(precision, modes, strict=True):
+        if mode == "rtn":
+            config = WinMLQuantizationConfig(mode="rtn", rtn_bits=extract_weight_bits(value))
+        elif mode == "fp16":
+            config = WinMLQuantizationConfig(mode="fp16")
+        elif mode == "dynamic":
+            config = WinMLQuantizationConfig(
+                mode="dynamic",
+                weight_type=cast(
+                    'Literal["uint8", "int8", "uint16", "int16"]', weight_type or "uint8"
+                ),
+                per_channel=per_channel,
+                symmetric=symmetric,
+                reduce_range=reduce_range,
+            )
+        else:
+            auto = value.lower() == "auto"
+            resolved_weight, resolved_activation = _resolve_quant_types(
+                value,
+                weight_type if auto else cli_weight,
+                activation_type if auto else cli_activation,
+            )
+            config = WinMLQuantizationConfig(
+                samples=samples,
+                calibration_method=cast('Literal["minmax", "entropy", "percentile"]', method),
+                weight_type=cast('Literal["uint8", "int8", "uint16", "int16"]', resolved_weight),
+                activation_type=cast(
+                    'Literal["uint8", "int8", "uint16", "int16"]', resolved_activation
+                ),
+                per_channel=per_channel,
+                symmetric=symmetric,
+                task=task,
+                model_id=model_id,
+            )
+        passes.extend(expand_precision(config=config))
 
     label = " → ".join(p.lower() for p in precision)
     if output is None:
