@@ -483,9 +483,12 @@ class TestRunSubprocessTimeouts:
         monitor.poll.return_value = None
 
         def open_paths(pid):
-            nonlocal now
+            nonlocal now, scan_delay
             assert pid == proc.pid
-            now += scan_delay
+            # A slow follow-up observation must not consume a suspended budget.
+            if observed and scan_delay:
+                now += scan_delay
+                scan_delay = 0.0
             if download_start <= now < download_end:
                 incomplete.parent.mkdir(parents=True, exist_ok=True)
                 with incomplete.open("ab") as stream:
@@ -618,6 +621,62 @@ class TestRunSubprocessTimeouts:
         assert result["exit_code"] == -1
         assert result["hf_download_stalled"] is False
         kill_tree.assert_called_once_with(child.pid)
+
+    @pytest.mark.parametrize(
+        "startup,finish,observed_at,expect_timeout",
+        [
+            (0.4, 0.45, None, False),  # Finishes inside the remaining budget.
+            (0.4, 0.6, None, True),  # A successful wait can wake up late.
+            (0.6, 0.6, None, True),  # Startup alone consumed the budget.
+            (0.4, 0.6, 0.55, True),  # First active observation was too late.
+            (0.4, 0.6, 0.45, False),  # Timely activity read after a late successful wait.
+        ],
+    )
+    def test_monitor_startup_and_wait_share_the_execution_deadline(
+        self, run_eval, tmp_path, startup, finish, observed_at, expect_timeout
+    ):
+        now = 0.0
+        budget = 0.5
+        child = MagicMock(pid=123, returncode=0)
+        child.poll.side_effect = lambda: 0 if now >= finish or child.kill.called else None
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+
+        def start_monitor(pid, env, progress_path):
+            nonlocal now
+            now = startup
+
+            def wait(timeout):
+                nonlocal now
+                if observed_at is not None and now < observed_at:
+                    now = observed_at
+                    snapshot = {
+                        "observed_at": now,
+                        "active": True,
+                        "last_progress": now,
+                    }
+                    progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
+                    if now > budget:
+                        raise run_eval.subprocess.TimeoutExpired("controlled-child", timeout)
+                now = finish
+                return 0
+
+            child.wait.side_effect = wait
+            return monitor
+
+        with (
+            self._cache_env(run_eval, HF_HOME=tmp_path),
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
+            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
+            patch.object(run_eval, "_kill_process_tree"),
+        ):
+            result = run_eval._run_subprocess(["controlled-child"], timeout=budget)
+
+        assert result["timeout"] is expect_timeout
+        assert result["exit_code"] == (-1 if expect_timeout else 0)
+        assert result["hf_download_stalled"] is False
+        assert child.wait.call_args_list[0].kwargs["timeout"] <= max(0, budget - startup)
 
     def test_unrelated_hf_download_does_not_suspend_execution_timeout(self, run_eval, tmp_path):
         incomplete = tmp_path / "hub" / "models--acme--model" / "blobs" / "model.incomplete"
