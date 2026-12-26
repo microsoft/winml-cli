@@ -846,7 +846,9 @@ def _monitor_hf_downloads(
             and tracker.last_progress == previous_progress
             and observed_at >= previous_progress + stall_timeout
         ):
-            stalled_at = previous_progress + stall_timeout
+            # The first scan can finish well after its last file stat. The
+            # stall must belong to the interval the runner will replay.
+            stalled_at = max(active_since, previous_progress + stall_timeout)
         if completed:
             with contextlib.suppress(OSError, ValueError):
                 consumed = float(ack_path.read_text(encoding="ascii"))
@@ -987,9 +989,11 @@ def _report_queue(sink: str) -> queue.Queue:
 
     def write() -> None:
         while True:
-            callback, args = pending.get()
-            with contextlib.suppress(OSError, ValueError):
+            callback, args, incomplete = pending.get()
+            try:
                 callback(*args)
+            except OSError, ValueError:
+                incomplete.set()
 
     _thread.start_new_thread(write, ())
     return pending
@@ -1003,13 +1007,17 @@ def _append_event(path: Path, line: str) -> None:
 
 
 @contextlib.contextmanager
-def _subprocess_reports(sink: str):
+def _subprocess_reports(sink: str, incomplete: threading.Event | None = None):
     """Drop diagnostics if a backed-up output would block timeout enforcement."""
     pending = _report_queue(sink)
+    if incomplete is None:
+        incomplete = threading.Event()
 
     def enqueue(callback, *args) -> None:
-        with contextlib.suppress(queue.Full):
-            pending.put_nowait((callback, args))
+        try:
+            pending.put_nowait((callback, args, incomplete))
+        except queue.Full:
+            incomplete.set()
 
     try:
         yield enqueue
@@ -1017,7 +1025,8 @@ def _subprocess_reports(sink: str):
         # Let a healthy writer drain without waiting indefinitely on a blocked one.
         flushed = threading.Event()
         enqueue(flushed.set)
-        flushed.wait(0.1)
+        if not flushed.wait(0.1):
+            incomplete.set()
 
 
 def _run_subprocess(args: list[str], timeout: int) -> dict:
@@ -1035,6 +1044,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     inherited pipe handles cannot block the timeout loop or output cleanup.
     Download scans run in a separate process; missing or stale observations
     disable download suspension after ``_HF_DOWNLOAD_MONITOR_TIMEOUT`` seconds.
+    ``event_log_complete`` reports whether all events were written before return.
     """
     env = {
         **os.environ,
@@ -1067,12 +1077,13 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
         )
     )
     pid: int | None = None
+    event_log_incomplete = threading.Event()
 
     with (
         (log_dir / "stdout.log").open("w+b") as stdout_file,
         (log_dir / "stderr.log").open("w+b") as stderr_file,
         _subprocess_reports("console") as console,
-        _subprocess_reports("events") as events,
+        _subprocess_reports("events", event_log_incomplete) as events,
     ):
 
         def report(event: str, message: str, **details) -> None:
@@ -1127,9 +1138,6 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                 download_monitor_stalled = True
                 download_state_known = True
                 report("monitor_disabled", "using execution timeout", error=str(exc))
-                console(
-                    logger.warning, "Download monitor unavailable; enforcing execution timeout."
-                )
 
             child_start = time.perf_counter()
             last_download_observation = last_download_progress = child_start
@@ -1242,10 +1250,6 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             if monitor is not None:
                                 with contextlib.suppress(OSError):
                                     monitor.kill()
-                            console(
-                                logger.warning,
-                                "Download monitor unavailable or stale; enforcing execution timeout.",
-                            )
                             report(
                                 "monitor_disabled",
                                 "stale or exited; using execution timeout",
@@ -1332,9 +1336,9 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                         if proc is not None and platform.system() != "Windows":
                             _kill_posix_descendants(proc)
                         tree.terminate()
-                except OSError:
+                except OSError as exc:
                     use_fallback = True
-                    logger.warning("Process group termination failed", exc_info=True)
+                    report("cleanup_fallback", "process group termination failed", error=str(exc))
                 finally:
                     tree.close()
             report("cleanup_starting", "reaping subprocess and download monitor")
@@ -1389,6 +1393,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
         "hf_download_stalled": hf_download_stalled,
         "command": " ".join(str(a) for a in args),
         "log_dir": str(log_dir),
+        "event_log_complete": not event_log_incomplete.is_set(),
     }
 
     # Retry once after clearing caches if the failure was due to disk full.

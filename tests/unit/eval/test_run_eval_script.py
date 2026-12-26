@@ -1160,11 +1160,44 @@ class TestRunSubprocessTimeouts:
             assert blocked.is_set()
             assert result["timeout"]
             assert not marker.exists()
+            assert result["event_log_complete"] is (sink == "console")
             if sink == "console":
                 log = Path(result["log_dir"]) / "events.jsonl"
                 assert json.loads(log.read_text().splitlines()[-1])["event"] == "exited"
         finally:
             release.set()
+
+    def test_event_log_reports_failed_write_even_if_queue_drains(self, run_eval):
+        with patch.object(run_eval, "_append_event", side_effect=OSError("unavailable")):
+            result = run_eval._run_subprocess([sys.executable, "-c", "pass"], timeout=5)
+        assert result["exit_code"] == 0
+        assert result["event_log_complete"] is False
+
+    def test_monitor_warning_does_not_block_interpreter_shutdown(self, run_eval, tmp_path):
+        # logging.shutdown waits for handlers even if their writer thread is a daemon.
+        script = "\n".join(
+            [
+                "import logging, sys, threading",
+                "from pathlib import Path",
+                "from unittest.mock import patch",
+                "sys.path.insert(0, sys.argv[1])",
+                "import run_eval",
+                "run_eval._SUBPROCESS_LOG_ROOT = Path(sys.argv[2])",
+                "class Blocked(logging.Handler):",
+                "    def emit(self, record): threading.Event().wait(30)",
+                "run_eval.logger.addHandler(Blocked())",
+                "with patch.object(run_eval, '_start_hf_download_monitor', side_effect=OSError):",
+                "    result = run_eval._run_subprocess([sys.executable, '-c', 'pass'], timeout=5)",
+                "sys.exit(result['exit_code'])",
+            ]
+        )
+        result = run_eval.subprocess.run(
+            [sys.executable, "-c", script, str(Path(run_eval.__file__).parent), str(tmp_path)],
+            timeout=10,
+            capture_output=True,
+            check=True,
+        )
+        assert b"monitor_disabled" in result.stdout
 
     def test_reporting_delay_does_not_turn_a_completed_child_into_a_timeout(self, run_eval):
         def slow_report(message):
@@ -1219,6 +1252,31 @@ class TestRunSubprocessTimeouts:
             if worker is not None:
                 with contextlib.suppress(psutil.NoSuchProcess):
                     worker.kill()
+
+    def test_stall_cannot_predate_first_active_scan(self, run_eval, tmp_path):
+        import psutil
+
+        now = 0.0
+        tracker = MagicMock(last_progress=now)
+        progress = tmp_path / "progress.json"
+
+        def scan(at):
+            nonlocal now
+            now += 1.0
+            return True
+
+        tracker.poll.side_effect = scan
+        with (
+            patch.object(run_eval, "_HfDownloadTracker", return_value=tracker),
+            patch.object(psutil, "pid_exists", side_effect=[True, True, False]),
+            patch.object(
+                run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=MagicMock())
+            ),
+        ):
+            run_eval._monitor_hf_downloads(123, progress, stall_timeout=0.5)
+
+        snapshot = json.loads(progress.read_text(encoding="utf-8"))
+        assert snapshot["active_since"] <= snapshot["stalled_at"] <= snapshot["observed_at"]
 
     @pytest.mark.parametrize("grew_during_scan", [True, False])
     def test_delayed_scan_distinguishes_growth_from_confirmed_inactivity(
