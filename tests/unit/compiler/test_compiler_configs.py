@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 """Tests for compiler configuration classes."""
 
+import json
 import warnings
 
 import pytest
@@ -12,7 +13,7 @@ from winml.modelkit.compiler import (
     EPConfig,
     WinMLCompileConfig,
 )
-from winml.modelkit.config import merge_config
+from winml.modelkit.config import WinMLBuildConfig, merge_config
 
 
 class TestEPConfig:
@@ -201,6 +202,27 @@ class TestCompileConfig:
         assert restored.ep_config.provider == original.ep_config.provider
         assert restored.ep_config.enable_ep_context == original.ep_config.enable_ep_context
         assert restored.validate == original.validate
+
+    @pytest.mark.parametrize("verbose", [False, True, 2])
+    def test_compile_verbosity_survives_build_json_roundtrip(self, verbose) -> None:
+        config = WinMLBuildConfig.from_dict({"compile": {"verbose": verbose}})
+        serialized = json.loads(json.dumps(config.to_dict()))
+        restored = WinMLBuildConfig.from_dict(serialized)
+
+        assert restored.compile is not None
+        assert restored.compile.verbose == verbose
+        if not verbose:
+            assert "verbose" not in serialized["compile"]
+
+    def test_compile_verbosity_does_not_change_build_cache_key(self) -> None:
+        config = WinMLBuildConfig()
+        assert config.compile is not None
+        original_key = config.generate_cache_key()
+        config.compile.verbose = True
+        assert config.generate_cache_key() == original_key
+
+        config.compile.ep_config.embed_context = not config.compile.ep_config.embed_context
+        assert config.generate_cache_key() != original_key
 
     def test_roundtrip_preserves_provider_option_file_keys(self) -> None:
         """Explicit file-backed option keys survive config serialization."""
