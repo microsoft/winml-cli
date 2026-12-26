@@ -62,7 +62,9 @@ EPName = Literal[
 EPAlias = Literal[
     "qnn",
     "openvino",
+    "ov",
     "vitisai",
+    "vitis",
     "cpu",
     "cuda",
     "dml",
@@ -135,7 +137,9 @@ SUPPORTED_EPS: list[EPName] = list(get_args(EPName))
 EP_ALIASES: dict[EPAlias, EPName] = {
     "qnn": "QNNExecutionProvider",
     "openvino": "OpenVINOExecutionProvider",
+    "ov": "OpenVINOExecutionProvider",
     "vitisai": "VitisAIExecutionProvider",
+    "vitis": "VitisAIExecutionProvider",
     "cpu": "CPUExecutionProvider",
     "cuda": "CUDAExecutionProvider",
     "dml": "DmlExecutionProvider",
@@ -301,7 +305,12 @@ def __getattr__(name: str) -> Any:
 
     value: Any
     if name == "EP_NAME_TO_ALIAS":
-        value = {canonical: alias for alias, canonical in EP_ALIASES.items()}
+        # The legacy reverse map exposes the longer spellings, including
+        # nv_tensorrt_rtx. Adding shorthand inputs must not change its output.
+        value = {}
+        for alias, canonical in EP_ALIASES.items():
+            if len(alias) > len(value.get(canonical, "")):
+                value[canonical] = alias
         replacement = "EP_ALIASES"
     else:
         from ..session import DEVICE_TO_DEVICE_TYPE, DEVICE_TYPE_TO_DEVICE
