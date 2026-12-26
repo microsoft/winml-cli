@@ -920,6 +920,12 @@ class TestHfOverridePolicyPrecedence:
         assert result.quant.weight_type == "uint8"
         assert result.compile is not None
         assert result.compile.ep_config.provider == "qnn"
+        restored = WinMLBuildConfig.from_dict(json.loads(json.dumps(result.to_dict())))
+        restored.validate()
+        assert restored.quant is not None
+        assert restored.quant.task == mock_loader_config.task
+        assert restored.quant.model_id == "some/model"
+        assert restored.quant.model_type == mock_loader_config.model_type
 
     def test_sparse_json_deserializes_tensor_specs(
         self,
@@ -1062,6 +1068,8 @@ class TestHfOverridePolicyPrecedence:
         assert result.quant.weight_type == "uint8"
         assert result.compile is not None
         assert result.compile.ep_config.provider == "qnn"
+        result.validate()
+        assert result.quant.model_type == mock_loader_config.model_type
 
 
 # =============================================================================
