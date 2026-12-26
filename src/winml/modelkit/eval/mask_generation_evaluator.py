@@ -495,8 +495,9 @@ def _preprocess_for_profile(
         # then zero-pad bottom/right to a square.  Prompts use a single
         # uniform scale (``scale_x == scale_y``).
         scale = target / max(orig_h, orig_w)
-        new_h = round(orig_h * scale)
-        new_w = round(orig_w * scale)
+        # Preserve a pixel of content when the short side rounds to zero.
+        new_h = max(1, round(orig_h * scale))
+        new_w = max(1, round(orig_w * scale))
         resized = img.resize((new_w, new_h), PILImage.Resampling.BILINEAR)
         arr = np.asarray(resized, dtype=np.float32) / 255.0
         arr = (arr - mean) / std
