@@ -14,9 +14,26 @@ import pytest
 import torch
 
 from winml.modelkit.eval import WinMLFillMaskEvaluator
+from winml.modelkit.eval.metrics import PseudoPerplexityMetric
 
 
 _SPECIAL_IDS = {101, 102, 0}  # CLS, SEP, PAD for the mock tokenizer
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_low_precision_log_probabilities_match_float64_and_chunked_updates(dtype):
+    values = torch.full((8193,), -10.0, dtype=dtype)
+    before = values.clone()
+    whole = PseudoPerplexityMetric()
+    whole.update(values)
+    reference = PseudoPerplexityMetric()
+    reference.update(values.double())
+    chunked = PseudoPerplexityMetric()
+    for chunk in values.split(256):
+        chunked.update(chunk)
+    assert whole.compute() == reference.compute() == chunked.compute()
+    assert math.isfinite(whole.compute()["pseudo_perplexity"])
+    torch.testing.assert_close(values, before)
 
 
 def _make_tokenizer(vocab_size=50, pad_token_id=0, mask_token_id=103):
