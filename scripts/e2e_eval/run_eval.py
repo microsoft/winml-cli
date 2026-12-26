@@ -631,6 +631,21 @@ def _sanitize_output(text: str) -> str:
     return "\n".join(kept)
 
 
+def _kill_posix_descendants(proc: subprocess.Popen) -> None:
+    """Stop descendants, including workers that started their own sessions."""
+    import psutil
+
+    # Discover workers before the group leader exits and they are reparented.
+    # Leave the leader and reaping to the guard and the subprocess owner.
+    with contextlib.suppress(psutil.Error):
+        parent = psutil.Process(proc.pid)
+        if proc.returncode is not None:
+            return
+        for child in reversed(parent.children(recursive=True)):
+            with contextlib.suppress(psutil.Error):
+                child.kill()
+
+
 def _kill_process_tree(pid: int) -> None:
     """Kill a process and all its children.
 
@@ -821,15 +836,14 @@ def _monitor_hf_downloads(
         previous_progress = tracker.last_progress
         active = tracker.poll(time.perf_counter())
         observed_at = time.perf_counter()
-        # Keep the first missed deadline even if progress resumes or the file
-        # disappears before the runner sees this scan. A stall is terminal.
-        gap_end = (
-            tracker.last_progress if tracker.last_progress > previous_progress else observed_at
-        )
+        # A slow scan cannot prove inactivity when the file grew or was
+        # finalized. Once an unchanged active file confirms a stall, retain it.
         if (
             active_since is not None
+            and active
             and stalled_at is None
-            and gap_end >= previous_progress + stall_timeout
+            and tracker.last_progress == previous_progress
+            and observed_at >= previous_progress + stall_timeout
         ):
             stalled_at = previous_progress + stall_timeout
         if completed:
@@ -856,19 +870,42 @@ def _monitor_hf_downloads(
         time.sleep(_SUBPROCESS_POLL_INTERVAL)
 
 
-def _read_download_progress(progress_path: Path, *, wait_until: float | None) -> dict | None:
-    """At a deadline, let an in-flight scan publish within the monitor watchdog."""
-    if wait_until is not None:
+def _read_download_progress(
+    progress_path: Path,
+    completion: _ChildExit,
+    *,
+    now: float,
+    finished: bool,
+    deadline: float,
+    last_observation: float,
+) -> tuple[dict | None, float, bool]:
+    """Reconcile monitor publication and child exit before a terminal decision."""
+
+    def read() -> dict | None:
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            return json.loads(progress_path.read_text(encoding="utf-8"))
+        return None
+
+    snapshot = read()
+    if snapshot is not None:
+        last_observation = snapshot["observed_at"]
+        if not finished and last_observation > now:
+            now, finished = completion.wait(timeout=0)
+        if snapshot["active"]:
+            deadline = min(deadline, snapshot["last_progress"] + _HF_DOWNLOAD_STALL_TIMEOUT)
+    if finished or now >= deadline:
+        wait_until = last_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
         scanning = progress_path.with_suffix(".scanning")
         while scanning.exists():
             remaining = wait_until - time.perf_counter()
             if remaining <= 0:
                 break
             time.sleep(min(0.01, remaining))
-    # Read *after* checking the marker so a completed publication cannot be missed.
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        return json.loads(progress_path.read_text(encoding="utf-8"))
-    return None
+        # A stalled interval or the child itself can finish during publication.
+        snapshot = read() or snapshot
+        if not finished:
+            now, finished = completion.wait(timeout=0)
+    return snapshot, now, finished
 
 
 def _acknowledge_downloads(progress_path: Path, consumed_until: float) -> None:
@@ -1091,18 +1128,20 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     # Keep the last observation across a transient read failure. The
                     # monitor freshness check below still bounds a stalled observer.
                     download_active = download_was_active and not download_monitor_stalled
-                    resumed_at = now
+                    resumed_at = None
                     if not download_monitor_stalled:
                         deadline = (
                             last_download_progress + _HF_DOWNLOAD_STALL_TIMEOUT
                             if download_was_active
                             else execution_deadline
                         )
-                        snapshot = _read_download_progress(
+                        snapshot, now, finished = _read_download_progress(
                             progress_path,
-                            wait_until=last_download_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
-                            if now >= deadline
-                            else None,
+                            completion,
+                            now=now,
+                            finished=finished,
+                            deadline=deadline,
+                            last_observation=last_download_observation,
                         )
                         if snapshot is not None:
                             last_download_observation = snapshot["observed_at"]
@@ -1150,6 +1189,9 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             resumed_at = min(
                                 now, last_download_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
                             )
+                            # A delayed first read may discover both the qualifying
+                            # download and its expired watchdog at once.
+                            download_was_active = download_was_active or download_active
                             download_active = False
                             download_state_known = True
                             if monitor is not None:
@@ -1169,11 +1211,11 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                         if not download_was_active:
                             report("download_active", "execution timeout suspended")
                         download_was_active = True
-                        if now - last_download_progress >= _HF_DOWNLOAD_STALL_TIMEOUT:
-                            hf_download_stalled = True
                     else:
                         if download_was_active:
-                            execution_deadline = resumed_at + timeout
+                            execution_deadline = (
+                                now if resumed_at is None else resumed_at
+                            ) + timeout
                             download_was_active = False
                             report("execution_resumed", f"execution budget reset to {timeout:g}s")
                         timed_out = not hf_download_stalled and (
@@ -1241,6 +1283,8 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             if tree is not None:
                 try:
                     if not completed_normally:
+                        if proc is not None and platform.system() != "Windows":
+                            _kill_posix_descendants(proc)
                         tree.terminate()
                 except OSError:
                     use_fallback = True

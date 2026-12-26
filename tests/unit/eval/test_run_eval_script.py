@@ -344,6 +344,37 @@ class TestShouldSkipWinmlQuant:
 
 
 class TestKillProcessTree:
+    def test_posix_timeout_stops_detached_workers_before_the_group(self, run_eval):
+        import psutil
+
+        proc = MagicMock(pid=123, returncode=None)
+        parent = MagicMock()
+        detached = MagicMock(pid=456)
+        vanished = MagicMock(pid=789)
+        vanished.kill.side_effect = psutil.NoSuchProcess(pid=vanished.pid)
+        parent.children.return_value = [detached, vanished]
+        events = []
+        detached.kill.side_effect = lambda: events.append("worker")
+        guard = MagicMock()
+        guard.terminate.side_effect = lambda: events.append("group")
+        with (
+            patch.object(run_eval.platform, "system", return_value="Linux"),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=OSError),
+            patch.object(run_eval.subprocess, "Popen", return_value=proc),
+            patch.object(run_eval, "_ProcessTreeGuard", return_value=guard),
+            patch.object(run_eval, "_ChildExit") as completion,
+            patch.object(psutil, "Process", return_value=parent),
+            patch.object(psutil, "wait_procs") as wait_procs,
+        ):
+            completion.return_value.wait.return_value = (run_eval.time.perf_counter() + 10, False)
+            result = run_eval._run_subprocess(["controlled-child"], timeout=1)
+
+        assert result["timeout"] is True
+        parent.children.assert_called_once_with(recursive=True)
+        assert events == ["worker", "group"]
+        parent.kill.assert_not_called()
+        wait_procs.assert_not_called()
+
     def test_access_denied_child_does_not_escape(self, run_eval):
         import psutil
 
@@ -418,6 +449,7 @@ class TestRunSubprocessTimeouts:
         with (
             patch.object(run_eval.subprocess, "Popen", **kwargs),
             patch.object(run_eval, "_ProcessTreeGuard") as guard,
+            patch.object(run_eval, "_kill_posix_descendants"),
             patch.object(run_eval, "_ChildExit", side_effect=observe),
             patch.object(run_eval, "_kill_process_tree") as fallback,
         ):
@@ -882,8 +914,95 @@ class TestRunSubprocessTimeouts:
         assert result["timeout"] is (publish_at is None)
         assert child.kill.called is (publish_at is None)
 
-    @pytest.mark.parametrize("budget", [0.5, 2.0])
-    def test_completed_stalled_download_cannot_reset_execution_timeout(self, run_eval, budget):
+    @pytest.mark.parametrize(
+        "case,budget,first_read,finish,expected_timeout,expected_stall",
+        [
+            ("late completion", 1.0, 0.5, 2.1, True, False),
+            ("timely progress", 3.0, 1.1, 1.2, False, False),
+            ("stall during read", 1.0, 1.0, 1.6, False, True),
+            ("stale first read", 1.0, 6.0, 6.0, False, False),
+            ("stale late exit", 1.0, 6.6, 6.6, True, False),
+        ],
+    )
+    def test_download_publication_and_child_exit_share_one_timeline(
+        self, run_eval, case, budget, first_read, finish, expected_timeout, expected_stall
+    ):
+        now = 0.0
+        child = MagicMock(pid=123, returncode=0)
+        child.poll.side_effect = lambda: 0 if now >= finish or child.kill.called else None
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+        clock = SimpleNamespace(perf_counter=lambda: now)
+
+        def start_monitor(env, progress_path):
+            scanning = progress_path.with_suffix(".scanning")
+
+            def write(at, *, active=True, stalled_at=None):
+                snapshot = {
+                    "observed_at": at,
+                    "active": active,
+                    "active_since": 0.5 if active else None,
+                    "last_progress": at if active else 0.5,
+                    "completed": [] if active else [[0.5, at]],
+                    "stalled_at": stalled_at,
+                }
+                progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+            def publish(delay):
+                nonlocal now
+                now += delay
+                if case == "late completion":
+                    if now < 2.2:
+                        return
+                    write(1.0, active=False)
+                elif case == "timely progress":
+                    write(0.95)
+                else:
+                    if now < 1.4:
+                        return
+                    write(1.3, active=False, stalled_at=1.25)
+                scanning.unlink()
+
+            def wait(timeout):
+                nonlocal now
+                if child.kill.called:
+                    return -1
+                if now == 0:
+                    now = first_read
+                    if case in {"stall during read", "timely progress"}:
+                        scanning.touch()
+                elif timeout:
+                    now = finish
+                    if case == "late completion":
+                        scanning.touch()
+                if now >= finish:
+                    return 0
+                raise run_eval.subprocess.TimeoutExpired("controlled-child", timeout)
+
+            if case != "stall during read":
+                write(0.5)
+            child.wait.side_effect = wait
+            clock.sleep = publish
+            return monitor
+
+        stall = {"timely progress": 0.5, "stall during read": 0.75}.get(case, 120.0)
+        with (
+            patch.object(run_eval, "time", clock),
+            patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", stall),
+            self._controlled_child(run_eval, return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
+        ):
+            result = run_eval._run_subprocess(["controlled-child"], timeout=budget)
+        assert result["timeout"] is expected_timeout
+        assert result["hf_download_stalled"] is expected_stall
+
+    @pytest.mark.parametrize(
+        "budget,finish,active,stalled",
+        [(0.5, 1.5, False, True), (2.0, 1.5, False, True), (0.5, 0.7, True, False)],
+    )
+    def test_stall_counts_only_if_confirmed_for_the_child_lifetime(
+        self, run_eval, budget, finish, active, stalled
+    ):
         now = 0.0
         child = MagicMock(pid=123, returncode=0)
         child.poll.return_value = 0
@@ -893,12 +1012,13 @@ class TestRunSubprocessTimeouts:
         def start_monitor(env, progress_path):
             def wait(timeout):
                 nonlocal now
-                now = 1.5
+                now = finish
                 snapshot = {
                     "observed_at": 1.3,
-                    "active": False,
+                    "active": active,
+                    "active_since": 0.25 if active else None,
                     "last_progress": 0.3,
-                    "completed": [[0.25, 1.3]],
+                    "completed": [] if active else [[0.25, 1.3]],
                     "stalled_at": 0.8,
                 }
                 progress_path.write_text(json.dumps(snapshot), encoding="utf-8")
@@ -915,9 +1035,9 @@ class TestRunSubprocessTimeouts:
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=budget)
 
-        assert result["hf_download_stalled"] is True
+        assert result["hf_download_stalled"] is stalled
         assert result["timeout"] is False
-        assert result["exit_code"] == -1
+        assert result["exit_code"] == (-1 if stalled else 0)
 
     def test_completion_recorded_as_wait_expires_precedes_delayed_clock_read(self, run_eval):
         child = MagicMock()
@@ -990,38 +1110,51 @@ class TestRunSubprocessTimeouts:
                 with contextlib.suppress(psutil.NoSuchProcess):
                     worker.kill()
 
-    @pytest.mark.parametrize("resumed_at", [None, 0.65, 1.0])
-    def test_monitor_retains_stall_across_later_progress_or_completion(
-        self, run_eval, tmp_path, resumed_at
+    @pytest.mark.parametrize("grew_during_scan", [True, False])
+    def test_delayed_scan_distinguishes_growth_from_confirmed_inactivity(
+        self, run_eval, tmp_path, grew_during_scan
     ):
         import psutil
 
         progress = tmp_path / "progress.json"
         now = 0.25
-        tracker = MagicMock(last_progress=now)
+        incomplete = tmp_path / "hub" / "model.incomplete"
+        incomplete.parent.mkdir()
+        observations = []
 
-        def scan(at):
+        def open_paths(pid):
+            nonlocal now
             assert progress.with_suffix(".scanning").exists()
-            if at == 1.0 and resumed_at is not None:
-                tracker.last_progress = resumed_at
-            return at == 0.25 or (at == 1.0 and resumed_at is not None)
+            if len(observations) == 1:
+                now += 0.75
+            if len(observations) == 3:
+                incomplete.unlink()
+                return set()
+            if len(observations) != 1 or grew_during_scan:
+                with incomplete.open("ab") as stream:
+                    stream.write(b"x")
+            return {run_eval._normalized_path(incomplete)}
 
         def tick(interval):
             nonlocal now
             assert not progress.with_suffix(".scanning").exists()
-            now += 0.75 if now < 1.0 else 0.1
+            observations.append(json.loads(progress.read_text(encoding="utf-8")))
+            now += 0.1
 
-        tracker.poll.side_effect = scan
         with (
-            patch.object(run_eval, "_HfDownloadTracker", return_value=tracker),
-            patch.object(psutil, "pid_exists", side_effect=[True, True, True, False]),
+            self._cache_env(run_eval, HF_HOME=tmp_path),
+            patch.object(run_eval, "_process_tree_open_paths", side_effect=open_paths),
+            patch.object(psutil, "pid_exists", side_effect=[True] * 4 + [False]),
             patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now, sleep=tick)),
         ):
             run_eval._monitor_hf_downloads(123, progress, stall_timeout=0.5)
 
-        snapshot = json.loads(progress.read_text(encoding="utf-8"))
-        assert snapshot["stalled_at"] == (None if resumed_at == 0.65 else 0.75)
-        assert snapshot["active"] is False
+        first, delayed, resumed, final = observations
+        assert delayed["observed_at"] - first["observed_at"] > 0.5
+        assert resumed["last_progress"] > delayed["last_progress"]
+        expected = None if grew_during_scan else first["last_progress"] + 0.5
+        assert delayed["stalled_at"] == resumed["stalled_at"] == final["stalled_at"] == expected
+        assert final["active"] is False
 
     def test_monitor_tracks_first_observation_of_each_active_period(self, run_eval, tmp_path):
         import psutil

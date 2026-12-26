@@ -7,13 +7,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import jsonschema
+import psutil
 import pytest
 
 
@@ -432,6 +435,49 @@ class TestResultContract:
 
 
 class TestProcessLifecycle:
+    # Only Windows jobs support killing descendants on the last handle close.
+    if sys.platform == "win32":
+
+        @pytest.mark.parametrize("kill_on_close", [True, False], ids=["default", "preserve"])
+        def test_job_close_controls_worker_lifetime_after_root_exit(
+            self, runner, tmp_path: Path, kill_on_close: bool
+        ) -> None:
+            pid_file = tmp_path / "worker.pid"
+            worker_code = "import time; time.sleep(30)"
+            root_code = "\n".join(
+                [
+                    "import subprocess, sys",
+                    "from pathlib import Path",
+                    f"worker = subprocess.Popen([sys.executable, '-c', {worker_code!r}])",
+                    "Path(sys.argv[1]).write_text(str(worker.pid))",
+                ]
+            )
+            with subprocess.Popen(  # noqa: S603
+                [sys.executable, "-c", root_code, str(pid_file)],
+                creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004,  # CREATE_SUSPENDED
+            ) as root:
+                try:
+                    options = {} if kill_on_close else {"kill_on_close": False}
+                    with contextlib.closing(runner._ProcessTreeGuard(root, **options)):
+                        assert root.wait(timeout=10) == 0
+                        worker = psutil.Process(int(pid_file.read_text()))
+                        assert worker.is_running()
+                finally:
+                    if root.poll() is None:
+                        runner._kill_process_tree(root.pid)
+
+            try:
+                if kill_on_close:
+                    worker.wait(timeout=5)
+                    assert not worker.is_running()
+                else:
+                    with pytest.raises(psutil.TimeoutExpired):
+                        worker.wait(timeout=0.5)
+            finally:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    worker.kill()
+                    worker.wait(timeout=5)
+
     def test_guard_setup_failure_cleans_spawned_process(self, runner, monkeypatch) -> None:
         cleaned: list[int] = []
         original_cleanup = runner._kill_process_tree
