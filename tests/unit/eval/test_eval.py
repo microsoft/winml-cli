@@ -676,7 +676,7 @@ class TestEvaluate:
             dataset=DatasetConfig(path="test-dataset"),
         )
 
-        def fake_print_config(_config):
+        def fake_print_config(_config, _console):
             calls.append("print")
 
         def fake_load_model(_config):

@@ -13,6 +13,7 @@ coordinating multiple writers using the decorator pattern.
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ from .step_data import (
     TagInjectionData,
     TensorInfo,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class HTPExportMonitor:
@@ -119,7 +123,7 @@ class HTPExportMonitor:
             try:
                 writer.write(step, self.data)
             except Exception as e:
-                print(f"Error in {writer.__class__.__name__}: {e}")
+                logger.warning("Error in %s: %s", type(writer).__name__, e)
 
     def _update_step_data(self, step: ExportStep, kwargs: dict) -> None:
         """Convert kwargs to typed step data."""
@@ -260,7 +264,7 @@ class HTPExportMonitor:
                 try:
                     writer.close()
                 except Exception as e:
-                    print(f"Error closing {writer.__class__.__name__}: {e}")
+                    logger.warning("Error closing %s: %s", type(writer).__name__, e)
         else:
             # Error - still try to close writers
             for writer in self.writers:

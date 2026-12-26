@@ -10,6 +10,7 @@ following the specification in HTP_METADATA_REPORT_SPEC.md.
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,9 @@ from ...core.hierarchy_utils import (
 from ...core.time_utils import format_timestamp_iso
 from .base_writer import ExportData, ExportStep, StepAwareWriter, step
 from .step_data import HIERARCHY_SOURCE_ONNX_METADATA
+
+
+logger = logging.getLogger(__name__)
 
 
 class MarkdownReportWriter(StepAwareWriter):
@@ -595,7 +599,7 @@ class MarkdownReportWriter(StepAwareWriter):
             with Path(self.report_path).open("w", encoding="utf-8") as f:
                 f.write(str(self.doc))
         except OSError as e:
-            print(f"Error writing report to {self.report_path}: {e}")
+            logger.warning("Error writing report to %s: %s", self.report_path, e)
             # Re-raise to maintain error propagation
             raise
 
