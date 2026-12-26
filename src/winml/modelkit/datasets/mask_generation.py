@@ -224,22 +224,23 @@ class MaskGenerationDataset(BaseTaskDataset):
             raise ValueError(f"Dataset {self._dataset_name} has no features metadata")
         features = dataset.features
 
-        missing = [
-            col
-            for col in (self._image_col_override, self._mask_col_override)
-            if col is not None and col not in features
-        ]
+        overrides = (self._image_col_override, self._mask_col_override)
+        missing = [col for col in overrides if col is not None and col not in features]
         if missing:
             raise ValueError(
                 f"Configured mask-generation column(s) not found: {missing}. "
                 f"Available features: {list(features)}"
             )
 
+        # Reserve explicitly mapped columns before inferring the remaining role.
+        available = [
+            col
+            for col, feat in features.items()
+            if isinstance(feat, HFImage) and col not in overrides
+        ]
         image_cands: list[str] = []
         mask_cands: list[str] = []
-        for col, feat in features.items():
-            if not isinstance(feat, HFImage):
-                continue
+        for col in available:
             lc = col.lower()
             mask_keywords = ("annotation", "mask", "label", "segmentation", "target", "gt")
             if any(k in lc for k in mask_keywords):
@@ -247,12 +248,18 @@ class MaskGenerationDataset(BaseTaskDataset):
             else:
                 image_cands.append(col)
 
-        # Fallback: if only two Image columns and we couldn't classify both,
-        # assume order [image, mask].
-        all_image_feats = [c for c, f in features.items() if isinstance(f, HFImage)]
-        if len(all_image_feats) == 2 and (not image_cands or not mask_cands):
-            image_cands = [all_image_feats[0]]
-            mask_cands = [all_image_feats[1]]
+        if overrides == (None, None):
+            # Ambiguous pair without overrides follows the [image, mask] convention.
+            if len(available) == 2 and (not image_cands or not mask_cands):
+                image_cands = [available[0]]
+                mask_cands = [available[1]]
+        elif len(available) == 1:
+            # The only remaining Image supplies the unconfigured role, regardless of name.
+            image_cands = mask_cands = available
+        if self._image_col_override is not None:
+            image_cands = [self._image_col_override]
+        if self._mask_col_override is not None:
+            mask_cands = [self._mask_col_override]
 
         if not image_cands or not mask_cands:
             raise ValueError(
@@ -267,10 +274,6 @@ class MaskGenerationDataset(BaseTaskDataset):
             (c for c in mask_cands if c.lower() in preferred_mask),
             mask_cands[0],
         )
-        if self._image_col_override is not None:
-            self._image_col = self._image_col_override
-        if self._mask_col_override is not None:
-            self._mask_col = self._mask_col_override
         if self._image_col == self._mask_col:
             raise ValueError(
                 "mask-generation image_col and mask_col must refer to different columns; "
