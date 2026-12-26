@@ -437,6 +437,48 @@ class TestQuantizeCliConfigPrecedence:
         assert cfg.weight_type == "int16"
         assert cfg.activation_type == "uint16"
 
+    @pytest.mark.parametrize(
+        "precision,flags",
+        [
+            ("int16", []),
+            ("W8A16", []),
+            ("int16", ["--weight-type", "uint8"]),
+            ("int16", ["--activation-type", "uint8"]),
+        ],
+    )
+    def test_precision_beats_configured_types_but_keeps_type_flags(
+        self, tmp_path, precision, flags
+    ):
+        import json
+
+        from winml.modelkit.quant import WinMLQuantizationConfig
+
+        model, bc = self._setup(tmp_path)
+        saved = WinMLQuantizationConfig(weight_type="int8", activation_type="int8", samples=7)
+        bc.write_text(json.dumps({"quant": saved.to_dict()}), encoding="utf-8")
+        args = ["-m", str(model), "-p", precision, *flags]
+        expected, _ = self._captured_config(args, tmp_path)
+        actual, _ = self._captured_config([*args, "-c", str(bc)], tmp_path)
+
+        assert actual.weight_type == expected.weight_type
+        assert actual.activation_type == expected.activation_type
+        assert actual.samples == saved.samples
+
+    @pytest.mark.parametrize("flags", [[], ["-p", "auto"], ["-p", "dynamic"]])
+    def test_configured_types_without_a_static_preset(self, tmp_path, flags):
+        import json
+
+        from winml.modelkit.quant import WinMLQuantizationConfig
+
+        model, bc = self._setup(tmp_path)
+        saved = WinMLQuantizationConfig(weight_type="int8", activation_type="int8")
+        bc.write_text(json.dumps({"quant": saved.to_dict()}), encoding="utf-8")
+        actual, _ = self._captured_config(["-m", str(model), "-c", str(bc), *flags], tmp_path)
+
+        assert actual.weight_type == saved.weight_type
+        if actual.mode == "static":
+            assert actual.activation_type == saved.activation_type
+
     # ---- Misbehavior B: CLI sentinel must beat dataclass default ----
 
     def test_b4_partial_config_only_weight_type(self, tmp_path):
