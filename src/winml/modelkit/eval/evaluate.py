@@ -855,10 +855,10 @@ def evaluate(
             f"Run 'winml eval --schema --task {config.task}' to see the expected schema.",
         ) from error
 
-    # For --input-data compare, the real sample count comes from the archive
-    # (leading axis, chunked to the model's batch). Surface it on the result so
-    # the report/JSON reflect N without writing back into the (copied) config.
-    num_samples: int | None = None
+    # Use the count reported by the scoring loop after sampling and label filtering.
+    # For NPZ comparison, each batch from the archive is one sample.
+    count = getattr(task_evaluator, "_evaluated_samples", None)
+    num_samples = count if isinstance(count, int) else None
     if config.input_data is not None:
         data = getattr(task_evaluator, "data", None)
         if data is not None:
