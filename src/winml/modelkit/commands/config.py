@@ -693,6 +693,11 @@ def _generate_pipeline_configs(
     """Generate and save one config file per pipeline sub-component."""
     from ..config import generate_hf_build_config
 
+    if output:
+        for component_name in components:
+            suffixed = output.with_stem(f"{output.stem}_{component_name}")
+            cli_utils.guard_output(suffixed, overwrite)
+
     for component_name, component_task in components.items():
         console.print(
             f"[dim]Generating config for component '{component_name}' "

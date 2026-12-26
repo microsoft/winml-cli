@@ -175,6 +175,50 @@ def mock_generate_config():
 # =============================================================================
 
 
+@pytest.mark.parametrize("mode", ["collision", "overwrite", "stdout"])
+def test_composite_output_preflight(runner, tmp_path, mock_generate_config, mode):
+    from winml.modelkit.commands.config import config
+
+    components = {"first": "feature-extraction", "second": "text-generation"}
+    output = tmp_path / "config.json"
+    first = tmp_path / "config_first.json"
+    second = tmp_path / "config_second.json"
+    original = json.dumps({"existing": True})
+    second.write_text(original)
+    args = ["-m", "test-model"]
+    if mode != "stdout":
+        args += ["-o", str(output)]
+    if mode == "overwrite":
+        args.append("--overwrite")
+
+    with patch(
+        "winml.modelkit.commands.config._resolve_composite_model_components",
+        return_value=components,
+    ):
+        result = runner.invoke(config, args)
+
+    if mode == "collision":
+        assert result.exit_code != 0
+        assert str(second) in result.output
+        assert "--overwrite" in result.output
+        assert second.read_text() == original
+        assert not first.exists()
+        mock_generate_config.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.output
+        assert [call.kwargs["task"] for call in mock_generate_config.call_args_list] == list(
+            components.values()
+        )
+        generated = mock_generate_config.return_value.to_dict.return_value
+        if mode == "overwrite":
+            assert json.loads(first.read_text()) == generated
+            assert json.loads(second.read_text()) == generated
+        else:
+            assert json.dumps(generated, indent=2) in result.output
+            assert not first.exists()
+            assert second.read_text() == original
+
+
 @pytest.mark.parametrize("backend", [None, "ort", "cgc"])
 @pytest.mark.parametrize("no_quant", [False, True])
 @pytest.mark.parametrize("kind", ["hf", "onnx", "module"])
