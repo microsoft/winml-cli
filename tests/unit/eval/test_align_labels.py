@@ -196,6 +196,37 @@ class TestAlignLabelsEndToEnd:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("filter_labels", [False, True])
+def test_report_counts_rows_passed_to_the_classification_metric(filter_labels):
+    from winml.modelkit.eval import WinMLEvaluationConfig, evaluate
+
+    names = [f"class{i}" for i in range(3)]
+    dataset = make_dataset(list(range(len(names))), names)
+    mapping = {name: i for i, name in enumerate(names)}
+    supported = names[:-1] if filter_labels else names
+    model = MockModel(label2id=mapping, id2label=dict(enumerate(supported)))
+    requested = len(dataset) + 1
+    config = WinMLEvaluationConfig(
+        task="text-classification",
+        model_id="test/model",
+        dataset=DatasetConfig(path="test-data", samples=requested, shuffle=False),
+    )
+    with (
+        patch("datasets.load_dataset", return_value=dataset),
+        patch("winml.modelkit.eval.evaluate.load_model", return_value=model),
+        patch("winml.modelkit.inference.pipeline.create_pipeline"),
+        patch("evaluate.evaluator") as factory,
+    ):
+        factory.return_value.compute.return_value = {}
+        result = evaluate(config)
+
+    scored = factory.return_value.compute.call_args.kwargs["data"]
+    assert len(scored) == len(supported)
+    assert result.to_dict()["dataset"]["samples"] == len(scored)
+    assert result.num_samples == len(scored)
+    assert config.dataset.samples == result.config.dataset.samples == requested
+
+
 class TestFilterUnsupportedLabels:
     def test_no_id2label_skips(self):
         ev = make_evaluator()
