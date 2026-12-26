@@ -793,7 +793,8 @@ _HF_DOWNLOAD_MONITOR_CODE = "\n".join(
         "from pathlib import Path",
         "sys.path.insert(0, sys.argv[1])",
         "from run_eval import _monitor_hf_downloads",
-        "_monitor_hf_downloads(int(sys.argv[2]), Path(sys.argv[3]))",
+        "pid = sys.stdin.buffer.readline()",
+        "if pid: _monitor_hf_downloads(int(pid), Path(sys.argv[2]))",
     )
 )
 
@@ -805,10 +806,17 @@ def _monitor_hf_downloads(pid: int, progress_path: Path) -> None:
     tracker = _HfDownloadTracker(dict(os.environ), time.perf_counter())
     tracker.bind(pid)
     pending_path = progress_path.with_suffix(".tmp")
+    active_since: float | None = None
     while psutil.pid_exists(pid):
         active = tracker.poll(time.perf_counter())
+        observed_at = time.perf_counter()
+        if not active:
+            active_since = None
+        elif active_since is None:
+            active_since = observed_at
         snapshot = {
-            "observed_at": time.perf_counter(),
+            "observed_at": observed_at,
+            "active_since": active_since,
             "active": active,
             "last_progress": tracker.last_progress,
         }
@@ -818,12 +826,10 @@ def _monitor_hf_downloads(pid: int, progress_path: Path) -> None:
         time.sleep(_SUBPROCESS_POLL_INTERVAL)
 
 
-def _start_hf_download_monitor(
-    pid: int, env: dict[str, str], progress_path: Path
-) -> subprocess.Popen:
+def _start_hf_download_monitor(env: dict[str, str], progress_path: Path) -> subprocess.Popen:
     kwargs: dict = {
         "env": env,
-        "stdin": subprocess.DEVNULL,
+        "stdin": subprocess.PIPE,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
     }
@@ -839,7 +845,6 @@ def _start_hf_download_monitor(
                 "-c",
                 _HF_DOWNLOAD_MONITOR_CODE,
                 str(Path(__file__).parent),
-                str(pid),
                 str(progress_path),
             ],
             **kwargs,
@@ -849,8 +854,9 @@ def _start_hf_download_monitor(
 def _run_subprocess(args: list[str], timeout: int) -> dict:
     """Run a subprocess with execution and HF-download-stall timeouts.
 
-    ``timeout`` starts normally when no Hugging Face download is observed. If a
-    Hub download starts, the execution budget is suspended and reset to its
+    ``timeout`` starts immediately before launching the child, after the monitor
+    process is spawned. A Hub download first observed within the execution
+    budget suspends the deadline. The execution budget is reset to its
     full value after the download completes. Downloads get an independent
     inactivity budget: if an ``*.incomplete`` cache file stops changing for
     ``_HF_DOWNLOAD_STALL_TIMEOUT`` seconds, the process is terminated as an HF
@@ -872,10 +878,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     start = time.perf_counter()
     timed_out = False
     hf_download_stalled = False
-    execution_deadline = start + timeout
     download_was_active = False
-    last_download_progress = start
-    last_download_observation = start
     download_state_known = False
     download_monitor_stalled = False
     last_heartbeat = start
@@ -939,24 +942,39 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
             popen_kwargs["start_new_session"] = True
-        try:
-            proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
-        except OSError as exc:
-            report("spawn_failed", str(exc), error=str(exc))
-            raise
-        pid = proc.pid
-        report("spawned", f"timeout={timeout:g}s")
+        # Launch the observer first so its startup cannot delay reaping a short-lived child.
         monitor: subprocess.Popen | None = None
+        proc: subprocess.Popen | None = None
         try:
             report("monitor_starting", "starting isolated download scan")
             try:
-                monitor = _start_hf_download_monitor(proc.pid, env, progress_path)
+                monitor = _start_hf_download_monitor(env, progress_path)
                 report("monitor_started", f"monitor_pid={monitor.pid}", monitor_pid=monitor.pid)
             except OSError as exc:
                 download_monitor_stalled = True
                 download_state_known = True
                 report("monitor_disabled", "using execution timeout", error=str(exc))
                 logger.warning("Download monitor unavailable; enforcing execution timeout.")
+
+            child_start = time.perf_counter()
+            last_download_observation = last_download_progress = child_start
+            execution_deadline = child_start + timeout
+            try:
+                proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
+            except OSError as exc:
+                report("spawn_failed", str(exc), error=str(exc))
+                raise
+            pid = proc.pid
+            if monitor is not None:
+                assert monitor.stdin is not None
+                try:
+                    monitor.stdin.write(f"{pid}\n".encode("ascii"))
+                    monitor.stdin.close()
+                except OSError as exc:
+                    download_monitor_stalled = True
+                    download_state_known = True
+                    report("monitor_disabled", "PID handoff failed", error=str(exc))
+            report("spawned", f"timeout={timeout:g}s")
 
             while True:
                 wait_for = _SUBPROCESS_POLL_INTERVAL
@@ -983,6 +1001,11 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             last_download_observation = snapshot["observed_at"]
                             last_download_progress = snapshot["last_progress"]
                             download_active = snapshot["active"]
+                            if download_active and not download_was_active:
+                                active_since = snapshot.get(
+                                    "active_since", last_download_observation
+                                )
+                                download_active = active_since <= execution_deadline
                             download_state_known = True
                         if now - last_download_observation >= _HF_DOWNLOAD_MONITOR_TIMEOUT or (
                             not finished and monitor is not None and monitor.poll() is not None
@@ -1002,10 +1025,6 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                                 monitor_pid=monitor.pid if monitor is not None else None,
                                 observation_age_seconds=round(now - last_download_observation, 3),
                             )
-
-                    if download_active and not download_was_active:
-                        # A download first observed after expiry cannot revive the budget.
-                        download_active = last_download_observation <= execution_deadline
 
                     if download_active:
                         if not download_was_active:
@@ -1077,18 +1096,22 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             raise
         finally:
             report("cleanup_starting", "reaping subprocess and download monitor")
-            if proc.poll() is None:
-                _kill_process_tree(proc.pid)
-                with contextlib.suppress(OSError):
-                    proc.kill()
-            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=5)
+            if proc is not None:
+                if proc.poll() is None:
+                    _kill_process_tree(proc.pid)
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=5)
             if monitor is not None:
+                if monitor.stdin is not None and not monitor.stdin.closed:
+                    with contextlib.suppress(OSError):
+                        monitor.stdin.close()
                 with contextlib.suppress(OSError):
                     monitor.kill()
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     monitor.wait(timeout=1)
-            report("cleanup_complete", f"process_returncode={proc.poll()}")
+            report("cleanup_complete", f"process_returncode={proc.poll() if proc else None}")
 
         stdout_size = os.fstat(stdout_file.fileno()).st_size
         stderr_size = os.fstat(stderr_file.fileno()).st_size
