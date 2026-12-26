@@ -678,12 +678,19 @@ def generate_onnx_build_config(
 
     # User override has highest priority — applied last
     if override:
+        quant_override = override.get("quant") if isinstance(override, dict) else None
         if isinstance(override, dict):
             override = _deserialize_sparse_build_override(override)
             override.pop("export", None)
             if "compile" in override:
                 config = _merge_compile_override(config, override.pop("compile"))
         config = merge_config(config, override)
+        # A live calibration reader is not a JSON field. Keep its identity even
+        # when the merge constructed a quant section from scratch.
+        if config.quant is not None and isinstance(quant_override, dict):
+            reader = quant_override.get("calibration_data")
+            if callable(getattr(reader, "get_next", None)):
+                config.quant.calibration_data = reader
         # Preserve export=None sentinel for ONNX builds.
         # merge_config may reconstruct a default WinMLExportConfig from the
         # override's default field, but ONNX builds use export=None to signal
@@ -781,13 +788,23 @@ def _merge_compile_override(
         )
 
     merged = config.compile.to_dict() if config.compile is not None else {}
-    provider = merged.get("execution_provider")
-    device = merged.get("device")
-    if (
-        normalize_ep_name(override.get("execution_provider", provider))
-        != normalize_ep_name(provider)
-        or override.get("device", device) != device
-    ):
+    binding = merged.get("ep_device") or {}
+    provider = binding.get("ep", merged.get("execution_provider"))
+    device = binding.get("device", merged.get("device"))
+    if override.get("ep_device") is not None:
+        # The compiler gives a resolved binding precedence over the flat fields.
+        from ..session import EPDeviceTarget
+
+        target = EPDeviceTarget.from_dict(override["ep_device"])
+        override = {**override, "execution_provider": target.ep, "device": target.device}
+    provider_changed = normalize_ep_name(
+        override.get("execution_provider", provider)
+    ) != normalize_ep_name(provider)
+    if provider_changed:
+        # A new provider can require a different device. Let it resolve the
+        # default unless this override specifies a device explicitly.
+        merged.pop("device", None)
+    if provider_changed or override.get("device", device) != device:
         # Options, file-backed keys and resolved bindings belong to the original target.
         for key in ("provider_options", "provider_option_file_keys", "ep_device"):
             merged.pop(key, None)

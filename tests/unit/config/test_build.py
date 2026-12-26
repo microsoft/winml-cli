@@ -3517,6 +3517,42 @@ class TestConfigOnnxAutoDetect:
         data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": patch_data})
         assert data["compile"]["provider_options"] == patch_data.get("provider_options", {})
 
+    @pytest.mark.parametrize("device", ["auto", "npu"])
+    def test_onnx_runtime_override_keeps_calibration_reader(self, tmp_path, device):
+        model = tmp_path / "model.onnx"
+        model.touch()
+        reader = MagicMock(spec=["get_next", "rewind"])
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+        ):
+            generated = generate_onnx_build_config(
+                model, device=device, override={"quant": {"calibration_data": reader}}
+            )
+        assert generated.quant.calibration_data is reader
+        assert "calibration_data" not in generated.to_dict()["quant"]
+
+    @pytest.mark.parametrize("device", ["npu", "gpu"])
+    def test_sparse_onnx_ep_device_controls_inherited_options(self, tmp_path, device):
+        binding = {"ep": "qnn", "device": device}
+        override = {"compile": {"ep_device": binding, "provider_options": {}}}
+        data, _, resolved = self._run_sparse_onnx(tmp_path, override)
+        expected = (
+            resolved.ep_config.provider_options if device == resolved.ep_config.device else {}
+        )
+        assert data["compile"]["provider_options"] == expected
+        assert data["compile"]["device"] == device
+        assert data["compile"]["ep_device"]["device"] == device
+
+    @pytest.mark.parametrize("device", [None, "gpu"])
+    def test_sparse_onnx_provider_change_resets_implicit_device(self, tmp_path, device):
+        patch_data = {"execution_provider": "nv_tensorrt_rtx"}
+        if device is not None:
+            patch_data["device"] = device
+        data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": patch_data})
+        assert data["compile"]["device"] == (device or "auto")
+        assert data["compile"]["provider_options"] == {}
+
     def test_config_onnx_suffix_not_exists_uses_hf(
         self,
         tmp_path,
