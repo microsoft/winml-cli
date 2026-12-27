@@ -6,9 +6,15 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import numpy as np
 import onnx
+import pytest
 from onnx import TensorProto, helper
 
+from winml.modelkit.onnx import generate_inputs_from_onnx
 from winml.modelkit.onnx.inspection import (
     find_undefined_types,
     format_model_type_summary,
@@ -63,6 +69,35 @@ def _make_qdq_model() -> onnx.ModelProto:
         initializer=[scale_init, zp_init],
     )
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+
+
+# ---------------------------------------------------------------------------
+# Tests: generate_inputs_from_onnx
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", ["float64", "int16", "uint8", "uint16", "uint32", "uint64"])
+@pytest.mark.parametrize("value_range", [None, (2, 8)])
+def test_generated_inputs_match_graph_dtype(
+    tmp_path: Path, dtype: str, value_range: tuple[int, int] | None
+) -> None:
+    expected = np.dtype(dtype)
+    elem_type = helper.np_dtype_to_tensor_dtype(expected)
+    x = helper.make_tensor_value_info("x", elem_type, [1, 8])
+    y = helper.make_tensor_value_info("y", elem_type, [1, 8])
+    node = helper.make_node("Identity", [x.name], [y.name])
+    model = helper.make_model(helper.make_graph([node], "identity", [x], [y]))
+    if value_range is not None:
+        metadata = [{"name": x.name, "value_range": value_range}]
+        model.metadata_props.add(key="winml.io.inputs", value=json.dumps(metadata))
+    path = tmp_path / "model.onnx"
+    onnx.save(model, path)
+
+    sample = generate_inputs_from_onnx(str(path))[x.name].numpy()
+    assert sample.dtype == expected
+    if value_range is not None:
+        assert sample.min() >= value_range[0]
+        assert sample.max() < value_range[1]
 
 
 # ---------------------------------------------------------------------------

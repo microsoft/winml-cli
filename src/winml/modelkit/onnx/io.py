@@ -97,16 +97,8 @@ class InputTensorSpec:
         if self.shape is None:
             raise ValueError(f"Cannot create tensor: shape is None for '{self.name}'")
 
-        dtype_map = {
-            "bool": torch.bool,
-            "float32": torch.float32,
-            "float16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "int64": torch.int64,
-            "int32": torch.int32,
-            "int8": torch.int8,
-        }
-        torch_dtype = dtype_map.get(self.dtype or "float32", torch.float32)
+        dtype = self.dtype or "float32"
+        torch_dtype = getattr(torch, dtype) if dtype in _INPUT_DTYPE_NAMES else torch.float32
 
         concrete_shape = self.concrete_shape()
 
@@ -223,6 +215,7 @@ ONNX_ELEM_TYPE_TO_NUMPY: dict[int, np.dtype] = {
     1: np.dtype("float32"),  # FLOAT
     2: np.dtype("uint8"),  # UINT8
     3: np.dtype("int8"),  # INT8
+    4: np.dtype("uint16"),  # UINT16
     5: np.dtype("int16"),  # INT16
     6: np.dtype("int32"),  # INT32
     7: np.dtype("int64"),  # INT64
@@ -232,6 +225,9 @@ ONNX_ELEM_TYPE_TO_NUMPY: dict[int, np.dtype] = {
     12: np.dtype("uint32"),  # UINT32
     13: np.dtype("uint64"),  # UINT64
 }
+
+# Explicit PyTorch export specs also support bfloat16.
+_INPUT_DTYPE_NAMES = {dtype.name for dtype in ONNX_ELEM_TYPE_TO_NUMPY.values()} | {"bfloat16"}
 
 
 def get_io_config(
