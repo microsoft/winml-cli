@@ -10,6 +10,7 @@ HTPExporter correctly uses WinMLExportConfig for I/O specs.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -202,6 +203,20 @@ class TestWinMLExportConfigGenerateDummyInputs:
         assert "x" in inputs
         assert inputs["x"].shape == (1, 10)
         assert inputs["x"].dtype == torch.float32
+
+    @pytest.mark.parametrize("mixed", [False, True], ids=["scalar_only", "mixed"])
+    def test_scalar_input_survives_json_round_trip(self, mixed: bool) -> None:
+        examples = {"scale": torch.rand(())}
+        if mixed:
+            examples["values"] = torch.rand(1, 4)
+        shapes = {name: tuple(tensor.shape) for name, tensor in examples.items()}
+        specs = [InputTensorSpec(name=name, shape=shape) for name, shape in shapes.items()]
+        config = WinMLExportConfig(input_tensors=specs)
+        restored = WinMLExportConfig.from_dict(json.loads(json.dumps(config.to_dict())))
+
+        inputs = restored.generate_dummy_inputs()
+        assert {name: tuple(t.shape) for name, t in inputs.items()} == shapes
+        assert restored.input_shape == shapes["scale"]
 
     def test_mixed_dtypes(self) -> None:
         config = WinMLExportConfig(
