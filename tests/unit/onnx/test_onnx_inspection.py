@@ -77,7 +77,7 @@ def _make_qdq_model() -> onnx.ModelProto:
 
 
 @pytest.mark.parametrize("dtype", ["float64", "int16", "uint8", "uint16", "uint32", "uint64"])
-@pytest.mark.parametrize("value_range", [None, (2, 8)])
+@pytest.mark.parametrize("value_range", [None, (2, 8), (7, 7)])
 def test_generated_inputs_match_graph_dtype(
     tmp_path: Path, dtype: str, value_range: tuple[int, int] | None
 ) -> None:
@@ -96,8 +96,12 @@ def test_generated_inputs_match_graph_dtype(
     sample = generate_inputs_from_onnx(str(path))[x.name].numpy()
     assert sample.dtype == expected
     if value_range is not None:
-        assert sample.min() >= value_range[0]
-        assert sample.max() < value_range[1]
+        lo, hi = value_range
+        if lo == hi:
+            np.testing.assert_array_equal(sample, np.full(sample.shape, lo, dtype=expected))
+        else:
+            assert sample.min() >= lo
+            assert sample.max() < hi
 
 
 # ---------------------------------------------------------------------------

@@ -109,6 +109,9 @@ class InputTensorSpec:
                     torch.rand(concrete_shape, dtype=torch_dtype, generator=generator) * (hi - lo)
                     + lo
                 )
+            # Export metadata represents a constant tensor with equal bounds.
+            if lo == hi:
+                return torch.full(concrete_shape, lo, dtype=torch_dtype)
             # bbox uses the HF convention: a [..., 4] tensor of box corners
             # (x0, y0, x1, y1). We key on the input name because "bbox" is the
             # canonical HF/Optimum name for 2D box coordinates; a model using a
