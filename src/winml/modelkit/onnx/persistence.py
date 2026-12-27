@@ -166,6 +166,11 @@ def save_onnx(
     Automatically decides whether to write weights inline or as an external
     ``.data`` sidecar file based on model size and options.
 
+    If any external weights are unloaded, preserve their references and leave
+    sidecars untouched. Loaded weights are saved inline in this case, regardless
+    of threshold or location. Saving into another directory only writes the graph.
+    Use ``copy_onnx_model`` to copy a model together with its weights.
+
     Args:
         model: The ``onnx.ModelProto`` to save.
         path: Destination file path.
@@ -179,10 +184,18 @@ def save_onnx(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    has_existing_external = any(uses_external_data(t) for t in _get_all_tensors(model))
-
-    if has_existing_external:
-        save_external = True
+    external_tensors = [t for t in _get_all_tensors(model) if uses_external_data(t)]
+    if external_tensors:
+        # ONNX clears raw_data on external save. A repeated or graph-only save
+        # cannot rebuild the sidecar from the remaining references.
+        save_external = all(t.HasField("raw_data") for t in external_tensors)
+        if not save_external:
+            # Even an ordinary ONNX save writes marked tensors with raw bytes
+            # to their old offsets. Keep loaded edits inline instead.
+            for tensor in external_tensors:
+                if tensor.HasField("raw_data"):
+                    tensor.ClearField("data_location")
+                    tensor.ClearField("external_data")
     elif not use_external_data:
         save_external = False
     elif threshold_size <= 0:
@@ -231,7 +244,7 @@ def save_onnx(
             _cleanup_partial_save(path, ext_path)
             _raise_save_error(e, path)
     else:
-        logger.debug("Saving ONNX model inline to %s", path)
+        logger.debug("Saving ONNX model without writing sidecars to %s", path)
         try:
             onnx.save_model(model, str(path))
         except OSError as e:

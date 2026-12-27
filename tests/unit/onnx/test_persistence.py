@@ -20,8 +20,8 @@ import pytest
 from onnx import TensorProto, helper, numpy_helper
 from onnx.external_data_helper import _get_all_tensors, uses_external_data
 
-from winml.modelkit.onnx import EXTERNAL_DATA_THRESHOLD
-from winml.modelkit.onnx.persistence import (
+from winml.modelkit.onnx import (
+    EXTERNAL_DATA_THRESHOLD,
     ONNXSaveError,
     cleanup_onnx,
     load_onnx,
@@ -309,8 +309,7 @@ class TestSaveOnnx:
 
         When a model is loaded graph-only (load_external_data=False) it retains
         external data markers.  Re-saving with use_external_data=False should
-        still preserve those markers because the implementation detects them
-        and forces the external-data code path.
+        still preserve those markers in the new graph.
         """
         model = _make_model_with_initializer()
 
@@ -342,6 +341,48 @@ class TestSaveOnnx:
             "External data markers should be preserved because the model "
             "already had them, overriding use_external_data=False"
         )
+
+    @pytest.mark.parametrize("location", [None, "weights.bin"])
+    def test_graph_only_resave_preserves_sidecar(
+        self, tmp_path: Path, location: str | None
+    ) -> None:
+        model = _make_model_with_initializer()
+        expected = numpy_helper.to_array(model.graph.initializer[0]).copy()
+        path = tmp_path / "model.onnx"
+        save_onnx(model, path, threshold_size=0, location=location)
+        sidecar = tmp_path / (location or f"{path.name}.data")
+        original = sidecar.read_bytes()
+
+        graph_only = load_onnx(path, load_weights=False)
+        graph_only.doc_string = "updated"
+        save_onnx(graph_only, path, location=location)
+        save_onnx(graph_only, path, location=location, use_external_data=False)
+
+        assert sidecar.read_bytes() == original
+        assert not graph_only.graph.initializer[0].HasField("raw_data")
+        reloaded = load_onnx(path)
+        assert reloaded.doc_string == graph_only.doc_string
+        actual = numpy_helper.to_array(reloaded.graph.initializer[0])
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_graph_only_resave_with_one_loaded_weight(self, tmp_path: Path) -> None:
+        model = _make_model_with_two_initializers()
+        first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        path = tmp_path / "model.onnx"
+        save_onnx(model, path, threshold_size=0)
+        sidecar = tmp_path / f"{path.name}.data"
+        original = sidecar.read_bytes()
+
+        # ONNX externalization leaves the same object with unresolved references.
+        # A single edited tensor can carry raw bytes alongside its old location.
+        updated = first * 2
+        model.graph.initializer[0].raw_data = updated.tobytes()
+        save_onnx(model, path)
+
+        assert sidecar.read_bytes() == original
+        reloaded = load_onnx(path)
+        np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[0]), updated)
+        np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[1]), second)
 
     def test_save_external_with_stale_data_in_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
