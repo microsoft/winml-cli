@@ -303,11 +303,7 @@ def _copy_single_external(
                 length=info.length,
             )
             tensor.ClearField("raw_data")
-    # Write patched proto as-is. Cannot use save_onnx here because its
-    # has_existing_external check would force re-externalization on a
-    # graph-only model (no loaded weights), corrupting the output.
-    import onnx
-
+    # Write the patched graph as-is so the copied sidecar keeps its offsets.
     onnx.save_model(model, str(dst))
 
 

@@ -24,6 +24,7 @@ from winml.modelkit.onnx import (
     EXTERNAL_DATA_THRESHOLD,
     ONNXSaveError,
     cleanup_onnx,
+    get_external_data_files,
     load_onnx,
     save_onnx,
 )
@@ -305,7 +306,7 @@ class TestSaveOnnx:
         assert data_path.exists()
 
     def test_respects_existing_external_data_markers(self, tmp_path: Path) -> None:
-        """When model already has external data markers, always save external.
+        """Preserve unloaded external data markers even when inline saving is requested.
 
         When a model is loaded graph-only (load_external_data=False) it retains
         external data markers.  Re-saving with use_external_data=False should
@@ -365,7 +366,10 @@ class TestSaveOnnx:
         actual = numpy_helper.to_array(reloaded.graph.initializer[0])
         np.testing.assert_array_equal(actual, expected)
 
-    def test_graph_only_resave_with_one_loaded_weight(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("destination", ["model.onnx", "copy/model.onnx"])
+    def test_graph_only_resave_with_one_loaded_weight(
+        self, tmp_path: Path, destination: str
+    ) -> None:
         model = _make_model_with_two_initializers()
         first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
         path = tmp_path / "model.onnx"
@@ -377,12 +381,49 @@ class TestSaveOnnx:
         # A single edited tensor can carry raw bytes alongside its old location.
         updated = first * 2
         model.graph.initializer[0].raw_data = updated.tobytes()
-        save_onnx(model, path)
+        output = tmp_path / destination
+        save_onnx(model, output, threshold_size=0)
 
         assert sidecar.read_bytes() == original
-        reloaded = load_onnx(path)
+        if output != path:
+            # The caller can copy the original sidecar after saving the graph.
+            copied = output.parent / sidecar.name
+            assert not copied.exists()
+            copied.write_bytes(original)
+        reloaded = load_onnx(output)
         np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[0]), updated)
         np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[1]), second)
+
+    @pytest.mark.parametrize(
+        ("location", "threshold_size"),
+        [(None, 0), ("edits.bin", 0), (None, EXTERNAL_DATA_THRESHOLD)],
+    )
+    def test_mixed_save_applies_threshold_to_fresh_sidecar(
+        self, tmp_path: Path, location: str | None, threshold_size: int
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        source = tmp_path / "source.onnx"
+        save_onnx(model, source, threshold_size=0)
+        sidecar = tmp_path / f"{source.name}.data"
+        original = sidecar.read_bytes()
+
+        updated = first * 2
+        model.graph.initializer[0].raw_data = updated.tobytes()
+        output = tmp_path / "output.onnx"
+        save_onnx(model, output, threshold_size=threshold_size, location=location)
+        save_onnx(model, output, threshold_size=threshold_size, location=location)
+
+        assert sidecar.read_bytes() == original
+        edits = tmp_path / (location or f"{output.name}.data")
+        if threshold_size == 0:
+            assert edits.read_bytes() == updated.tobytes()
+            assert set(get_external_data_files(output)) == {sidecar.name, edits.name}
+        else:
+            assert not edits.exists()
+        reloaded = load_onnx(output)
+        for tensor, expected in zip(reloaded.graph.initializer, (updated, second), strict=True):
+            np.testing.assert_array_equal(numpy_helper.to_array(tensor), expected, strict=True)
 
     def test_save_external_with_stale_data_in_cwd(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

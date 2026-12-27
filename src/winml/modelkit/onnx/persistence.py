@@ -166,16 +166,16 @@ def save_onnx(
     Automatically decides whether to write weights inline or as an external
     ``.data`` sidecar file based on model size and options.
 
-    If any external weights are unloaded, preserve their references and leave
-    sidecars untouched. Loaded weights are saved inline in this case, regardless
-    of threshold or location. Saving into another directory only writes the graph.
-    Use ``copy_onnx_model`` to copy a model together with its weights.
+    If any external weights are unloaded, preserve their references. Loaded
+    weights can use a new, unreferenced sidecar when they reach the threshold.
+    Otherwise they stay inline. Existing sidecars are never copied to another
+    directory. Use ``copy_onnx_model`` to copy a model together with its weights.
 
     Args:
         model: The ``onnx.ModelProto`` to save.
         path: Destination file path.
-        use_external_data: If ``False``, force inline saving (no sidecar).
-            Ignored when the model already contains external data markers.
+        use_external_data: If ``False``, save loaded weights inline unless all
+            externally marked tensors have raw data and can be rewritten.
         threshold_size: Byte threshold above which external data is used.
             Set to ``0`` to always use external data.  Defaults to 100 MiB.
         location: Custom filename for the external data sidecar.
@@ -184,31 +184,44 @@ def save_onnx(
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    ext_location = location or f"{path.name}.data"
+    ext_path = path.parent / ext_location
     external_tensors = [t for t in _get_all_tensors(model) if uses_external_data(t)]
-    if external_tensors:
-        # ONNX clears raw_data on external save. A repeated or graph-only save
-        # cannot rebuild the sidecar from the remaining references.
-        save_external = all(t.HasField("raw_data") for t in external_tensors)
-        if not save_external:
-            # Even an ordinary ONNX save writes marked tensors with raw bytes
-            # to their old offsets. Keep loaded edits inline instead.
-            for tensor in external_tensors:
-                if tensor.HasField("raw_data"):
-                    tensor.ClearField("data_location")
-                    tensor.ClearField("external_data")
-    elif not use_external_data:
-        save_external = False
-    elif threshold_size <= 0:
+    has_unloaded = any(not t.HasField("raw_data") for t in external_tensors)
+    if has_unloaded:
+        # Reserve referenced names even when the caller has not yet copied
+        # the original sidecars to a new output directory.
+        locations = {
+            entry.value
+            for tensor in external_tensors
+            for entry in tensor.external_data
+            if entry.key == "location"
+        }
+        # Even a plain ONNX save writes marked tensors to their old offsets.
+        for tensor in external_tensors:
+            if tensor.HasField("raw_data"):
+                tensor.ClearField("data_location")
+                tensor.ClearField("external_data")
+
+        target = ext_path.resolve()
+        save_external = (
+            use_external_data
+            and not ext_path.exists(follow_symlinks=False)
+            and target != path.resolve()
+            and get_model_size(model) >= max(1, threshold_size)
+            and all(target != (path.parent / loc).resolve() for loc in locations)
+        )
+    elif external_tensors:
         save_external = True
     else:
-        save_external = get_model_size(model) >= threshold_size
+        save_external = use_external_data and (
+            threshold_size <= 0 or get_model_size(model) >= threshold_size
+        )
 
     if save_external:
-        ext_location = location or f"{path.name}.data"
         # Delete any pre-existing sidecar so onnx.save_model doesn't raise
         # FileExistsError (e.g. when ORT quantize() already wrote the file).
-        ext_path = path.parent / ext_location
-        if ext_path.exists():
+        if not has_unloaded and ext_path.exists():
             ext_path.unlink()
             logger.debug("Removed existing external data sidecar: %s", ext_path)
         logger.debug(
