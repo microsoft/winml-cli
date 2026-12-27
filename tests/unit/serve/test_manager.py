@@ -23,16 +23,20 @@ def test_old_idle_timer_cannot_evict_reloaded_model(
     async def exercise() -> None:
         waiting = asyncio.Event()
         cancelled = asyncio.Event()
-        expire = asyncio.Event()
+        old_expiry = asyncio.Event()
+        new_expiry = asyncio.Event()
 
         async def wait_for_expiry(delay: float) -> None:
+            if waiting.is_set():
+                await new_expiry.wait()
+                return
             waiting.set()
             try:
-                await expire.wait()
+                await old_expiry.wait()
             except asyncio.CancelledError:
                 # Deliver a late timeout even after cancellation to check ownership.
                 cancelled.set()
-                await expire.wait()
+                await old_expiry.wait()
 
         monkeypatch.setattr(manager.asyncio, "sleep", wait_for_expiry)
         slots = manager.ModelSlotManager(memory_budget_mb=1, idle_timeout_sec=10)
@@ -48,19 +52,19 @@ def test_old_idle_timer_cannot_evict_reloaded_model(
                 await slots.load_model("b")
             assert slots.get_engine("a") is None
             await slots.load_model("a")
-            replacement = slots.get_engine("a")
-            assert replacement is not None and replacement is not original
+            async with slots.borrow("a", load_if_missing=False) as replacement:
+                assert replacement is not original
+            current_timer = slots._slots["a"].expiry_task
+            assert current_timer is not None
         finally:
-            expire.set()
+            old_expiry.set()
         await old_timer
         assert slots.get_engine("a") is replacement
+        assert not current_timer.done()
         assert cancelled.is_set()
 
         # The replacement's own timer must still expire it normally.
-        async with slots.borrow("a", load_if_missing=False):
-            pass
-        current_timer = slots._slots["a"].expiry_task
-        assert current_timer is not None
+        new_expiry.set()
         await current_timer
         assert slots.get_engine("a") is None
 
