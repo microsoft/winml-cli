@@ -430,6 +430,77 @@ class TestRemoveIsNaNInAttentionMask:
         else:
             assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
 
+    @pytest.mark.parametrize(
+        ("op_type", "fill_shape", "override"),
+        [("Reshape", (3, 1), (1, 4)), ("Expand", (3, 1), (1, 4)), ("Reshape", (1, 1), (4,))],
+    )
+    def test_overridable_shape_preserves_broadcast(self, op_type, fill_shape, override):
+        from winml.modelkit.optim import optimize_onnx
+
+        data = np.random.default_rng(7).standard_normal((3, 4), dtype=np.float32)
+        model = self._model(np.zeros(fill_shape, dtype=data.dtype))
+        graph = model.graph
+        graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.input.append(
+            onnx.helper.make_tensor_value_info("target", onnx.TensorProto.INT64, [None])
+        )
+        graph.initializer.append(
+            numpy_helper.from_array(np.asarray(data.shape, np.int64), "target")
+        )
+        graph.node[0].input[0] = "reshaped"
+        graph.node.insert(0, onnx.helper.make_node(op_type, ["logits", "target"], ["reshaped"]))
+        graph.node[-1].op_type = "Neg"
+        graph.output[0].type.tensor_type.shape.dim[0].Clear()
+        onnx.checker.check_model(model, full_check=True)
+
+        original = self._session(model)
+        result = optimize_onnx(model, remove_isnan_in_attention_mask=True)
+        rewritten = self._session(result)
+        for feeds in (
+            {"logits": data},
+            {"logits": data[:1], "target": np.asarray(override, np.int64)},
+        ):
+            expected = original.run(None, feeds)[0]
+            assert np.isfinite(expected).all()
+            np.testing.assert_array_equal(rewritten.run(None, feeds)[0], expected)
+
+    @pytest.mark.parametrize("ort_graph", [False, True])
+    def test_runtime_squeeze_preserves_output_rank(self, ort_graph):
+        from winml.modelkit.optim import optimize_onnx
+
+        model = self._model(np.zeros((1, 1), dtype=np.float32))
+        graph = model.graph
+        for value in (graph.input[0], graph.output[0]):
+            value.type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.node[0].input[0] = "squeezed"
+        graph.node.insert(0, onnx.helper.make_node("Squeeze", ["logits"], ["squeezed"]))
+        graph.node[-1].op_type = "Neg"
+        onnx.checker.check_model(model, full_check=True)
+
+        original = self._session(model)
+        result = optimize_onnx(
+            model, remove_isnan_in_attention_mask=True, ort_graph_optimization=ort_graph
+        )
+        rewritten = self._session(result)
+        rng = np.random.default_rng(7)
+        for batch in (1, 3):
+            feeds = {"logits": rng.standard_normal((batch, 4), dtype=np.float32)}
+            np.testing.assert_array_equal(
+                rewritten.run(None, feeds)[0], original.run(None, feeds)[0]
+            )
+
+    def test_unrelated_overridable_initializer_keeps_safe_rewrite(self):
+        model = self._model(np.zeros((4,), dtype=np.float32))
+        default = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
+        model.graph.initializer.append(numpy_helper.from_array(default, "bias"))
+        model.graph.input.append(
+            onnx.helper.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, default.shape)
+        )
+        model.graph.node[-1].op_type = "Add"
+        model.graph.node[-1].input.append("bias")
+        result = self._rewrite(model)
+        assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
     def test_registered_defaults_preserve_fully_masked_rows(self):
         from winml.modelkit.models.hf import MODEL_BUILD_CONFIGS
 

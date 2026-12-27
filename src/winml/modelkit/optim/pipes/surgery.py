@@ -276,6 +276,9 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
             Model with IsNaN guard patterns removed.
         """
         index = algebraic._GraphIndex.build(model)
+        input_shapes = {
+            value.name: algebraic._value_info_shape(value) for value in model.graph.input
+        }
         remove_ids: set[int] = set()
         rewire_map: dict[str, str] = {}
 
@@ -301,12 +304,15 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
             fill = algebraic._constant_array(index, guard_where.input[1])
             if fill is None or np.any(fill):
                 continue
-            # Softmax preserves shape. Either side may carry symbolic dimensions.
-            if fill.ndim and not any(
-                shape is not None and algebraic._shape_broadcasts_to(fill.shape, shape)
-                for shape in (index.shapes.get(softmax_out), index.shapes.get(producer.input[0]))
-            ):
-                continue
+            if fill.ndim:
+                # Intermediate shapes can specialize a runtime rank or an overridable
+                # default. Only a declared input or fixed initializer proves the shape.
+                source = producer.input[0]
+                shape = input_shapes.get(source)
+                if source not in input_shapes and source in index.initializers:
+                    shape = tuple(index.initializers[source].dims)
+                if shape is None or not algebraic._shape_broadcasts_to(fill.shape, shape):
+                    continue
 
             # Rewiring top-level inputs cannot preserve graph outputs or implicit captures.
             guard_out = guard_where.output[0]
