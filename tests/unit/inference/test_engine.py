@@ -435,7 +435,9 @@ class TestLoadSchemaOnly:
         (tmp_path / "model.onnx").write_bytes(b"fake")
         engine = InferenceEngine()
         engine.load_schema_only(tmp_path, task="image-classification")
-        assert engine._task == "image-classification"
+        assert engine.task == "image-classification"
+        assert engine.user_input_schema == TASK_REGISTRY[engine.task].user_inputs
+        assert engine.model_id == manifest["model_id"]
 
     def test_hub_onnx_ref_is_resolved_before_routing(self, tmp_path: Any) -> None:
         """A Hub-style ONNX ref (``<org>/<repo>/<path>.onnx``) must be

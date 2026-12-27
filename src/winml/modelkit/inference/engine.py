@@ -355,7 +355,8 @@ class InferenceEngine:
 
         path = Path(model_path)
 
-        if path.is_dir():
+        is_build_dir = path.is_dir()
+        if is_build_dir:
             try:
                 self._load_from_build_dir(path, task=task, device=device, ep=ep)
             except (FileNotFoundError, json.JSONDecodeError, KeyError):
@@ -391,15 +392,9 @@ class InferenceEngine:
                 allow_unsupported_nodes=allow_unsupported_nodes,
             )
 
-        # Create HF pipeline for preprocess + postprocess
-        self._pipeline = self._create_pipeline()
-
-        # Resolve schema from registry
+        # A task can identify a cached ONNX artifact without identifying its processors.
+        self._pipeline = None if is_build_dir and not self._model_id else self._create_pipeline()
         self._resolve_schema()
-
-        # Discover pipeline parameters
-        if self._pipeline is not None:
-            self._pipeline_params = _discover_pipeline_params(self._pipeline)
 
     def load_schema_only(
         self,
@@ -440,12 +435,12 @@ class InferenceEngine:
             try:
                 _, manifest = _find_build_artifacts(path, task=task)
             except FileNotFoundError:
-                manifest = None
-            if manifest is not None:
-                self._model_id = manifest.get("model_id")
-                self._task = task or manifest.get("task")
-            else:
+                # A different task can still use the HF identity that load() would rebuild from.
+                self._model_id = self._resolve_model_id_from_dir(path)
                 self._task = task
+            else:
+                self._model_id = manifest.get("model_id") if manifest else None
+                self._task = task or (manifest.get("task") if manifest else None)
         elif path.suffix == ".onnx" and path.exists():
             self._model_id = str(model_path)
             self._task = task
@@ -454,15 +449,7 @@ class InferenceEngine:
             self._model_id = str(model_path)
             self._task = _resolve_hf_task(str(model_path), task)
 
-        # Resolve user_input_schema from registry (only needs task name)
-        if self._task:
-            spec = TASK_REGISTRY.get(self._task)
-            if spec is not None:
-                self._user_input_schema = spec.user_inputs
-                self._pipeline_mapping = spec.mapping
-
-        # Discover pipeline params from class (no model instance needed)
-        self._pipeline_params = _discover_pipeline_params_from_task(self._task)
+        self._resolve_schema(schema_only=True)
 
     def unload(self) -> None:
         """Release ORT session and free memory."""
@@ -713,25 +700,24 @@ class InferenceEngine:
     # Private — schema resolution
     # ------------------------------------------------------------------
 
-    def _resolve_schema(self) -> None:
-        """Resolve user_inputs and pipeline_mapping from TASK_REGISTRY."""
-        if not self._task:
+    def _resolve_schema(self, *, schema_only: bool = False) -> None:
+        """Expose pipeline inputs only when preprocessing is available."""
+        self._user_input_schema = None
+        self._pipeline_mapping = None
+        self._pipeline_params = None
+        if schema_only:
+            if not self._model_id:
+                return
+            self._pipeline_params = _discover_pipeline_params_from_task(self._task)
+        elif self._pipeline is not None:
+            self._pipeline_params = _discover_pipeline_params(self._pipeline)
+        else:
             return
 
-        spec = TASK_REGISTRY.get(self._task)
-        if spec is None:
-            # Unregistered task — pass inputs as-is, no validation
-            return
-
-        if self._pipeline is not None:
+        spec = TASK_REGISTRY.get(self._task) if self._task else None
+        if spec is not None:
             self._user_input_schema = spec.user_inputs
             self._pipeline_mapping = spec.mapping
-        else:
-            logger.warning(
-                "Task '%s' is in the registry but no pipeline is available "
-                "— falling through to raw tensor mode without schema validation.",
-                self._task,
-            )
 
     # ------------------------------------------------------------------
     # Private — input validation
@@ -1012,7 +998,8 @@ class InferenceEngine:
         from ..models.winml import get_winml_class
 
         ep_device = _resolve_ep_device(device=device, ep=ep)
-        winml_class = get_winml_class(None, task or "")
+        # Raw tensor mode must accept the graph's own input and output names.
+        winml_class = get_winml_class(None, task if model_id else None)
         self._model = winml_class(onnx_path=onnx_path, config=None, ep_device=ep_device)
         self._task = task or getattr(self._model, "task", None)
 
