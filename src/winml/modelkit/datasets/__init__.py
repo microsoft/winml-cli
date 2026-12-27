@@ -156,6 +156,9 @@ def universal_calib_dataset(
     logger.info("Creating %s dataset with %s", task, dataset_class.__name__)
     try:
         dataset = dataset_class(**dataset_kwargs)
+    except TextDataset._ConflictingLengthsError:
+        # A model shape conflict must not silently switch calibration to random data.
+        raise
     except Exception as e:
         # A task-specific dataset that cannot be built for this model (e.g. an audio
         # backbone that stays feature-extraction -> TextDataset, which needs a tokenizer

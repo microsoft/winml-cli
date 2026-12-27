@@ -45,6 +45,9 @@ class TextDataset(BaseTaskDataset):
 
     DEFAULT_SEQ_LEN = 128
 
+    class _ConflictingLengthsError(ValueError):
+        """The tokenizer cannot satisfy all fixed ONNX sequence lengths together."""
+
     def __init__(
         self,
         model_name: str,
@@ -93,19 +96,29 @@ class TextDataset(BaseTaskDataset):
             self._config["subset"] = self._config.get("subset", DEFAULT_TEXT_DATASET_SUBSET)
             self._data_split = self._data_split or "train"
 
-    def _resolve_max_length(self) -> None:
+    def _resolve_max_length(self, input_names: list[str]) -> None:
         """Resolve max_length with priority: io_config > explicit > default."""
-        # Start with default
         if self._max_length is None:
             self._max_length = self.DEFAULT_SEQ_LEN
+        if not self._io_config:
+            return
 
-        # Only a fixed sequence axis constrains the tokenizer's padding length.
-        if self._io_config:
-            onnx_name = self._io_mapping.get("input_ids", "input_ids")
+        # The tokenizer pads all token fields together. Only its mapped inputs
+        # constrain that shared length, even if other model inputs have rank two.
+        lengths: dict[str, int] = {}
+        for name in input_names:
+            onnx_name = self._io_mapping.get(name, name)
             shape = self._io_config.get(onnx_name, {}).get("shape")
             if shape is not None and len(shape) == 2 and isinstance(shape[1], int) and shape[1] > 0:
-                self._max_length = shape[1]
-                logger.info("max_length=%d from io_config[%s]", self._max_length, onnx_name)
+                lengths[onnx_name] = shape[1]
+
+        if len(set(lengths.values())) > 1:
+            raise self._ConflictingLengthsError(
+                f"Conflicting fixed token sequence lengths: {lengths}"
+            )
+        if lengths:
+            self._max_length = next(iter(lengths.values()))
+            logger.info("max_length=%d from tokenizer input shapes %s", self._max_length, lengths)
 
     def _apply_io_mapping(self) -> None:
         """Rename columns to match ONNX input names."""
@@ -119,13 +132,16 @@ class TextDataset(BaseTaskDataset):
 
     def _initialize(self) -> None:
         """Initialize dataset with tokenization pipeline."""
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
         # 1. Set defaults
         self._get_default_dataset()
 
         # 2. Resolve max_length (io_config > explicit > default)
-        self._resolve_max_length()
+        tokenizer = AutoTokenizer.from_pretrained(self._model_name, use_fast=True)
+        self._resolve_max_length(
+            getattr(tokenizer, "model_input_names", PreTrainedTokenizerBase.model_input_names)
+        )
 
         # 3. Load dataset
         subset = self._config.get("subset")
@@ -158,8 +174,6 @@ class TextDataset(BaseTaskDataset):
             dataset = dataset.shuffle(seed=seed)
 
         # 6. Tokenize using bert_common.py pattern: tokenizer(*texts, ...)
-        tokenizer = AutoTokenizer.from_pretrained(self._model_name, use_fast=True)
-
         def tokenize(example: dict) -> dict:
             texts = [example[col] for col in self._text_cols]
             return dict(
