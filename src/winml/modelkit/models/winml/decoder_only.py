@@ -26,8 +26,8 @@ How it works:
 
    - **Prefill** (``input_ids`` has multiple tokens): chunks into
      ``prefill_seq_len`` pieces and runs the prefill ONNX model in a loop.
-     Pads only the first chunk of an empty cache and writes only real
-     tokens' KV into the cache. Returns logits for ALL real
+     Pads the first chunk when safe and writes only real tokens' KV
+     into the cache. Returns logits for ALL real
      positions ``[1, seq_len, vocab]`` — matches HF convention, enabling
      both generation (last-token selection) and perplexity evaluation
      (shifted cross-entropy over all positions).
@@ -334,14 +334,18 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
 
         Returns logits for ALL real input positions ``[1, seq_len, vocab_size]``.
         """
+        from .kv_cache import WinMLStaticCache
+
         seq_len = input_ids.shape[1]
         all_logits: list[torch.Tensor] = []
 
-        # A fixed-width FIFO update appends padding too. Put the short chunk
-        # first so padding never separates cached history from new tokens.
+        # Put the short chunk first. Static caches can right-pad it whenever
+        # the full write fits. FIFO left padding would separate existing history
+        # from the new tokens, so it is safe only on an empty cache.
         width = self._prefill_seq_len
-        prefill_len = min(seq_len, max(0, self._max_cache_len - cache.step))
-        if cache.step:
+        available = max(0, self._max_cache_len - cache.step)
+        prefill_len = min(seq_len, available)
+        if available < width or (cache.step and not isinstance(cache, WinMLStaticCache)):
             prefill_len -= prefill_len % width
         first = prefill_len % width or width
         for end in range(first, prefill_len + 1, width):
@@ -386,8 +390,8 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
                     real_outputs[k] = t[:, :, real, :]
             cache.update_all_layers(real_outputs)
 
-        # Append any remaining tokens individually to avoid padding a populated
-        # cache or evicting history needed by earlier queries in the same chunk.
+        # Append remaining tokens individually when a full write would exceed
+        # capacity or displace history needed by earlier queries in the chunk.
         all_logits.extend(
             self._run_gen(input_ids[:, i : i + 1], cache) for i in range(prefill_len, seq_len)
         )

@@ -581,17 +581,23 @@ def test_decoder_only_accepts_resolved_device() -> None:
 
 
 @pytest.mark.parametrize(
-    ("cache_name", "prefix_len", "prompt_len"),
+    ("cache_name", "prefill_width", "prefix_len", "prompt_len", "expected_calls"),
     [
-        ("WinMLSlidingWindowCache", 0, 6),
-        ("WinMLSlidingWindowCache", 1, 6),
-        ("WinMLSlidingWindowCache", 0, 9),
-        ("WinMLStaticCache", 0, 6),
-        ("WinMLStaticCache", 1, 6),
+        ("WinMLSlidingWindowCache", 4, 0, 6, (2, 0)),
+        ("WinMLSlidingWindowCache", 4, 1, 6, (1, 2)),
+        ("WinMLSlidingWindowCache", 4, 0, 9, (2, 1)),
+        ("WinMLStaticCache", 4, 0, 6, (2, 0)),
+        ("WinMLStaticCache", 4, 1, 6, (2, 0)),
+        ("WinMLStaticCache", 64, 1, 63, (1, 0)),
+        ("WinMLStaticCache", 4, 5, 3, (0, 3)),
     ],
 )
 def test_decoder_only_partial_prefill_matches_token_generation(
-    cache_name: str, prefix_len: int, prompt_len: int
+    cache_name: str,
+    prefill_width: int,
+    prefix_len: int,
+    prompt_len: int,
+    expected_calls: tuple[int, int],
 ) -> None:
     from transformers import PretrainedConfig
 
@@ -599,10 +605,11 @@ def test_decoder_only_partial_prefill_matches_token_generation(
 
     cache_cls = getattr(winml_models, cache_name)
     config = PretrainedConfig(num_hidden_layers=1)
-    shape = [1, 1, 8, 1]
+    shape = [1, 1, 2 * prefill_width, 1]
 
     class _Decoder:
         def __init__(self, width: int) -> None:
+            self.calls = 0
             self.io_config = {
                 "input_names": ["input_ids", "past_0_key"],
                 "input_shapes": [[1, width], shape],
@@ -611,6 +618,7 @@ def test_decoder_only_partial_prefill_matches_token_generation(
 
         def __call__(self, input_ids, position_ids, attention_mask, past_0_key, past_0_value):
             # Like the exported graph, update all slots in the fixed-width input.
+            self.calls += 1
             width = self.io_config["input_shapes"][0][1]
             assert input_ids.shape[1] == width
             cache = cache_cls.create(config, shape, torch.float32)
@@ -618,7 +626,8 @@ def test_decoder_only_partial_prefill_matches_token_generation(
             cache.layers[0].values = past_0_value.clone()
             cache.step = int(position_ids[0, 0])
             query = cache.get_query_cache_position(shape[2], width)
-            current = (input_ids + position_ids).float()[:, None, :, None]
+            # Nonzero padding values expose accidentally unmasked padding.
+            current = (input_ids + position_ids + 1).float()[:, None, :, None]
             _, values = cache.update(current, current, 0, cache_kwargs={"cache_position": query})
             # Causal prefix sums expose missing history at every real query position.
             sums = (values[:, 0, :, 0] * attention_mask).cumsum(dim=1)
@@ -628,8 +637,9 @@ def test_decoder_only_partial_prefill_matches_token_generation(
                 "present_0_value": current,
             }
 
+    prefill, gen = _Decoder(prefill_width), _Decoder(1)
     model = winml_models.WinMLDecoderOnlyModel(
-        {"decoder_prefill": _Decoder(4), "decoder_gen": _Decoder(1)}, config
+        {"decoder_prefill": prefill, "decoder_gen": gen}, config
     )
     tokens = torch.arange(1, prefix_len + prompt_len + 1).unsqueeze(0)
     reference = cache_cls.create(config, shape, torch.float32)
@@ -640,10 +650,13 @@ def test_decoder_only_partial_prefill_matches_token_generation(
     cache = cache_cls.create(config, shape, torch.float32)
     if prefix_len:
         model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
+    prefill.calls = gen.calls = 0
     result = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
 
+    assert (prefill.calls, gen.calls) == expected_calls
     torch.testing.assert_close(result.logits, expected[:, prefix_len:])
     assert cache.step == reference.step
+    torch.testing.assert_close(cache.layers[0].keys, reference.layers[0].keys)
     torch.testing.assert_close(cache.layers[0].values, reference.layers[0].values)
 
 
