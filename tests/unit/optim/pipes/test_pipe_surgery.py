@@ -377,26 +377,73 @@ class TestRemoveIsNaNInAttentionMask:
         onnx.checker.check_model(result, full_check=True)
         return result
 
+    @staticmethod
+    def _session(model: onnx.ModelProto):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        return ort.InferenceSession(
+            model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+        )
+
     @pytest.mark.parametrize(
         ("reverse", "fill_shape"), [(False, ()), (False, (4,)), (True, ()), (False, (3, 1))]
     )
     def test_only_removes_shape_preserving_zero_guard(self, reverse, fill_shape) -> None:
-        import onnxruntime as ort
-
         fill = np.zeros(fill_shape, dtype=np.float32)
         model = self._model(fill, reverse=reverse)
         result = self._rewrite(model)
         logits = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
-
-        def run(graph: onnx.ModelProto) -> np.ndarray:
-            session = ort.InferenceSession(
-                graph.SerializeToString(), providers=["CPUExecutionProvider"]
-            )
-            return session.run(None, {"logits": logits})[0]
-
-        np.testing.assert_array_equal(run(result), run(model))
+        feeds = {"logits": logits}
+        np.testing.assert_array_equal(
+            self._session(result).run(None, feeds)[0], self._session(model).run(None, feeds)[0]
+        )
         if not reverse and np.broadcast_shapes(logits.shape, fill.shape) == logits.shape:
             assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize("fill_shape,constant", [((1,), False), ((4,), True), ((3, 1), False)])
+    def test_symbolic_batch_preserves_broadcast_shape(self, fill_shape, constant):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if len(fill_shape) == 1:
+            model.graph.output[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if constant:
+            fill = model.graph.initializer.pop()
+            model.graph.node.insert(
+                0, onnx.helper.make_node("Constant", [], [fill.name], value=fill)
+            )
+
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        rng = np.random.default_rng(7)
+        expands = False
+        for batch in (1, 3):
+            logits = rng.standard_normal((batch, 4), dtype=np.float32)
+            expected = original.run(None, {"logits": logits})[0]
+            assert np.isfinite(expected).all()
+            np.testing.assert_array_equal(rewritten.run(None, {"logits": logits})[0], expected)
+            expands |= expected.shape != logits.shape
+        if expands:
+            assert result == model
+        else:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    def test_registered_defaults_preserve_fully_masked_rows(self):
+        from winml.modelkit.models.hf import MODEL_BUILD_CONFIGS
+
+        model = self._model(np.zeros((), dtype=np.float32))
+        feeds = {"logits": np.full((1, 4), -np.inf, dtype=np.float32)}
+        guarded = self._session(model).run(None, feeds)[0]
+        unguarded = self._session(self._rewrite(model)).run(None, feeds)[0]
+        assert np.isnan(unguarded).all()
+        assert np.isfinite(guarded).all()
+        for name, config in MODEL_BUILD_CONFIGS.items():
+            result = SurgeryPipe().process(model, SurgeryPipe.build_config(**config.optim))
+            np.testing.assert_array_equal(
+                self._session(result).run(None, feeds)[0], guarded, err_msg=name
+            )
 
     def test_preserves_unrelated_sparse_initializer_metadata(self) -> None:
         model = self._model(np.zeros((), dtype=np.float32))

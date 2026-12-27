@@ -27,13 +27,12 @@ CLAMP_CONSTANT_VALUES = BoolCapability(
     default=False,
 )
 
-# Remove Softmax -> IsNaN -> Where NaN guard patterns in attention.
-# These guards are dead code when clamp_constant_values replaces -inf
-# with a finite value (Softmax never produces NaN).
+# Callers must guarantee finite Softmax outputs for every supported input.
+# Clamping constants leaves runtime masks and activations unconstrained.
 REMOVE_ISNAN_IN_ATTENTION_MASK = BoolCapability(
     name="remove-isnan-in-attention-mask",
     ort_name=None,  # Custom implementation, not ORT optimizer
-    description="Remove attention NaN guards when Softmax outputs are known to be finite",
+    description="Remove attention NaN guards only if you can guarantee finite Softmax outputs",
     category=CapabilityCategory.SURGERY,
     default=False,
 )

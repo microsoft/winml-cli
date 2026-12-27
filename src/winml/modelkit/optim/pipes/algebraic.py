@@ -327,7 +327,8 @@ def _static_shape(index: _GraphIndex, name: str) -> tuple[int, ...] | None:
     return cast("tuple[int, ...]", shape)
 
 
-def _shape_broadcasts_to(shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
+def _shape_broadcasts_to(shape: tuple[int, ...], target_shape: tuple[int | None, ...]) -> bool:
+    """Only singleton dimensions are safe against an unknown target dimension."""
     if len(shape) > len(target_shape):
         return False
     padded_shape = (1,) * (len(target_shape) - len(shape)) + shape

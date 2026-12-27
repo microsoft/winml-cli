@@ -57,9 +57,8 @@ class SurgeryPipeConfig(PipeConfig):
         clamp_constant_values: Whether to clamp extreme float constants
         clamp_min: Minimum value for constant clamping (default: -1e3)
         clamp_max: Maximum value for constant clamping (default: 1e3)
-        fix_nan_attention_mask: Replace -inf attention mask with finite value
-            and remove Softmax->IsNaN->Where NaN guard patterns
-        mask_value: Replacement value for -inf (default: -1e3)
+        remove_isnan_in_attention_mask: Remove zero-fill NaN guards only when
+            the caller guarantees finite Softmax outputs for all supported inputs.
         untie_constant_batched_matmul: Make a batched MatMul's constant operand
             runtime-valued so OpenVINO GPU can select a gemm implementation
         verbose: Enable verbose logging
@@ -102,7 +101,7 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
                 - clamp_constant_values: Enable/disable constant clamping
                 - clamp_min: Minimum value for clamping (default: -1e3)
                 - clamp_max: Maximum value for clamping (default: 1e3)
-                - remove_isnan_in_attention_mask: Remove IsNaN guard patterns
+                - remove_isnan_in_attention_mask: Caller guarantees finite Softmax outputs
                 - verbose: Enable verbose logging
 
         Returns:
@@ -266,8 +265,8 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
         Pattern: Softmax → IsNaN → Where(isnan, 0, softmax_out)
         Remove IsNaN + guard Where, use Softmax output directly.
 
-        This opt-in rewrite assumes finite Softmax results, typically after
-        clamping the mask. Preserve guards with other observable effects.
+        Callers must guarantee finite Softmax outputs. A fully masked runtime
+        row can still produce NaNs after constant clamping.
 
         Args:
             model: ONNX model (modified in place).
@@ -302,12 +301,12 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
             fill = algebraic._constant_array(index, guard_where.input[1])
             if fill is None or np.any(fill):
                 continue
-            if fill.ndim:
-                shape = algebraic._static_shape(index, softmax_out) or algebraic._static_shape(
-                    index, producer.input[0]
-                )
-                if shape is None or not algebraic._shape_broadcasts_to(fill.shape, shape):
-                    continue
+            # Softmax preserves shape. Either side may carry symbolic dimensions.
+            if fill.ndim and not any(
+                shape is not None and algebraic._shape_broadcasts_to(fill.shape, shape)
+                for shape in (index.shapes.get(softmax_out), index.shapes.get(producer.input[0]))
+            ):
+                continue
 
             # Rewiring top-level inputs cannot preserve graph outputs or implicit captures.
             guard_out = guard_where.output[0]
