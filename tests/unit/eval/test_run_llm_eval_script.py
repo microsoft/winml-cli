@@ -537,13 +537,20 @@ class TestProcessLifecycle:
         with pytest.raises(ValueError, match="Out of range float values"):
             runner._write_json(tmp_path / "result.json", {"value": float("nan")})
 
-    def test_timeout_kills_descendant_holding_output_pipe(self, runner) -> None:
-        child_code = "import threading; threading.Event().wait(60)"
+    @pytest.mark.parametrize("job_failure", [False, True] if sys.platform == "win32" else [False])
+    def test_timeout_kills_descendant_holding_output_pipe(
+        self, runner, monkeypatch, job_failure
+    ) -> None:
+        child_code = "import threading; threading.Event().wait(15)"
         parent_code = (
             f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child_code!r}])"
         )
         started = time.perf_counter()
 
+        if job_failure:
+            monkeypatch.setattr(
+                runner._ProcessTreeGuard, "terminate", MagicMock(side_effect=OSError)
+            )
         result = runner._run_process([sys.executable, "-c", parent_code], timeout=1)
 
         assert result.timed_out is True

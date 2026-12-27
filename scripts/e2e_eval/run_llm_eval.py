@@ -283,6 +283,10 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
         except OSError:
             if process.poll() is None:
                 _kill_process_tree(process.pid)
+            else:
+                # With the root gone, only the kill-on-close job can stop
+                # descendants holding the pipes open. Close it before draining.
+                tree.close()
 
     timed_out = False
     try:
