@@ -73,7 +73,14 @@ class ImageDataset(BaseTaskDataset):
         # Streaming only helps when capped by max_samples; otherwise we'd
         # iterate the full remote stream into memory, which is worse than a
         # bulk download.
-        streaming = self._config.get("streaming", False) and self._max_samples is not None
+        # Hugging Face streaming accepts split names, but not slices or unions.
+        split = self._data_split or ""
+        streaming = (
+            self._config.get("streaming", False)
+            and self._max_samples is not None
+            and "[" not in split
+            and "+" not in split
+        )
         logger.info(f"Loading dataset: {self._dataset_name} with split: {self._data_split}")
         try:
             dataset = load_dataset(
