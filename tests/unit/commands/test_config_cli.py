@@ -384,25 +384,6 @@ class TestConfigCliInterface:
             f"got exit_code={result.exit_code}: {result.output}"
         )
 
-    def test_composite_model_rejects_module_selection(
-        self, runner: CliRunner, tmp_path: Path, mock_generate_config: MagicMock
-    ) -> None:
-        """A module request must never silently generate whole component configs."""
-        from winml.modelkit.commands.config import config
-
-        output = tmp_path / "out" / "config.json"
-        with patch(
-            "winml.modelkit.commands.config._resolve_composite_model_components",
-            return_value={"part_a": "feature-extraction", "part_b": "text-generation"},
-        ):
-            result = runner.invoke(config, ["-m", "test", "--module", "Block", "-o", str(output)])
-
-        assert result.exit_code == 2, result.output
-        assert "--module" in result.output
-        assert "composite" in result.output
-        mock_generate_config.assert_not_called()
-        assert not output.parent.exists()
-
     def test_output_to_file(
         self,
         runner: CliRunner,
@@ -1208,14 +1189,19 @@ class TestConfigExportControls:
         # Rejected up front, before any config generation.
         mock_generate.assert_not_called()
 
-    def test_composite_model_rejects_export_overrides(
-        self, runner: CliRunner, tmp_path: Path
+    @pytest.mark.parametrize("flag", ["--dynamic-axes", "--module"])
+    def test_composite_model_rejects_single_graph_options(
+        self, runner: CliRunner, tmp_path: Path, flag: str
     ) -> None:
-        """Composite models reject export overrides instead of fanning them out."""
+        """Reject single-graph options before generating any component configs."""
         from winml.modelkit.commands.config import config
 
-        dynamic_axes = tmp_path / "dynamic_axes.json"
-        dynamic_axes.write_text(json.dumps({"input_ids": {"0": "batch"}}))
+        output = tmp_path / "out" / "config.json"
+        value = "Block"
+        if flag == "--dynamic-axes":
+            dynamic_axes = tmp_path / "dynamic_axes.json"
+            dynamic_axes.write_text(json.dumps({"input_ids": {"0": "batch"}}))
+            value = str(dynamic_axes)
 
         with (
             patch(
@@ -1226,13 +1212,13 @@ class TestConfigExportControls:
                 "winml.modelkit.commands.config._generate_pipeline_configs",
             ) as mock_pipeline,
         ):
-            result = runner.invoke(
-                config, ["-m", "some/seq2seq", "--dynamic-axes", str(dynamic_axes)]
-            )
+            result = runner.invoke(config, ["-m", "some/seq2seq", flag, value, "-o", str(output)])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2, result.output
+        assert flag in result.output
         assert "composite" in result.output
         mock_pipeline.assert_not_called()
+        assert not output.parent.exists()
 
     def test_composite_rejection_precedes_json_validation(
         self, runner: CliRunner, tmp_path: Path
