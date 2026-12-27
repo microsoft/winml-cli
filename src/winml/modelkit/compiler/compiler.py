@@ -258,7 +258,7 @@ def compile_multiple_onnx(
               ``*_ctx.onnx``) or a **directory** (``<stem>_ctx.onnx`` is written into
               it); ``None`` writes next to the input.
             * With **multiple** models it **must be a directory** — each model is
-              written as ``<stem>_ctx.onnx`` there, with same-named inputs disambiguated
+              written as ``<stem>_ctx.onnx`` there, with output collisions disambiguated
               by an integer suffix on the later one(s) (with a warning), e.g.
               ``model_ctx.onnx`` then ``model_1_ctx.onnx``.
         config: Compilation configuration. ``None`` skips compilation (passthrough).
@@ -281,27 +281,29 @@ def compile_multiple_onnx(
     # the InferenceSession backend), surfaced via CompileContext.use_inference_session.
     compiler = Compiler(n_total_models=len(paths))
     # Compiled in order so the shared context accumulates and the last model flushes it.
-    # When writing into a directory, outputs are keyed by filename stem, so disambiguate
-    # same-named inputs by suffixing the later one(s) instead of overwriting.
     results: list[CompileResult] = []
-    seen_stems: dict[str, int] = {}
+    # Reserve every input before choosing directory outputs, including later models.
+    output_dir = None if out_is_file else out
+    next_suffix = {p.resolve(): 1 for p in paths} if output_dir is not None else {}
     for p in paths:
-        count = seen_stems.get(p.stem, 0)
-        seen_stems[p.stem] = count + 1
-        out_stem = p.stem if count == 0 else f"{p.stem}_{count}"
-        if count > 0:
-            logger.warning(
-                "Input model name %r repeats; writing its compiled output as "
-                "'%s_ctx.onnx' to avoid overwriting the earlier one.",
-                p.name,
-                out_stem,
-            )
-        if out is None:
-            resolved = None
-        elif out_is_file:
-            # Single-model file path: write exactly there.
-            resolved = out
-        else:
-            resolved = out / f"{out_stem}_ctx.onnx"
+        resolved = out
+        if output_dir is not None:
+            resolved = output_dir / f"{p.stem}_ctx.onnx"
+            base = resolved.resolve()
+            candidate = base
+            if base in next_suffix:
+                suffix = next_suffix[base]
+                while candidate in next_suffix:
+                    resolved = output_dir / f"{p.stem}_{suffix}_ctx.onnx"
+                    candidate = resolved.resolve()
+                    suffix += 1
+                next_suffix[base] = suffix
+                logger.warning(
+                    "Output name %r repeats an input or earlier output. Writing %r as %r.",
+                    base.name,
+                    p.name,
+                    resolved.name,
+                )
+            next_suffix[candidate] = 1
         results.append(compiler.compile(model_path=p, output_path=resolved, config=config))
     return results
