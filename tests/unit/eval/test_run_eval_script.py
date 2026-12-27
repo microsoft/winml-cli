@@ -923,11 +923,21 @@ class TestRunSubprocessTimeouts:
         assert result["timeout"] is expired
 
     @pytest.mark.parametrize(
-        "publish_at,watchdog,idle_observed",
-        [(0.56, 0.4, True), (None, 0.4, True), (None, 5.0, True), (None, 5.0, False)],
+        "publish_at,watchdog,previous,marker",
+        [
+            (0.56, 0.4, "idle", None),
+            (0.68, 5.0, "idle", 0.49),
+            (0.68, 5.0, None, 0.49),
+            (None, 0.4, "idle", None),
+            (None, 5.0, "idle", None),
+            (None, 5.0, None, None),
+            (None, 5.0, "idle", 0.20),  # Marker survived a previous publication.
+            (None, 5.0, "idle", 0.51),  # Scan completed after the execution deadline.
+            (None, 5.0, "late", None),  # A late snapshot precedes another blocked scan.
+        ],
     )
     def test_deadline_waits_for_in_flight_observation(
-        self, run_eval, publish_at, watchdog, idle_observed
+        self, run_eval, publish_at, watchdog, previous, marker
     ):
         now = 0.0
         child = MagicMock(pid=123, returncode=0)
@@ -948,12 +958,16 @@ class TestRunSubprocessTimeouts:
                 nonlocal now
                 now += delay
                 assert now < 0.75, "The wait for a stalled monitor must be bounded"
+                if marker is not None and now >= marker:
+                    scanning.write_text(str(marker), encoding="ascii")
                 if publish_at is not None and now >= publish_at:
                     write(0.49, True)
                     scanning.unlink(missing_ok=True)
 
-            if idle_observed:
+            if previous == "idle":
                 write(0.25, False)
+            elif previous == "late":
+                write(0.51, True)
             clock.sleep = publish_pending
             return monitor
 
@@ -961,7 +975,7 @@ class TestRunSubprocessTimeouts:
             nonlocal now
             if child.kill.called:
                 return -1
-            now += timeout
+            now = 0.55 if previous == "late" and now == 0 else now + timeout
             if now >= 0.8:
                 return 0
             raise run_eval.subprocess.TimeoutExpired("controlled-child", timeout)
@@ -970,6 +984,7 @@ class TestRunSubprocessTimeouts:
         with (
             patch.object(run_eval, "time", clock),
             patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", watchdog),
+            patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 0.5),
             self._controlled_child(run_eval, return_value=child),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
         ):
@@ -1032,7 +1047,9 @@ class TestRunSubprocessTimeouts:
                     return -1
                 if now == 0:
                     now = first_read
-                    if case in {"stall during read", "timely progress"}:
+                    if case == "stall during read":
+                        scanning.write_text(str(0.5), encoding="ascii")
+                    elif case == "timely progress":
                         scanning.touch()
                 elif timeout:
                     now = finish
@@ -1059,7 +1076,13 @@ class TestRunSubprocessTimeouts:
         assert result["timeout"] is expected_timeout
         assert result["hf_download_stalled"] is expected_stall
 
-    def test_resumed_deadline_waits_for_second_download_publication(self, run_eval):
+    @pytest.mark.parametrize(
+        "observed_at,publish_at",
+        [(1.9, 2.11), (1.9, 2.3), (2.0, 2.3), (2.05, 2.3)],
+    )
+    def test_resumed_deadline_waits_for_second_download_publication(
+        self, run_eval, observed_at, publish_at
+    ):
         now = 0.0
         child = MagicMock(pid=123, returncode=0)
         child.poll.side_effect = lambda: 0 if child.kill.called or now >= 2.5 else None
@@ -1087,7 +1110,9 @@ class TestRunSubprocessTimeouts:
             def publish(delay):
                 nonlocal now
                 now += delay
-                write(1.9, True, [[0.5, 1.0]])
+                if now < publish_at:
+                    return
+                write(observed_at, True, [[0.5, 1.0]])
                 scanning.unlink()
 
             def wait(timeout):
@@ -1100,7 +1125,7 @@ class TestRunSubprocessTimeouts:
                 elif now == 0.5:
                     now = 2.1
                     write(1.0, False, [[0.5, 1.0]])
-                    scanning.touch()
+                    scanning.write_text(str(observed_at), encoding="ascii")
                 elif timeout:
                     now = 2.5
                     return 0
@@ -1112,14 +1137,18 @@ class TestRunSubprocessTimeouts:
 
         with (
             patch.object(run_eval, "time", clock),
+            patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 1.0),
             self._controlled_child(run_eval, return_value=child),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
         ):
             result = run_eval._run_subprocess(["controlled-child"], timeout=1)
 
-        assert result["exit_code"] == 0
-        assert not result["timeout"]
-        child.kill.assert_not_called()
+        # The first completion at 1.0 resets the execution deadline to 2.0.
+        timely = observed_at <= 2.0
+        assert result["exit_code"] == (0 if timely else -1)
+        assert result["timeout"] is not timely
+        if not timely:
+            assert now < publish_at
 
     @pytest.mark.parametrize(
         "budget,finish,active,stalled",
@@ -1322,8 +1351,16 @@ class TestRunSubprocessTimeouts:
         assert result["exit_code"] == 0
         assert result["timeout"] is False
 
-    def test_late_exit_still_terminates_descendant_after_root_is_reaped(self, run_eval, tmp_path):
+    @pytest.mark.parametrize("job_failure", [False, True] if sys.platform == "win32" else [False])
+    def test_late_exit_still_terminates_descendant_after_root_is_reaped(
+        self, run_eval, tmp_path, monkeypatch, job_failure
+    ):
         import psutil
+
+        if job_failure:
+            monkeypatch.setattr(
+                run_eval._ProcessTreeGuard, "terminate", MagicMock(side_effect=OSError)
+            )
 
         marker = tmp_path / "worker.pid"
         script = "\n".join(
@@ -1732,6 +1769,9 @@ class TestRunSubprocessTimeouts:
         def replace_when_unlocked(source, target):
             attempts.append(source)
             if len(attempts) == 1:
+                # Delayed publication must leave evidence of the first active scan.
+                marker = progress_path.with_suffix(".scanning").read_text(encoding="ascii")
+                assert marker == str(json.loads(source.read_text())["active_since"])
                 raise PermissionError("state file is being read")
             return original_replace(source, target)
 

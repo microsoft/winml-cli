@@ -843,6 +843,11 @@ def _monitor_hf_downloads(
         previous_progress = tracker.last_progress
         active = tracker.poll(time.perf_counter())
         observed_at = time.perf_counter()
+        if active and active_since is None:
+            # Keep evidence of a timely start while the snapshot awaits publication.
+            # A blocked first scan leaves the marker empty.
+            with contextlib.suppress(OSError):
+                scanning.write_text(str(observed_at), encoding="ascii")
         # A slow scan cannot prove inactivity when the file grew or was
         # finalized. Once an unchanged active file confirms a stall, retain it.
         if (
@@ -879,15 +884,26 @@ def _monitor_hf_downloads(
         time.sleep(_SUBPROCESS_POLL_INTERVAL)
 
 
+@dataclass
+class _DownloadReplay:
+    deadline: float
+    consumed_until: float
+    resets: int = 0
+    stalled: bool = False
+
+
 def _read_download_progress(
     progress_path: Path,
     completion: _ChildExit,
     *,
     now: float,
     finished: bool,
-    deadline: float,
+    execution_deadline: float,
+    timeout: float,
+    consumed_until: float,
     last_observation: float,
-) -> tuple[dict | None, float, bool]:
+    active_progress: float | None,
+) -> tuple[dict | None, float, bool, _DownloadReplay]:
     """Reconcile monitor publication and child exit before a terminal decision."""
 
     def read() -> dict | None:
@@ -895,35 +911,62 @@ def _read_download_progress(
             return json.loads(progress_path.read_text(encoding="utf-8"))
         return None
 
+    def replay(snapshot: dict | None, now: float) -> _DownloadReplay:
+        # Preview the reset deadline before waiting for a later publication.
+        # Only the final replay is acknowledged and reported by the caller.
+        state = _DownloadReplay(execution_deadline, consumed_until)
+        if snapshot is None:
+            return state
+        stalled_at = snapshot.get("stalled_at")
+        for began, ended in snapshot.get("completed", []):
+            if ended <= state.consumed_until:
+                continue
+            if began > min(now, state.deadline):
+                break
+            if stalled_at is not None and began <= stalled_at <= min(ended, now):
+                state.stalled = True
+                break
+            state.deadline = ended + timeout
+            state.consumed_until = ended
+            state.resets += 1
+        return state
+
     snapshot = read()
     if snapshot is not None:
         last_observation = snapshot["observed_at"]
         if not finished and last_observation > now:
             now, finished = completion.wait(timeout=0)
-        if snapshot["active"]:
-            deadline = min(deadline, snapshot["last_progress"] + _HF_DOWNLOAD_STALL_TIMEOUT)
-    if finished or now >= deadline:
+    state = replay(snapshot, now)
+    if snapshot is not None:
+        was_active = snapshot["active"] and snapshot.get("active_since", last_observation) <= min(
+            now, state.deadline
+        )
+        active_progress = snapshot["last_progress"] if was_active else None
+    stall_due = active_progress is not None and now >= active_progress + _HF_DOWNLOAD_STALL_TIMEOUT
+    if finished or now >= state.deadline or stall_due:
         wait_until = last_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
-        # Allow an on-time observation to reach disk without granting an idle
-        # scan the whole watchdog. A missing snapshot may still contain a
-        # confirmed stall if enough time has passed since the last observation.
-        if snapshot is not None:
-            idle = not snapshot["active"]
-        else:
-            idle = now - last_observation < _HF_DOWNLOAD_STALL_TIMEOUT
-        if idle:
-            wait_until = min(wait_until, time.perf_counter() + _HF_DOWNLOAD_PUBLICATION_GRACE)
+        grace_until = time.perf_counter() + _HF_DOWNLOAD_PUBLICATION_GRACE
         scanning = progress_path.with_suffix(".scanning")
         while scanning.exists():
-            remaining = wait_until - time.perf_counter()
+            current = time.perf_counter()
+            remaining = wait_until - current
             if remaining <= 0:
                 break
+            if active_progress is None and current >= grace_until:
+                # A failed unlink may leave a marker from an already published scan.
+                with contextlib.suppress(OSError, ValueError):
+                    observed = float(scanning.read_text(encoding="ascii"))
+                    if last_observation < observed <= min(now, state.deadline):
+                        active_progress = observed
+                if active_progress is None:
+                    break
             time.sleep(min(0.01, remaining))
         # A stalled interval or the child itself can finish during publication.
         snapshot = read() or snapshot
         if not finished:
             now, finished = completion.wait(timeout=0)
-    return snapshot, now, finished
+        state = replay(snapshot, now)
+    return snapshot, now, finished, state
 
 
 def _acknowledge_downloads(progress_path: Path, consumed_until: float) -> None:
@@ -1235,40 +1278,25 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     download_active = download_was_active and not download_monitor_stalled
                     resumed_at = None
                     if not download_monitor_stalled:
-                        # Replaying a completed download can resume execution while
-                        # the next scan is still in flight. The original deadline
-                        # is a lower bound on every reset execution deadline.
-                        deadline = execution_deadline
-                        if download_was_active:
-                            deadline = min(
-                                deadline, last_download_progress + _HF_DOWNLOAD_STALL_TIMEOUT
-                            )
-                        snapshot, now, finished = _read_download_progress(
+                        snapshot, now, finished, replay = _read_download_progress(
                             progress_path,
                             completion,
                             now=now,
                             finished=finished,
-                            deadline=deadline,
+                            execution_deadline=execution_deadline,
+                            timeout=timeout,
+                            consumed_until=consumed_until,
                             last_observation=last_download_observation,
+                            active_progress=last_download_progress if download_was_active else None,
                         )
                         if snapshot is not None:
                             last_download_observation = snapshot["observed_at"]
                             last_download_progress = snapshot["last_progress"]
                             stalled_at = snapshot.get("stalled_at")
-                            # An entire download can fit between two reads. Replay each
-                            # eligible completion once, using its actual end as the reset.
-                            for began, ended in snapshot.get("completed", []):
-                                if ended <= consumed_until:
-                                    continue
-                                if began > min(now, execution_deadline):
-                                    break
-                                if stalled_at is not None and began <= stalled_at <= min(
-                                    ended, now
-                                ):
-                                    hf_download_stalled = True
-                                    break
-                                execution_deadline = ended + timeout
-                                consumed_until = ended
+                            execution_deadline = replay.deadline
+                            consumed_until = replay.consumed_until
+                            hf_download_stalled = replay.stalled
+                            for _ in range(replay.resets):
                                 download_was_active = False
                                 report(
                                     "execution_resumed", f"execution budget reset to {timeout:g}s"
@@ -1398,7 +1426,11 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                     use_fallback = True
                     report("cleanup_fallback", "process group termination failed", error=str(exc))
                 finally:
-                    tree.close()
+                    # Once the root exits, a process walk can no longer find its workers.
+                    try:
+                        tree.close(kill_on_close=use_fallback)
+                    except OSError as exc:
+                        report("cleanup_fallback", "could not arm job cleanup", error=str(exc))
             report("cleanup_starting", "reaping subprocess and download monitor")
             if proc is not None:
                 if proc.poll() is None:

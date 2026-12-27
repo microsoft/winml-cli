@@ -149,7 +149,7 @@ class _ProcessTreeGuard:
             self._job = self._create_windows_job(process, kill_on_close)
 
     @staticmethod
-    def _create_windows_job(process: subprocess.Popen, kill_on_close: bool) -> int:
+    def _enable_kill_on_close(job: int) -> None:
         import ctypes
         import ctypes.wintypes as wintypes
 
@@ -189,29 +189,36 @@ class _ProcessTreeGuard:
                 ("PeakJobMemoryUsed", ctypes.c_size_t),
             ]
 
+        info = _ExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel32.SetInformationJobObject(
+            wintypes.HANDLE(job), 9, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    @staticmethod
+    def _create_windows_job(process: subprocess.Popen, kill_on_close: bool) -> int:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CreateJobObjectW.restype = wintypes.HANDLE
         job = kernel32.CreateJobObjectW(None, None)
         if not job:
             raise ctypes.WinError(ctypes.get_last_error())
-
-        info = _ExtendedLimitInformation()
-        info.BasicLimitInformation.LimitFlags = (
-            0x00002000 if kill_on_close else 0
-        )  # KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            error = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            raise ctypes.WinError(error)
-        process_handle = wintypes.HANDLE(process._handle)
-        if not kernel32.AssignProcessToJobObject(job, process_handle):
-            error = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            raise ctypes.WinError(error)
-        status = ctypes.WinDLL("ntdll").NtResumeProcess(process_handle)
-        if status != 0:
-            kernel32.CloseHandle(job)
-            raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}")
+        try:
+            if kill_on_close:
+                _ProcessTreeGuard._enable_kill_on_close(job)
+            process_handle = wintypes.HANDLE(process._handle)
+            if not kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), process_handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            status = ctypes.WinDLL("ntdll").NtResumeProcess(process_handle)
+            if status != 0:
+                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}")
+        except BaseException:
+            kernel32.CloseHandle(wintypes.HANDLE(job))
+            raise
         return int(job)
 
     def terminate(self) -> None:
@@ -231,14 +238,18 @@ class _ProcessTreeGuard:
             return
         _kill_process_tree(self._process.pid)
 
-    def close(self) -> None:
+    def close(self, *, kill_on_close: bool = False) -> None:
         if self._job is None:
             return
         import ctypes
         import ctypes.wintypes as wintypes
 
-        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(wintypes.HANDLE(self._job))
-        self._job = None
+        try:
+            if kill_on_close:
+                self._enable_kill_on_close(self._job)
+        finally:
+            ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(wintypes.HANDLE(self._job))
+            self._job = None
 
 
 def _timeout_output(value: str | bytes | None) -> str:
@@ -283,10 +294,9 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
         except OSError:
             if process.poll() is None:
                 _kill_process_tree(process.pid)
-            else:
-                # With the root gone, only the kill-on-close job can stop
-                # descendants holding the pipes open. Close it before draining.
-                tree.close()
+        finally:
+            # A process walk can miss workers holding the pipes even with a live root.
+            tree.close()
 
     timed_out = False
     try:
@@ -314,7 +324,7 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=5)
         raise
-    finally:
+    else:
         tree.close()
 
     return ProcessResult(
