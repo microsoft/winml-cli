@@ -47,7 +47,7 @@ import hashlib
 import inspect
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, overload
 
@@ -63,7 +63,7 @@ from ..loader.config import WinMLLoaderConfig, resolve_loader_config
 from ..optim.config import WinMLOptimizationConfig
 from ..quant.config import WinMLQuantizationConfig
 from ..utils.config_utils import merge_config
-from ..utils.constants import normalize_ep_name
+from ..utils.constants import EP_SUPPORTED_DEVICES, normalize_ep_name
 
 
 # NOTE: WinMLEvaluationConfig is imported lazily to avoid pulling
@@ -79,7 +79,8 @@ if TYPE_CHECKING:
     from torch import nn
 
     from ..eval.config import WinMLEvaluationConfig  # noqa: TC004
-    from ..utils.constants import EPNameOrAlias, RuntimeBackend
+    from ..utils.constants import EPAlias, EPNameOrAlias, RuntimeBackend
+    from .precision import PrecisionPolicy
 
 ExportPolicyTargetRequest = tuple[str | None, str | None]
 
@@ -351,7 +352,6 @@ def _resolve_policy_target(device: str, ep: str | None) -> tuple[str, str | None
         WinMLEPRegistry,
         auto_detect_device,
     )
-    from ..utils.constants import EP_SUPPORTED_DEVICES
 
     detected_device = auto_detect_device()
     if detected_device == "auto":
@@ -528,14 +528,30 @@ def resolve_quant_compile_config(
         policy does not require that stage (e.g., CPU with fp32).
     """
     from ..sysinfo.hardware import get_available_devices
-    from .precision import (
-        extract_weight_bits,
-        is_weight_only_precision,
-        resolve_precision,
+
+    return _resolve_quant_compile_config(
+        device=device,
+        precision=precision,
+        ep=ep,
+        task=task,
+        backend=backend,
+        available_devices=get_available_devices(),
     )
 
+
+def _resolve_quant_compile_config(
+    *,
+    device: str,
+    precision: str,
+    ep: str | None,
+    task: str | None,
+    backend: RuntimeBackend | None,
+    available_devices: list[str],
+) -> tuple[WinMLQuantizationConfig | None, WinMLCompileConfig | None]:
+    """Use the same hardware snapshot for the initial and saved targets."""
+    from .precision import resolve_precision
+
     requested_device = device.lower()
-    available_devices = get_available_devices()
     resolved_device, resolved_ep = _resolve_policy_target(device, ep)
     logger.info(
         "Device resolved: %s (available: %s)",
@@ -555,31 +571,27 @@ def resolve_quant_compile_config(
     if policy.device == "auto":
         return None, None
 
-    # Quant config (weight_type and activation_type are always both-None or both-set)
-    quant_config: WinMLQuantizationConfig | None = None
-    if policy.skip_quantization:
-        # Same operation --no-quant performs: no quantization stage at all.
-        quant_config = None
-    elif policy.weight_type is not None and policy.activation_type is not None:
-        quant_config = WinMLQuantizationConfig()
-        quant_config.weight_type = policy.weight_type
-        quant_config.activation_type = policy.activation_type
-    elif policy.precision == "fp16":
-        # Pure FP16: no QDQ quantization, only FP16 conversion
-        quant_config = WinMLQuantizationConfig(mode="fp16")
-    elif is_weight_only_precision(policy.precision):
-        # Weight-only (RTN): derive rtn_bits from precision
-        quant_config = WinMLQuantizationConfig(
-            mode="rtn",
-            rtn_bits=extract_weight_bits(policy.precision),
-        )
-
-    # Compile config
     compile_config = WinMLCompileConfig.for_provider(
         cast("EPNameOrAlias | None", policy.compile_provider), device=policy.device
     )
+    return _quant_config_for_policy(policy), compile_config
 
-    return quant_config, compile_config
+
+def _quant_config_for_policy(policy: PrecisionPolicy) -> WinMLQuantizationConfig | None:
+    """Build the quantization stage independently of provider discovery and compilation."""
+    from .precision import extract_weight_bits, is_weight_only_precision
+
+    if policy.skip_quantization:
+        return None
+    if policy.weight_type is not None and policy.activation_type is not None:
+        return WinMLQuantizationConfig(
+            weight_type=policy.weight_type, activation_type=policy.activation_type
+        )
+    if policy.precision == "fp16":
+        return WinMLQuantizationConfig(mode="fp16")
+    if is_weight_only_precision(policy.precision):
+        return WinMLQuantizationConfig(mode="rtn", rtn_bits=extract_weight_bits(policy.precision))
+    return None
 
 
 # =============================================================================
@@ -599,6 +611,15 @@ def _apply_cgc_config(
         config.compile = None
     if backend == "cgc" and config.convert is None:
         config.convert = WinMLExportConfig(target="cgir")
+
+
+def _compile_target(config: WinMLCompileConfig | None) -> tuple[str | None, str]:
+    """A resolved binding takes precedence over the flat provider and device."""
+    if config is None:
+        return None, "auto"
+    if config.ep_device is not None:
+        return normalize_ep_name(config.ep_device.ep), config.ep_device.device
+    return normalize_ep_name(config.ep_config.provider), config.ep_config.device
 
 
 def generate_onnx_build_config(
@@ -655,6 +676,7 @@ def generate_onnx_build_config(
     # Priority: compiled > quantized > raw (default)
     compiled = is_compiled_onnx(onnx_path_resolved)
     quantized = False
+    available_devices: list[str] = []
     if compiled:
         # Skip all stages — quant=None, compile=None
         config.quant = None
@@ -662,7 +684,11 @@ def generate_onnx_build_config(
         logger.info("Compiled model (EPContext) detected")
     else:
         # Resolve quant + compile from device/precision policy
-        resolved_quant, resolved_compile = resolve_quant_compile_config(
+        from ..sysinfo.hardware import get_available_devices
+
+        available_devices = get_available_devices()
+        resolved_quant, resolved_compile = _resolve_quant_compile_config(
+            available_devices=available_devices,
             device=device,
             precision=precision,
             ep=ep,
@@ -701,27 +727,58 @@ def generate_onnx_build_config(
                 ):
                     fallback_device = device.lower()
             if "compile" in override:
+                original_target = _compile_target(config.compile)
                 config = _merge_compile_override(
                     config,
                     override.pop("compile"),
                     preserve_target=preserve_target,
                     fallback_device=fallback_device,
+                    bind_auto_device=True,
                 )
-                if fallback_device is not None and config.compile is not None:
-                    # The original policy had no EP. Check the saved provider's
-                    # quantization policy before applying any sparse tuning.
+                provider, target_device = _compile_target(config.compile)
+                binding = config.compile.ep_device if config.compile else None
+                update_quant = (
+                    not compiled
+                    and not quantized
+                    and precision.lower() == "auto"
+                    and (provider, target_device) != original_target
+                )
+                # A saved binding bypasses device resolution in the compiler. Resolve
+                # it even for fixed precision and already quantized models. Flat
+                # targets can still resolve on the destination host at compile time.
+                if provider in EP_SUPPORTED_DEVICES and (
+                    update_quant or (binding is not None and target_device == "auto")
+                ):
                     from .precision import resolve_precision
 
+                    # With no compatible local hardware use the offline EP default.
+                    compatible = not set(available_devices).isdisjoint(
+                        EP_SUPPORTED_DEVICES[provider]
+                    )
                     policy = resolve_precision(
-                        device=fallback_device,
-                        ep=config.compile.ep_config.provider,
+                        device=target_device,
+                        ep=provider,
                         precision=precision,
+                        available_devices=available_devices if compatible else None,
                         task=task,
                         backend=backend,
                     )
-                    if policy.skip_quantization:
-                        config.quant = None
+                    target_device = policy.device
+                    if update_quant:
+                        config.quant = _quant_config_for_policy(policy)
+                if config.compile is not None and binding is not None:
+                    config.compile.ep_device = replace(binding, device=target_device)
+                    settings = config.compile.ep_config
+                    settings.provider = cast("EPAlias", binding.ep)
+                    settings.device = target_device
+                    if "device_type" in settings.provider_options:
+                        settings.provider_options = {
+                            **settings.provider_options,
+                            "device_type": target_device.upper(),
+                        }
             if explicit_targets is not None:
+                if quantized:
+                    override.pop("skip_optimize", None)
                 precision_fields = {"mode", "weight_type", "activation_type", "rtn_bits"}
                 # Tuning alone cannot enable a stage skipped by the target policy.
                 tuning_only = isinstance(quant_override, dict) and precision_fields.isdisjoint(
@@ -738,16 +795,13 @@ def generate_onnx_build_config(
                         override["quant"].pop(key, None)
         config = merge_config(config, override)
         if config.compile is not None:
-            # A resolved binding takes precedence over flat fields. QAIRT only
-            # targets QNN HTP, including when the device was auto-detected.
-            binding = config.compile.ep_device
+            # QAIRT only targets QNN HTP, including when the device was auto-detected.
+            provider, target_device = _compile_target(config.compile)
             settings = config.compile.ep_config
-            provider = binding.ep if binding else settings.provider
-            target_device = binding.device if binding else settings.device
             if explicit_targets is not None and not provider:
                 # Tuning cannot create a compiler on a target without one.
                 config.compile = None
-            elif normalize_ep_name(provider) != "QNNExecutionProvider" or target_device != "npu":
+            elif provider != "QNNExecutionProvider" or target_device != "npu":
                 settings.qnn_sdk_root = None
                 if settings.compiler == "qairt":
                     settings.compiler = EPConfig.compiler
@@ -842,6 +896,7 @@ def _merge_compile_override(
     *,
     preserve_target: bool = False,
     fallback_device: str | None = None,
+    bind_auto_device: bool = False,
 ) -> WinMLBuildConfig:
     """Merge a serialized compile section through its public flat schema."""
     if override is None:
@@ -882,8 +937,6 @@ def _merge_compile_override(
         }
     if config.compile is None and fallback_device is not None:
         # A device-only request can reuse a compatible saved EP on another host.
-        from ..utils.constants import EP_SUPPORTED_DEVICES
-
         saved_ep = normalize_ep_name(
             cast("EPNameOrAlias | None", override.get("execution_provider"))
         )
@@ -896,12 +949,6 @@ def _merge_compile_override(
         config.compile = WinMLCompileConfig.for_provider(saved_ep, device=fallback_device)
         if config.compile is None:
             return config
-        # Bind an unpinned device before comparing targets so compatible options
-        # survive and an auto binding cannot override the explicit device.
-        if override.get("device") == "auto":
-            override = {**override, "device": fallback_device}
-            if target is not None:
-                override["ep_device"]["device"] = fallback_device
 
     merged = config.compile.to_dict() if config.compile is not None else {}
     binding = merged.get("ep_device") or {}
@@ -910,6 +957,15 @@ def _merge_compile_override(
     provider_changed = normalize_ep_name(
         override.get("execution_provider", provider)
     ) != normalize_ep_name(provider)
+    # Keep the resolved ONNX device when a saved target leaves it unpinned.
+    if bind_auto_device and not provider_changed and device and override.get("device") == "auto":
+        override = {**override, "device": device}
+        if target is not None:
+            override["ep_device"]["device"] = device
+        # A serialized AUTO option must not override the resolved device at session creation.
+        options = override.get("provider_options")
+        if isinstance(options, dict) and str(options.get("device_type")).lower() == "auto":
+            override["provider_options"] = {**options, "device_type": device.upper()}
     target_changed = provider_changed or override.get("device", device) != device
     if preserve_target:
         override = {**override, "execution_provider": provider, "device": device}
