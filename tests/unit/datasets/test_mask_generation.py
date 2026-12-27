@@ -18,12 +18,12 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from datasets.features import Features, Value
+from datasets.features import ClassLabel, Features, Value
 from datasets.features import Image as HFImage
 from PIL import Image as PILImage
 
+from winml.modelkit.datasets import DatasetCalibrationReader, MaskGenerationDataset
 from winml.modelkit.datasets.mask_generation import (
-    MaskGenerationDataset,
     _bbox_from_mask,
     _foreground_point,
 )
@@ -277,6 +277,43 @@ class TestCoverageFilter:
 
 
 class TestValidation:
+    @pytest.mark.parametrize("role", ["image_col", "mask_col"])
+    @pytest.mark.parametrize("feature", [Value("string"), HFImage(decode=False)])
+    def test_explicit_columns_must_decode_to_images(self, monkeypatch, role, feature):
+        source = _build_fake_ds(n_rows=1)
+        source.features["invalid"] = feature
+        with pytest.raises(ValueError, match="invalid"):
+            _make_ds(monkeypatch, source, **{role: "invalid"})
+
+    def test_scalar_mask_allows_calibration_fallback_on_first_read(self):
+        from datasets import Dataset
+
+        image = _build_fake_ds(n_rows=1)[0]["image"]
+        labels = ClassLabel(names=[image.mode])
+        source = Dataset.from_dict(
+            {"image": [image], "label": [labels.str2int(image.mode)]},
+            features=Features({"image": HFImage(), "label": labels}),
+        )
+        io_config = {
+            "input_names": ["image"],
+            "input_shapes": [list(np.asarray(image).shape)],
+            "input_types": [np.dtype("float32")],
+        }
+        with (
+            patch("winml.modelkit.datasets.mask_generation.load_dataset", return_value=source),
+            patch("winml.modelkit.onnx.get_io_config", return_value=io_config),
+        ):
+            reader = DatasetCalibrationReader(
+                "offline",
+                "mask-generation",
+                model_path="model.onnx",
+                max_samples=1,
+                mask_col="label",
+            )
+            feed = reader.get_next()
+        assert feed is not None
+        assert feed["image"].shape == np.asarray(image).shape
+
     def test_bad_prompt_mode(self, monkeypatch):
         fake = _build_fake_ds(n_rows=1)
         with pytest.raises(ValueError, match="prompt_mode"):

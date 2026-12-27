@@ -232,11 +232,19 @@ class MaskGenerationDataset(BaseTaskDataset):
                 f"Available features: {list(features)}"
             )
 
+        # Both roles must yield PIL images on the first read. Validate before
+        # returning a dataset so calibration can use its construction fallback.
+        for col in overrides:
+            if col is not None:
+                feature = features[col]
+                if not isinstance(feature, HFImage) or not feature.decode:
+                    raise ValueError(f"Configured column {col!r} must decode to an image")
+
         # Reserve explicitly mapped columns before inferring the remaining role.
         available = [
             col
             for col, feat in features.items()
-            if isinstance(feat, HFImage) and col not in overrides
+            if isinstance(feat, HFImage) and feat.decode and col not in overrides
         ]
         image_cands: list[str] = []
         mask_cands: list[str] = []
