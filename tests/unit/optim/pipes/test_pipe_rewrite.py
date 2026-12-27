@@ -423,10 +423,21 @@ class TestMatMulAddRewrite:
         return group
 
     @pytest.mark.parametrize(
-        ("width", "bias_width"), [(1, 5), (5, 1), (5, 5), ("width", 5), (1, "bias_width")]
+        ("width", "bias_width", "default_input"),
+        [
+            (1, 5, None),
+            (5, 1, None),
+            (5, 5, None),
+            ("width", 5, None),
+            (1, "bias_width", None),
+            (1, "bias_width", "bias"),
+            ("width", 5, "weight"),
+            (5, 1, "bias"),
+            (5, 5, "weight"),
+        ],
     )
     def test_matmul_add_rewrite_preserves_bias_broadcast(
-        self, width: int | str, bias_width: int | str
+        self, width: int | str, bias_width: int | str, default_input: str | None
     ) -> None:
         """Gemm can broadcast a bias into the product, but cannot expand that product."""
         import numpy as np
@@ -447,6 +458,11 @@ class TestMatMulAddRewrite:
         )
         model = oh.make_model(graph, opset_imports=[oh.make_opsetid("", 17)])
         rng = np.random.default_rng(13)
+        if default_input:
+            # Both defaults permit Gemm, but an override may expand the product.
+            default_shape = (1,) if default_input == "bias" else (4, 5)
+            default = rng.standard_normal(default_shape, dtype=np.float32)
+            model.graph.initializer.append(onnx.numpy_helper.from_array(default, default_input))
         feed = {
             "x": rng.standard_normal((2, 3, 4), dtype=np.float32),
             "weight": rng.standard_normal(

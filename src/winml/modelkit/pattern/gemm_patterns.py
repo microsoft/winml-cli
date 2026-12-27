@@ -209,6 +209,15 @@ class MatMulAddPattern(Pattern):
         if not isinstance(width, int) or width <= 0 or bias.shape[0] not in (1, width):
             return None
 
+        # An overridable initializer supplies a default shape in input_infos.
+        # Only the graph input declaration fixes the width at runtime.
+        width_inputs = {pattern_result.schema_input_to_value[name] for name in ("B", "C")}
+        for graph_input in skeleton_match_result.matcher.graph.input:
+            if graph_input.name in width_inputs:
+                dims = graph_input.type.tensor_type.shape.dim
+                if not dims or not dims[-1].HasField("dim_value"):
+                    return None
+
         return pattern_result
 
     def get_schema(self) -> PatternSchema:
