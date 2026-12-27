@@ -56,7 +56,8 @@ class _FakeStreamingDataset:
 class TestDefaultDatasetStreaming:
     @pytest.mark.parametrize("dataset_type", [ImageDataset, DepthEstimationDataset])
     @pytest.mark.parametrize(
-        ("requested", "can_stream"), [("train[:5%]", False), ("train+test", False), ("test", True)]
+        ("requested", "can_stream"),
+        [("train[:5%]", False), ("train[:2]+test", False), ("train+test", True), ("test", True)],
     )
     def test_default_dataset_respects_explicit_split(
         self, dataset_type, requested, can_stream, monkeypatch
