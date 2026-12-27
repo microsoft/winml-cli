@@ -318,8 +318,7 @@ class ModelSlotManager:
                 raise KeyError(model_id)
             if slot.refcount > 0:
                 raise RuntimeError(f"Model '{model_id}' is in use (refcount={slot.refcount})")
-            slot.engine.unload()
-            del self._slots[model_id]
+            self._evict_slot(slot)
 
     def get_engine(self, model_id: str | None = None) -> InferenceEngine | None:
         """Get engine for a model_id, or the first available engine."""
@@ -544,13 +543,20 @@ class ModelSlotManager:
             await asyncio.sleep(delay)
             async with self._lock:
                 slot = self._slots.get(model_id)
-                if slot and slot.refcount == 0:
+                # A reloaded model can reuse this ID with a different timer.
+                if slot and slot.refcount == 0 and slot.expiry_task is asyncio.current_task():
                     logger.info("ModelSlotManager: idle timeout — evicting %s", model_id)
-                    slot.engine.unload()
-                    del self._slots[model_id]
+                    self._evict_slot(slot)
         except asyncio.CancelledError:
-            # Slot was re-acquired before expiry — expected.
+            # The slot was re-acquired or removed before expiry.
             pass
+
+    def _evict_slot(self, slot: ModelSlot) -> None:
+        """Unload an idle slot and retire its timer while holding the manager lock."""
+        slot.engine.unload()
+        if slot.expiry_task is not None and slot.expiry_task is not asyncio.current_task():
+            slot.expiry_task.cancel()
+        del self._slots[slot.model_id]
 
     async def _maybe_evict(self, exclude: str) -> None:
         """Evict LRU idle slot if total memory would exceed budget."""
@@ -568,8 +574,7 @@ class ModelSlotManager:
                 "ModelSlotManager: evicting %s (LRU, memory budget exceeded)",
                 slot.model_id,
             )
-            slot.engine.unload()
-            del self._slots[slot.model_id]
+            self._evict_slot(slot)
             if sum(s.memory_mb for s in self._slots.values()) < self._budget:
                 break
 
