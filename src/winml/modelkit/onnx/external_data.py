@@ -243,9 +243,9 @@ def copy_onnx_model(
     Raises:
         ONNXSaveError: A destination overlaps a source file or the copy fails.
     """
-    src = Path(src).resolve()
+    # ONNX looks up weights relative to the supplied graph path, even for a symlink.
+    src = Path(src).absolute()
     dst = Path(dst).resolve()
-    dst.parent.mkdir(parents=True, exist_ok=True)
 
     try:
         external_files = get_external_data_files(src)
@@ -257,14 +257,23 @@ def copy_onnx_model(
     # cause an original model or external weight to be treated as a partial save.
     dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
     inputs = [src, *(src.parent / name for name in external_files)]
+    for path in inputs:
+        if not path.is_file():
+            raise ONNXSaveError(f"Copy input is not a file: {path}", path=path)
     for target in (dst, dst_data):
-        if (
-            target is not None
-            and target.exists()
-            and any(path.exists() and target.samefile(path) for path in inputs)
-        ):
+        if target is None or not target.exists():
+            continue
+        # copy2 treats a directory as a request to append the source basename.
+        if target.is_dir():
+            raise ONNXSaveError(f"Copy destination is a directory: {target}", path=target)
+        if any(target.samefile(path) for path in inputs):
             raise ONNXSaveError(f"Copy destination overlaps an input file: {target}", path=target)
+    if dst_data is not None and (
+        dst_data.resolve() == dst or (dst.exists() and dst_data.exists() and dst.samefile(dst_data))
+    ):
+        raise ONNXSaveError(f"Model and data destinations overlap: {dst}", path=dst)
 
+    dst.parent.mkdir(parents=True, exist_ok=True)
     try:
         if not external_files:
             # No external data — simple copy

@@ -188,6 +188,93 @@ class TestCopyOnnxModel:
 
         assert {path: path.read_bytes() for path in tmp_path.iterdir()} == originals
 
+    def test_copy_protects_weights_relative_to_symlink(self, tmp_path: Path) -> None:
+        src = tmp_path / "input.onnx"
+        dst = tmp_path / "out.onnx"
+        weights = tmp_path / "out.onnx.data"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=True,
+            location=weights.name,
+            size_threshold=0,
+        )
+        graphs = tmp_path / "graphs"
+        graphs.mkdir()
+        src.symlink_to(src.rename(graphs / src.name))
+        original = onnx.load(src)
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert onnx.load(src) == original
+
+    @pytest.mark.parametrize("directory", ["out.onnx", "out.onnx.data"])
+    def test_copy_rejects_directory_targets(self, tmp_path: Path, directory: str) -> None:
+        dst = tmp_path / "out.onnx"
+        src = tmp_path / directory / "model.onnx"
+        weights = src.parent / "weights" / src.name
+        weights.parent.mkdir(parents=True)
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=True,
+            location=weights.relative_to(src.parent).as_posix(),
+            size_threshold=0,
+        )
+        original = src.read_bytes()
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert src.read_bytes() == original
+        assert not (tmp_path / "out.onnx.data").is_file()
+
+    def test_copy_rejects_dangling_sidecar_link_to_graph(self, tmp_path: Path) -> None:
+        src = tmp_path / "src.onnx"
+        dst = tmp_path / "out.onnx"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=True,
+            location="weights",
+            size_threshold=0,
+        )
+        data = tmp_path / "out.onnx.data"
+        data.symlink_to(dst)
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert not dst.exists()
+        assert data.is_symlink()
+
+    @pytest.mark.parametrize("missing_weights", [True, False])
+    def test_copy_preserves_existing_outputs_on_preflight_failure(
+        self, tmp_path: Path, missing_weights: bool
+    ) -> None:
+        src = tmp_path / "input.onnx"
+        dst = tmp_path / "out.onnx"
+        data = tmp_path / "out.onnx.data"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=True,
+            location="weights",
+            size_threshold=0,
+        )
+        onnx.save(_make_small_model(), dst)
+        if missing_weights:
+            (tmp_path / "weights").rename(data)
+        else:
+            data.hardlink_to(dst)
+        original = dst.read_bytes(), data.read_bytes()
+
+        with pytest.raises(ONNXSaveError):
+            copy_onnx_model(src, dst)
+
+        assert (dst.read_bytes(), data.read_bytes()) == original
+
     def test_copy_no_external_data(self, tmp_path: Path) -> None:
         """Copy model without external data — simple file copy."""
         model = _make_small_model()
