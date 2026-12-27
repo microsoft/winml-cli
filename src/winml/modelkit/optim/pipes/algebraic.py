@@ -398,6 +398,7 @@ def _prune_stale_value_info(model: onnx.ModelProto) -> None:
     graph = model.graph
     defined = {value.name for value in graph.input if value.name}
     defined.update(initializer.name for initializer in graph.initializer)
+    defined.update(sparse.values.name for sparse in graph.sparse_initializer)
     defined.update(output for node in graph.node for output in node.output if output)
     remaining = [value for value in graph.value_info if value.name in defined]
     del graph.value_info[:]

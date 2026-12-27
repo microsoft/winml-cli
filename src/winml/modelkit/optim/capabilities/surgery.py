@@ -33,7 +33,7 @@ CLAMP_CONSTANT_VALUES = BoolCapability(
 REMOVE_ISNAN_IN_ATTENTION_MASK = BoolCapability(
     name="remove-isnan-in-attention-mask",
     ort_name=None,  # Custom implementation, not ORT optimizer
-    description="Remove Softmax->IsNaN->Where NaN guard patterns in attention",
+    description="Remove attention NaN guards when Softmax outputs are known to be finite",
     category=CapabilityCategory.SURGERY,
     default=False,
 )

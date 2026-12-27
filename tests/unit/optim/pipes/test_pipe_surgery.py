@@ -398,6 +398,18 @@ class TestRemoveIsNaNInAttentionMask:
         if not reverse and np.broadcast_shapes(logits.shape, fill.shape) == logits.shape:
             assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
 
+    def test_preserves_unrelated_sparse_initializer_metadata(self) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        values = numpy_helper.from_array(np.ones(1, dtype=np.float32), "sparse")
+        indices = numpy_helper.from_array(np.zeros(1, dtype=np.int64))
+        sparse = onnx.helper.make_sparse_tensor(values, indices, [4])
+        model.graph.sparse_initializer.append(sparse)
+        info = onnx.helper.make_sparse_tensor_value_info(values.name, values.data_type, sparse.dims)
+        model.graph.value_info.append(info)
+
+        result = self._rewrite(model)
+        assert info in result.graph.value_info
+
     def test_preserves_nonzero_fallback(self) -> None:
         model = self._model(np.ones((), dtype=np.float32))
         assert self._rewrite(model) == model
