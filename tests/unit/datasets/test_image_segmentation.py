@@ -15,11 +15,17 @@ from winml.modelkit.datasets import ImageSegmentationDataset
 
 
 @pytest.mark.parametrize(
-    "column,error", [("mask", "No suitable image column"), ("image", "No mask/annotation column")]
+    "columns,error",
+    [
+        (("mask",), "No suitable image column"),
+        (("image",), "No mask/annotation column"),
+        (("first_mask", "second_mask"), "No suitable image column"),
+    ],
 )
-def test_single_image_feature_cannot_fill_both_roles(column, error):
+def test_missing_image_or_mask_is_rejected(columns, error):
     source = Dataset.from_dict(
-        {column: [PILImage.new("L", (3, 2))]}, features=Features({column: Image()})
+        {col: [PILImage.new("L", (3, 2))] for col in columns},
+        features=Features({col: Image() for col in columns}),
     )
     with (
         patch("winml.modelkit.datasets.image_segmentation.load_dataset", return_value=source),
@@ -32,7 +38,14 @@ def test_single_image_feature_cannot_fill_both_roles(column, error):
 
 @pytest.mark.parametrize(
     "image_col, mask_col, mask_first",
-    [("image", "mask", True), ("frame", "classes", False), ("target_photo", "mask", True)],
+    [
+        ("image", "mask", True),
+        ("frame", "classes", False),
+        ("target_photo", "mask", True),
+        ("target_photo", "target_mask", False),
+        ("target_photo", "target_mask", True),
+        ("photo", "target", True),
+    ],
 )
 def test_processor_receives_distinct_image_and_mask(image_col, mask_col, mask_first):
     image = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
