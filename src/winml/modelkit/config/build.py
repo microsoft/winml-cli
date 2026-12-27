@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, overload
 
-from ..compiler.configs import WinMLCompileConfig
+from ..compiler import EPConfig, WinMLCompileConfig
 from ..export.config import (
     InputTensorSpec,
     OutputTensorSpec,
@@ -690,22 +690,47 @@ def generate_onnx_build_config(
             override = _deserialize_sparse_build_override(override)
             override.pop("export", None)
             preserve_target = False
+            fallback_device = None
             if explicit_targets is not None:
                 preserve_target = compiled or bool(explicit_targets & {"device", "ep"})
+                if not compiled and "device" in explicit_targets and "ep" not in explicit_targets:
+                    fallback_device = device.lower()
+                precision_fields = {"mode", "weight_type", "activation_type", "rtn_bits"}
+                # Tuning alone cannot enable a stage skipped by the target policy.
+                tuning_only = isinstance(quant_override, dict) and precision_fields.isdisjoint(
+                    quant_override
+                )
                 if (
                     compiled
                     or quantized
-                    or ("precision" in explicit_targets and config.quant is None)
+                    or (config.quant is None and ("precision" in explicit_targets or tuning_only))
                 ):
                     override.pop("quant", None)
                 elif "precision" in explicit_targets and isinstance(override.get("quant"), dict):
-                    for key in ("mode", "weight_type", "activation_type", "rtn_bits"):
+                    for key in precision_fields:
                         override["quant"].pop(key, None)
             if "compile" in override:
                 config = _merge_compile_override(
-                    config, override.pop("compile"), preserve_target=preserve_target
+                    config,
+                    override.pop("compile"),
+                    preserve_target=preserve_target,
+                    fallback_device=fallback_device,
                 )
         config = merge_config(config, override)
+        if config.compile is not None:
+            # A resolved binding takes precedence over flat fields. QAIRT only
+            # targets QNN HTP, including when the device was auto-detected.
+            binding = config.compile.ep_device
+            settings = config.compile.ep_config
+            provider = binding.ep if binding else settings.provider
+            target_device = binding.device if binding else settings.device
+            if explicit_targets is not None and not provider:
+                # Tuning cannot create a compiler on a target without one.
+                config.compile = None
+            elif normalize_ep_name(provider) != "QNNExecutionProvider" or target_device != "npu":
+                settings.qnn_sdk_root = None
+                if settings.compiler == "qairt":
+                    settings.compiler = EPConfig.compiler
         # A live calibration reader is not a JSON field. Keep its identity even
         # when the merge constructed a quant section from scratch.
         if config.quant is not None and isinstance(quant_override, dict):
@@ -796,12 +821,13 @@ def _merge_compile_override(
     override: WinMLCompileConfig | dict[str, Any] | None,
     *,
     preserve_target: bool = False,
+    fallback_device: str | None = None,
 ) -> WinMLBuildConfig:
     """Merge a serialized compile section through its public flat schema."""
     if override is None:
         config.compile = None
         return config
-    if preserve_target and config.compile is None:
+    if preserve_target and config.compile is None and fallback_device is None:
         return config
     if isinstance(override, WinMLCompileConfig):
         config.compile = copy.deepcopy(override)
@@ -812,28 +838,55 @@ def _merge_compile_override(
             f"got {type(override).__name__}"
         )
 
+    # Python callers can supply nested dataclass fields instead of flat JSON.
+    nested = override.get("ep_config")
+    if isinstance(nested, EPConfig):
+        nested = vars(nested)
+    if isinstance(nested, dict):
+        flat = dict(nested)
+        if "provider" in flat:
+            flat["execution_provider"] = flat.pop("provider")
+        override = flat | override
+    target = override.get("ep_device")
+    if target is not None:
+        # The compiler gives a resolved binding precedence over the flat fields.
+        from ..session import EPDeviceTarget
+
+        if not isinstance(target, EPDeviceTarget):
+            target = EPDeviceTarget.from_dict(target)
+        override = {
+            **override,
+            "ep_device": target.to_dict(),
+            "execution_provider": target.ep,
+            "device": target.device,
+        }
+    if config.compile is None and fallback_device is not None:
+        # A device-only request can reuse a compatible saved EP on another host.
+        from ..utils.constants import EP_SUPPORTED_DEVICES
+
+        saved_ep = normalize_ep_name(
+            cast("EPNameOrAlias | None", override.get("execution_provider"))
+        )
+        if (
+            not saved_ep
+            or fallback_device not in EP_SUPPORTED_DEVICES.get(saved_ep, ())
+            or override.get("device", fallback_device) != fallback_device
+        ):
+            return config
+        config.compile = WinMLCompileConfig.for_provider(saved_ep, device=fallback_device)
+        if config.compile is None:
+            return config
+
     merged = config.compile.to_dict() if config.compile is not None else {}
     binding = merged.get("ep_device") or {}
     provider = binding.get("ep", merged.get("execution_provider"))
     device = binding.get("device", merged.get("device"))
-    if override.get("ep_device") is not None:
-        # The compiler gives a resolved binding precedence over the flat fields.
-        from ..session import EPDeviceTarget
-
-        target = EPDeviceTarget.from_dict(override["ep_device"])
-        override = {**override, "execution_provider": target.ep, "device": target.device}
     provider_changed = normalize_ep_name(
         override.get("execution_provider", provider)
     ) != normalize_ep_name(provider)
     target_changed = provider_changed or override.get("device", device) != device
     if preserve_target:
         override = {**override, "execution_provider": provider, "device": device}
-        # The QAIRT compiler always targets HTP (QNN NPU), even on QNN GPU.
-        # Preserve portable ORT backends when changing providers or devices.
-        if normalize_ep_name(provider) != "QNNExecutionProvider" or device != "npu":
-            override.pop("qnn_sdk_root", None)
-            if override.get("compiler") == "qairt":
-                override.pop("compiler")
         options = override.get("provider_options")
         if isinstance(options, dict) and "device_type" in options:
             override["provider_options"] = {k: v for k, v in options.items() if k != "device_type"}

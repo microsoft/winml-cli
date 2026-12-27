@@ -3603,6 +3603,53 @@ class TestConfigOnnxAutoDetect:
         )
         assert data["compile"]["provider_options"] == options | resolved.ep_config.provider_options
 
+    def test_sparse_onnx_samples_preserve_internal_quantization(self, tmp_path):
+        with patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu"]):
+            data, quant, resolved = self._run_sparse_onnx(
+                tmp_path, {"quant": {"samples": 3}}, target={"ep": "vitisai"}
+            )
+        assert data["compile"] == resolved.to_dict()
+        assert data["quant"] is quant is None
+
+    @pytest.mark.parametrize("saved_device", ["npu", "gpu"])
+    def test_sparse_onnx_device_only_keeps_compatible_saved_provider(self, tmp_path, saved_device):
+        saved = WinMLCompileConfig.for_qnn(device=saved_device).to_dict()
+        target = {"device": "npu"}
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=None):
+            data, _, resolved = self._run_sparse_onnx(tmp_path, {"compile": saved}, target=target)
+        assert resolved is None
+        assert data["compile"] == (saved if saved_device == target["device"] else None)
+
+    @pytest.mark.parametrize(
+        "ep", ["OpenVINOExecutionProvider", "QNNExecutionProvider", "DmlExecutionProvider"]
+    )
+    def test_sparse_onnx_detected_gpu_drops_qairt_settings(self, tmp_path, ep):
+        saved = {"compiler": "qairt", "qnn_sdk_root": str(tmp_path)}
+        with patch("winml.modelkit.config.build._resolve_policy_target", return_value=("gpu", ep)):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved}, target={"precision": "fp16"}
+            )
+        assert data["compile"] == (resolved.to_dict() if resolved else None)
+
+    def test_sparse_onnx_typed_compile_checks_effective_binding(self, tmp_path):
+        from winml.modelkit.session import EPDeviceTarget
+
+        saved = WinMLCompileConfig.for_qnn(device="npu")
+        saved.ep_device = EPDeviceTarget(ep="qnn", device="gpu")
+        expected = saved.to_dict()
+        saved.ep_config.compiler = "qairt"
+        saved.ep_config.qnn_sdk_root = tmp_path
+        data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": saved}, via_cli=False)
+        for key in ("compiler", "qnn_sdk_root", "ep_device"):
+            assert data["compile"][key] == expected[key]
+
+    def test_sparse_onnx_nested_ep_config_preserves_target(self, tmp_path):
+        options = {"embed_context": True, "compiler": "ort_session"}
+        data, _, resolved = self._run_sparse_onnx(
+            tmp_path, {"compile": {"ep_config": options}}, via_cli=False
+        )
+        assert data["compile"] == merge_config(resolved, {"ep_config": options}).to_dict()
+
     @pytest.mark.parametrize(
         "patch_data",
         [
@@ -3645,16 +3692,24 @@ class TestConfigOnnxAutoDetect:
         assert "calibration_data" not in generated.to_dict()["quant"]
 
     @pytest.mark.parametrize("device", ["npu", "gpu"])
-    def test_sparse_onnx_ep_device_controls_inherited_options(self, tmp_path, device):
-        binding = {"ep": "qnn", "device": device}
-        override = {"compile": {"ep_device": binding, "provider_options": {}}}
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_sparse_onnx_ep_device_controls_inherited_options(self, tmp_path, device, typed):
+        from winml.modelkit.session import EPDeviceTarget
+
+        binding = EPDeviceTarget(ep="qnn", device=device)
+        override = {
+            "compile": {
+                "ep_device": binding if typed else binding.to_dict(),
+                "provider_options": {},
+            }
+        }
         data, _, resolved = self._run_sparse_onnx(tmp_path, override, via_cli=False)
         expected = (
             resolved.ep_config.provider_options if device == resolved.ep_config.device else {}
         )
         assert data["compile"]["provider_options"] == expected
         assert data["compile"]["device"] == device
-        assert data["compile"]["ep_device"]["device"] == device
+        assert data["compile"]["ep_device"] == binding.to_dict()
 
     @pytest.mark.parametrize("device", [None, "gpu"])
     def test_sparse_onnx_provider_change_resets_implicit_device(self, tmp_path, device):
