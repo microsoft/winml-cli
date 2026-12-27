@@ -21,11 +21,13 @@ from winml.modelkit.commands.catalog import (
     _filter_models,
     _fmt_model_id,
     _fmt_size,
+    _load_catalog,
     _make_ep_col_fn_for_device,
     _make_ep_col_fn_for_ep,
     _type_color,
     catalog,
 )
+from winml.modelkit.utils import normalize_ep_name
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +341,17 @@ def test_catalog_real_catalog_loads(runner, tmp_path):
 # ---------------------------------------------------------------------------
 # _filter_by_ep unit tests
 # ---------------------------------------------------------------------------
+
+
+def test_catalog_ep_keys_are_routable(runner: CliRunner) -> None:
+    """Every packaged EP key and its full provider name must select the advertised models."""
+    models = _load_catalog()["models"]
+    for alias in sorted({key for model in models for key in model["supported_eps"]}):
+        expected = {model["model_id"] for model in models if alias in model["supported_eps"]}
+        for ep in (alias, normalize_ep_name(alias)):
+            result = runner.invoke(catalog, ["--ep", ep, "--format", "json"])
+            assert result.exit_code == 0, result.output
+            assert {model["model_id"] for model in json.loads(result.output)} == expected
 
 
 def test_filter_by_ep_none_returns_all():
