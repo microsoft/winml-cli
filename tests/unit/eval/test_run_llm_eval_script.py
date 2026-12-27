@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import jsonschema
 import psutil
@@ -435,6 +436,23 @@ class TestResultContract:
 
 
 class TestProcessLifecycle:
+    def test_termination_failure_preserves_timeout_and_reaps_child(self, runner) -> None:
+        child = MagicMock(pid=123)
+        child.poll.return_value = None
+        child.communicate.side_effect = [subprocess.TimeoutExpired("child", 1), ("", "")]
+        with (
+            patch.object(runner.subprocess, "Popen", return_value=child),
+            patch.object(runner, "_ProcessTreeGuard") as guard,
+            patch.object(runner, "_kill_process_tree") as fallback,
+        ):
+            guard.return_value.terminate.side_effect = OSError("job termination failed")
+            result = runner._run_process(["child"], timeout=1)
+
+        assert result.timed_out
+        assert result.exit_code == -1
+        fallback.assert_called_once_with(child.pid)
+        guard.return_value.close.assert_called_once()
+
     # Only Windows jobs support killing descendants on the last handle close.
     if sys.platform == "win32":
 

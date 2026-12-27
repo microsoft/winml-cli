@@ -220,7 +220,8 @@ class _ProcessTreeGuard:
             import ctypes.wintypes as wintypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.TerminateJobObject(wintypes.HANDLE(self._job), 1)
+            if not kernel32.TerminateJobObject(wintypes.HANDLE(self._job), 1):
+                raise ctypes.WinError(ctypes.get_last_error())
             return
         if platform.system() != "Windows":
             import signal
@@ -275,13 +276,21 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
                     with contextlib.suppress(OSError):
                         pipe.close()
         raise
+
+    def terminate_tree() -> None:
+        try:
+            tree.terminate()
+        except OSError:
+            if process.poll() is None:
+                _kill_process_tree(process.pid)
+
     timed_out = False
     try:
         stdout, stderr = process.communicate(timeout=timeout)
         exit_code = process.returncode
     except subprocess.TimeoutExpired as initial_timeout:
         timed_out = True
-        tree.terminate()
+        terminate_tree()
         try:
             stdout, stderr = process.communicate(timeout=5)
         except subprocess.TimeoutExpired as drain_timeout:
@@ -297,7 +306,7 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
                 process.wait(timeout=5)
         exit_code = -1
     except BaseException:
-        tree.terminate()
+        terminate_tree()
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=5)
         raise

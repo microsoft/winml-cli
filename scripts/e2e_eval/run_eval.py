@@ -127,6 +127,7 @@ _DEFAULT_HF_DOWNLOAD_STALL_TIMEOUT = 120
 _HF_DOWNLOAD_STALL_TIMEOUT = float(_DEFAULT_HF_DOWNLOAD_STALL_TIMEOUT)
 _SUBPROCESS_POLL_INTERVAL = 0.25
 _HF_DOWNLOAD_MONITOR_TIMEOUT = 5.0
+_HF_DOWNLOAD_PUBLICATION_GRACE = 0.1
 _SUBPROCESS_HEARTBEAT_INTERVAL = 30.0
 _SUBPROCESS_LOG_ROOT = Path(__file__).resolve().parents[2] / "temp" / "e2e-eval-logs"
 _PRIORITY_RANK = {f"P{index}": index for index in range(4)}
@@ -903,6 +904,15 @@ def _read_download_progress(
             deadline = min(deadline, snapshot["last_progress"] + _HF_DOWNLOAD_STALL_TIMEOUT)
     if finished or now >= deadline:
         wait_until = last_observation + _HF_DOWNLOAD_MONITOR_TIMEOUT
+        # Allow an on-time observation to reach disk without granting an idle
+        # scan the whole watchdog. A missing snapshot may still contain a
+        # confirmed stall if enough time has passed since the last observation.
+        if snapshot is not None:
+            idle = not snapshot["active"]
+        else:
+            idle = now - last_observation < _HF_DOWNLOAD_STALL_TIMEOUT
+        if idle:
+            wait_until = min(wait_until, time.perf_counter() + _HF_DOWNLOAD_PUBLICATION_GRACE)
         scanning = progress_path.with_suffix(".scanning")
         while scanning.exists():
             remaining = wait_until - time.perf_counter()
@@ -954,20 +964,22 @@ class _ChildExit:
     """Observe completion independently of the runner's synchronous logging."""
 
     def __init__(self, process: subprocess.Popen) -> None:
+        self._process = process
+        self._can_waitid = hasattr(os, "waitid") and hasattr(os, "WNOWAIT")
         self._done = threading.Event()
         self._finished_at: float | None = None
         self._error: OSError | None = None
         # Thread.start waits for the new thread to initialize. The timeout loop
         # must be able to start immediately even if the waiter is slow to run.
-        _thread.start_new_thread(self._observe, (process,))
+        _thread.start_new_thread(self._observe, ())
 
-    def _observe(self, process: subprocess.Popen) -> None:
+    def _observe(self) -> None:
         try:
-            if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+            if self._can_waitid:
                 # Keep the group leader's PID reserved until the runner reaps it.
-                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+                os.waitid(os.P_PID, self._process.pid, os.WEXITED | os.WNOWAIT)
             else:
-                process.wait()
+                self._process.wait()
             self._finished_at = time.perf_counter()
         except OSError as exc:
             self._error = exc
@@ -976,11 +988,18 @@ class _ChildExit:
 
     def wait(self, timeout: float) -> tuple[float, bool]:
         """Return the observation time and whether the child has exited."""
-        self._done.wait(timeout)
-        now = time.perf_counter()
-        # The runner may have been descheduled between the wait and the clock read.
-        if not self._done.is_set():
-            return now, False
+        if not self._done.wait(timeout):
+            # The waiter may not have run yet. Check without blocking or
+            # releasing the POSIX group leader's PID before timeout cleanup.
+            if self._can_waitid:
+                flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+                finished = os.waitid(os.P_PID, self._process.pid, flags) is not None
+            else:
+                finished = self._process.poll() is not None
+            now = time.perf_counter()
+            # Prefer an exit the waiter recorded while the runner was delayed.
+            if not self._done.is_set():
+                return now, finished
         if self._error is not None:
             raise self._error
         assert self._finished_at is not None
@@ -1178,6 +1197,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             last_download_observation = last_download_progress = child_start
             consumed_until = child_start
             execution_deadline = child_start + timeout
+            execution_paused_at = child_start
             try:
                 proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
                 tree = _ProcessTreeGuard(proc, kill_on_close=False)
@@ -1263,6 +1283,8 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                                 download_active = download_was_active or active_since <= min(
                                     now, execution_deadline
                                 )
+                                if download_active and not download_was_active:
+                                    execution_paused_at = active_since
                                 if (
                                     download_active
                                     and stalled_at is not None
@@ -1324,7 +1346,8 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             if download_active
                             else "idle"
                         )
-                        execution_remaining = max(0.0, execution_deadline - now)
+                        execution_time = execution_paused_at if download_active else now
+                        execution_remaining = max(0.0, execution_deadline - execution_time)
                         output_idle = now - last_output_progress
                         report(
                             "heartbeat",

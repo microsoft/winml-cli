@@ -344,6 +344,33 @@ class TestShouldSkipWinmlQuant:
 
 
 class TestKillProcessTree:
+    def test_windows_failed_job_termination_uses_fallback(self, run_eval):
+        import ctypes
+
+        child = MagicMock(pid=123)
+        child.poll.return_value = None
+        kernel = MagicMock()
+        kernel.TerminateJobObject.return_value = 0
+        with (
+            patch.object(run_eval.platform, "system", return_value="Windows"),
+            patch.object(run_eval.subprocess, "CREATE_NO_WINDOW", 0, create=True),
+            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=OSError),
+            patch.object(run_eval, "_ChildExit") as completion,
+            patch.object(run_eval._ProcessTreeGuard, "_create_windows_job", return_value=456),
+            patch.object(ctypes, "WinDLL", return_value=kernel, create=True),
+            patch.object(ctypes, "get_last_error", return_value=5, create=True),
+            patch.object(ctypes, "WinError", return_value=OSError(), create=True),
+            patch.object(run_eval, "_kill_process_tree") as fallback,
+        ):
+            completion.return_value.wait.return_value = (run_eval.time.perf_counter() + 10, False)
+            result = run_eval._run_subprocess(["controlled-child"], timeout=1)
+        assert result["timeout"] is True
+        kernel.TerminateJobObject.assert_called_once()
+        kernel.CloseHandle.assert_called_once()
+        child.kill.assert_called_once()
+        fallback.assert_called_once_with(child.pid)
+
     def test_posix_timeout_stops_detached_workers_before_the_group(self, run_eval):
         import psutil
 
@@ -604,6 +631,28 @@ class TestRunSubprocessTimeouts:
         assert result["elapsed"] == 1.9
         assert result["timeout"] is False
         assert result["hf_download_stalled"] is False
+
+    def test_download_heartbeats_preserve_remaining_execution_budget(self, run_eval, tmp_path):
+        with (
+            patch.object(run_eval, "_SUBPROCESS_POLL_INTERVAL", 0.2),
+            patch.object(run_eval, "_SUBPROCESS_HEARTBEAT_INTERVAL", 0.1),
+        ):
+            result = self._run_download_timeline(
+                run_eval, tmp_path, cache_variable="HF_HOME", after_download=0.25
+            )
+
+        assert result["exit_code"] == 0
+        log = Path(result["log_dir"]) / "events.jsonl"
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        budgets = [
+            event["execution_remaining"]
+            for event in events
+            if event.get("monitor_state") == "downloading"
+        ]
+        assert len(budgets) >= 2
+        first = next(event for event in events if event["event"] == "download_active")
+        assert budgets[0] == pytest.approx(events[0]["timeout_seconds"] - first["elapsed"])
+        assert all(value == budgets[0] for value in budgets)
 
     def test_execution_timeout_restarts_after_hf_download_with_slow_handle_scan(
         self, run_eval, tmp_path
@@ -873,8 +922,13 @@ class TestRunSubprocessTimeouts:
             result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
         assert result["timeout"] is expired
 
-    @pytest.mark.parametrize("publish_at", [0.56, None])
-    def test_deadline_waits_for_in_flight_observation(self, run_eval, publish_at):
+    @pytest.mark.parametrize(
+        "publish_at,watchdog,idle_observed",
+        [(0.56, 0.4, True), (None, 0.4, True), (None, 5.0, True), (None, 5.0, False)],
+    )
+    def test_deadline_waits_for_in_flight_observation(
+        self, run_eval, publish_at, watchdog, idle_observed
+    ):
         now = 0.0
         child = MagicMock(pid=123, returncode=0)
         child.poll.side_effect = lambda: 0 if child.kill.called or now >= 0.8 else None
@@ -898,7 +952,8 @@ class TestRunSubprocessTimeouts:
                     write(0.49, True)
                     scanning.unlink(missing_ok=True)
 
-            write(0.25, False)
+            if idle_observed:
+                write(0.25, False)
             clock.sleep = publish_pending
             return monitor
 
@@ -914,7 +969,7 @@ class TestRunSubprocessTimeouts:
         child.wait.side_effect = wait
         with (
             patch.object(run_eval, "time", clock),
-            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", 0.4),
+            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_TIMEOUT", watchdog),
             self._controlled_child(run_eval, return_value=child),
             patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
         ):
@@ -1108,6 +1163,19 @@ class TestRunSubprocessTimeouts:
         assert result["hf_download_stalled"] is stalled
         assert result["timeout"] is False
         assert result["exit_code"] == (-1 if stalled else 0)
+
+    def test_child_exit_detected_while_waiter_is_delayed(self, run_eval):
+        child = MagicMock(pid=123)
+        child.poll.return_value = 0
+        with (
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: 0.25)),
+            patch.object(run_eval._thread, "start_new_thread"),
+            patch.object(run_eval.os, "waitid", create=True),
+        ):
+            completion = run_eval._ChildExit(child)
+            assert completion.wait(timeout=0) == (0.25, True)
+        if hasattr(run_eval.os, "WNOWAIT"):
+            child.poll.assert_not_called()
 
     def test_completion_recorded_as_wait_expires_precedes_delayed_clock_read(self, run_eval):
         child = MagicMock()
