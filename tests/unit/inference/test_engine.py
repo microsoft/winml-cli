@@ -402,7 +402,33 @@ class TestLoadForwardsAllowUnsupportedNodes:
         assert captured.get("allow_unsupported_nodes") is True
 
 
+def test_load_routes_mixed_case_onnx_to_local_loader(tmp_path: Path) -> None:
+    source = tmp_path / "model.ONNX"
+    source.touch()
+    engine = InferenceEngine()
+    with (
+        patch.object(engine, "_load_from_hf") as load_hf,
+        patch.object(engine, "_load_from_onnx") as load_onnx,
+        patch.object(engine, "_create_pipeline", return_value=None),
+    ):
+        engine.load(source, task="image-classification")
+
+    load_hf.assert_not_called()
+    assert load_onnx.call_args.args[0] == source
+
+
 class TestLoadSchemaOnly:
+    def test_mixed_case_onnx_skips_hf_task_resolution(self, tmp_path: Path) -> None:
+        source = tmp_path / "model.OnNx"
+        source.touch()
+        engine = InferenceEngine()
+        with patch("winml.modelkit.inference.engine._resolve_hf_task") as resolve_hf:
+            engine.load_schema_only(source)
+
+        resolve_hf.assert_not_called()
+        assert engine.model_id == str(source)
+        assert engine.task is None
+
     def test_onnx_file_sets_model_id(self, tmp_path: Any) -> None:
         """load_schema_only for .onnx files should set _model_id."""
         onnx_path = tmp_path / "model.onnx"

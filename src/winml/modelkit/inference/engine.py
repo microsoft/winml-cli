@@ -380,7 +380,7 @@ class InferenceEngine:
                     )
                 else:
                     raise
-        elif path.suffix == ".onnx" and path.exists():
+        elif path.suffix.lower() == ".onnx" and path.exists():
             self._load_from_onnx(path, task=task, device=device, ep=ep, skip_build=skip_build)
         else:
             self._load_from_hf(
@@ -446,7 +446,7 @@ class InferenceEngine:
                 self._task = task or manifest.get("task")
             else:
                 self._task = task
-        elif path.suffix == ".onnx" and path.exists():
+        elif path.suffix.lower() == ".onnx" and path.exists():
             self._model_id = str(model_path)
             self._task = task
         else:
