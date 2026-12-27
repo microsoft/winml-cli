@@ -19,9 +19,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from google.protobuf.message import DecodeError
+
 from ..analyze import analyze_onnx
 from ..compiler import compile_onnx
-from ..onnx import copy_onnx_model, is_quantized_onnx
+from ..onnx import copy_onnx_model, get_external_data_files, is_quantized_onnx
 from ..optim import optimize_onnx
 from ..quant import quantize_onnx
 
@@ -33,47 +35,102 @@ logger = logging.getLogger(__name__)
 
 
 def _clean_rebuild_outputs(
-    output_dir: Path, *stages: Path, source: Path | None = None, metadata: tuple[Path, ...] = ()
+    output_dir: Path,
+    optimized: Path,
+    quantized: Path,
+    compiled: Path,
+    final: Path,
+    *,
+    config: WinMLBuildConfig,
+    source: Path | None = None,
+    export: Path | None = None,
+    metadata: tuple[Path, ...] = (),
+    skip_build: bool = False,
 ) -> None:
     """Remove only the named outputs for this build, before rerunning its stages."""
+    stages = {optimized, quantized, compiled, final}
+    if export is not None:
+        stages.add(export)
     if any(stage.parent != output_dir for stage in stages):
         raise ValueError("Build artifacts must be directly inside the output directory.")
 
-    outputs = list(stages)
-    if source is not None:
-        from ..onnx import get_external_data_files
+    # Even when optimization is bypassed the pipeline copies to optimized.onnx.
+    active = stages.copy()
+    if skip_build:
+        active.remove(optimized)
+    if skip_build or config.quant is None:
+        active.remove(quantized)
+    if skip_build or config.compile is None:
+        active.remove(compiled)
+    else:
+        metadata += (output_dir / "compile.log",)
 
-        # ONNX rebuilds also clean the stage-specific external data files.
-        outputs.extend(stage.with_suffix(".onnx.data") for stage in stages)
-        destinations = {path.resolve() for path in outputs}
+    sidecars = {stage: stage.with_suffix(".onnx.data") for stage in stages}
+    cleanup = stages.copy()
+    copied = None
+    copy_targets: tuple[Path, ...] = ()
+    if source is not None:
+        cleanup.update(sidecars.values())
         copied = output_dir / source.name
-        source = source.resolve()
-        if source in destinations:
+        if copied.resolve() != source.resolve():
+            copy_targets = (copied, copied.with_name(f"{copied.name}.data"))
+
+    candidates = (*stages, *sidecars.values(), *metadata, *copy_targets)
+    if not any(path.exists(follow_symlinks=False) for path in candidates):
+        return
+
+    if source is not None:
+        resolved = source.resolve()
+        destinations = {path.resolve() for path in (*cleanup, *metadata)}
+        if resolved in destinations:
             raise ValueError("Input model would be overwritten. Choose another output directory.")
 
-        # Copying follows links, unlike unlinking the stage outputs. Check the
-        # original directory entries before deleting any previous artifacts.
-        copy_targets: tuple[Path, ...] = (
-            () if copied.resolve() == source else (copied, copied.with_name(f"{copied.name}.data"))
-        )
-        if any(path.exists(follow_symlinks=False) for path in (*outputs, *metadata, *copy_targets)):
-            external_files = get_external_data_files(source)
-            # Inline models write only the graph. Metadata is checked but never deleted.
-            if not external_files:
-                copy_targets = copy_targets[:1]
-            for target in (*metadata, *copy_targets):
-                if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
-                    raise ValueError(f"Cannot overwrite a linked build destination: {target}")
-                destinations.add(target.resolve())
+        # ONNX resolves weights beside the graph as opened. The copy helper
+        # also follows the graph link, and a staged alias may avoid copying.
+        roots = {source.parent, resolved.parent}
+        if not copy_targets:
+            roots.add(output_dir)
+        external_files = get_external_data_files(source)
+        if not external_files:
+            copy_targets = copy_targets[:1]
+        for path in copy_targets:
+            if path.resolve() == resolved:
+                raise ValueError("Input model would be overwritten by the staged copy.")
+            destinations.add(path.resolve())
+        if any(
+            (root / name).resolve() in destinations for root in roots for name in external_files
+        ):
+            raise ValueError("Input weights would be overwritten. Choose another output directory.")
 
-            # An input can keep external weights inside a nested output directory.
-            if any((source.parent / name).resolve() in destinations for name in external_files):
-                raise ValueError(
-                    "Input weights would be overwritten. Choose another output directory."
-                )
+    # Direct writes can follow existing links, including HF sidecars that
+    # are not unlinked during cleanup.
+    active_sidecars = {sidecars[path] for path in active}
+    for target in (*metadata, *copy_targets, *(active_sidecars - cleanup)):
+        if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
+            raise ValueError(f"Cannot overwrite a linked build destination: {target}")
 
-    for path in outputs:
-        path.unlink(missing_ok=True)
+    # A skipped stage may share its sidecar with a graph that survives cleanup.
+    # Retain those files, and reject conflicts with actual writes before unlinking.
+    writes = {path.resolve() for path in (*active, *active_sidecars, *metadata, *copy_targets)}
+    retained: set[Path] = set()
+    for graph in output_dir.glob("*.onnx"):
+        if graph in stages or graph == copied or not graph.is_file():
+            continue
+        try:
+            locations = get_external_data_files(graph)
+        except (DecodeError, ValueError):
+            continue  # Unrelated, incomplete ONNX files are left alone.
+        protected = {(output_dir / name).resolve() for name in locations}
+        protected.add(graph.resolve())
+        if protected & writes:
+            raise ValueError(
+                f"Rebuild would overwrite files used by {graph}. Choose another output directory."
+            )
+        retained.update(protected)
+
+    for path in cleanup:
+        if path.resolve() not in retained:
+            path.unlink(missing_ok=True)
 
 
 @dataclass

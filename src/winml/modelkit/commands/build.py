@@ -1640,12 +1640,14 @@ def _run_single_build(
         final_path = resolved_dir / final_name
         converter = None
         if config.convert is not None:
-            from .export import _get_exporter
+            from ..export.cgc import CGCExporter
 
-            converter = _get_exporter(
-                config.convert.target,
+            options = cli_utils.parse_options(
                 tuple(f"{key}={value}" for key, value in config.convert.options.items()),
+                CGCExporter.options_type,
+                param_hint="--cgc-options",
             )
+            converter = CGCExporter(options)
         conversion_path = final_path.with_suffix(".mlir")
         if _is_onnx:
             assert model_id is not None  # _is_onnx implies this
@@ -1667,6 +1669,9 @@ def _run_single_build(
                 model_id=model_id,
                 output_dir=resolved_dir,
                 rebuild=rebuild,
+                conversion_outputs=(
+                    converter.output_artifacts(conversion_path) if rebuild and converter else ()
+                ),
                 cache_key=cache_key,
                 ep=ep,
                 device=device,
@@ -2127,6 +2132,7 @@ def _build_hf_pipeline(
     device: str | None,
     extra_kwargs: dict[str, Any],
     preloaded_hf_config: Any | None = None,
+    conversion_outputs: tuple[Path, ...] = (),
 ) -> list[tuple[str, float | None]] | None:
     """HF build pipeline with cascading StageLive per stage.
 
@@ -2174,7 +2180,14 @@ def _build_hf_pipeline(
         from ..build.common import _clean_rebuild_outputs
 
         _clean_rebuild_outputs(
-            output_dir, export_path, optimized_path, quantized_path, compiled_path, final_path
+            output_dir,
+            optimized_path,
+            quantized_path,
+            compiled_path,
+            final_path,
+            config=config,
+            export=export_path,
+            metadata=(config_path, analyze_result_path, *conversion_outputs),
         )
 
     current_path = export_path
@@ -2320,6 +2333,7 @@ def _build_onnx_pipeline(
             quantized_path,
             compiled_path,
             final_path,
+            config=config,
             source=onnx_path,
             metadata=(config_path, analyze_result_path, *conversion_outputs),
         )

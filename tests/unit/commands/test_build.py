@@ -2028,6 +2028,29 @@ class TestBuildPipelineStageControls:
         assert (output_dir / optimized_name).is_file()
         assert (output_dir / "model.onnx").is_file()
 
+    def test_invalid_freeze_dims_reports_usage_error(self, tmp_path):
+        from click import UsageError
+
+        source = tmp_path / "input.onnx"
+        self._write_model(source, "raw")
+        result = _invoke(
+            [
+                "-m",
+                str(source),
+                "-o",
+                str(tmp_path / "output"),
+                "--backend",
+                "cgc",
+                "--export-type",
+                "generic",
+                "--cgc-options",
+                "freeze-dims=batch=0",
+            ]
+        )
+        assert result.exit_code == UsageError.exit_code, result.output
+        assert "freeze-dims" in result.output
+        assert "Export failed" not in result.output
+
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
     def test_rebuild_keeps_other_models_in_output_directory(self, tmp_path, payloads, input_kind):
         out = tmp_path / "out"

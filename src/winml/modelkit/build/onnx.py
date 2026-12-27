@@ -135,6 +135,7 @@ def build_onnx_model(
             quantized_path,
             compiled_path,
             final_path,
+            config=config,
             source=onnx_path,
             metadata=(config_path, analyze_result_path, manifest_path),
         )
