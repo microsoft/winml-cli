@@ -180,6 +180,7 @@ from ..onnx import (
     ONNXDomain,
     SupportedONNXType,
     check_onnx_model,
+    get_captured_tensor_names,
     infer_onnx_shapes,
     infer_shapes,
 )
@@ -1183,6 +1184,19 @@ class EdgePartialMatchResult:
     node_mapping: dict[int, str] = field(default_factory=dict)
 
 
+def _subgraph_captures(graph: onnx.GraphProto) -> set[str]:
+    """Collect enclosing-scope tensor names used by nested graph attributes."""
+    captures: set[str] = set()
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                captures.update(get_captured_tensor_names(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for subgraph in attr.graphs:
+                    captures.update(get_captured_tensor_names(subgraph))
+    return captures
+
+
 class PatternMatcher:
     """Matcher of patterns in an ONNX model against pattern skeletons.
 
@@ -1275,6 +1289,8 @@ class PatternMatcher:
 
         # Set of graph output tensor names
         self.graph_output_names: set[str] = set()
+        # Nested graphs can consume intermediates without listing them in node.input.
+        self._subgraph_captures = _subgraph_captures(self.graph)
 
         # Get domain versions from the model's opset imports
         self.domain_versions = ONNXDomain.get_model_domain_opset_versions(onnx_model)
@@ -1618,15 +1634,18 @@ class PatternMatcher:
         matched_node_names = set(matched_nodes)
 
         # Collect intermediate tensors (matched-node outputs, excluding the
-        # skeleton output which will be replaced). Bail early if any is a graph
-        # output.
+        # skeleton output which will be replaced). Preserve graph outputs and
+        # tensors captured by subgraphs.
         intermediate_tensors: set[str] = set()
         for node_name in matched_nodes:
             node = self.node_lookup[node_name]
             for output_tensor in node.output:
                 if not output_tensor or output_tensor == skeleton_output:
                     continue
-                if output_tensor in self.graph_output_names:
+                if (
+                    output_tensor in self.graph_output_names
+                    or output_tensor in self._subgraph_captures
+                ):
                     return False
                 intermediate_tensors.add(output_tensor)
 
@@ -1899,28 +1918,15 @@ class PatternRewriter:
         """
         graph = model.graph
 
-        # Build set of tensor names used as inputs by nodes
-        input_name_to_nodes: dict[str, list] = {}
-        for node in graph.node:
-            for input_name in node.input:
-                if input_name:  # Could be empty when optional
-                    if input_name not in input_name_to_nodes:
-                        input_name_to_nodes[input_name] = [node]
-                    else:
-                        input_name_to_nodes[input_name].append(node)
-
-        # Also check graph outputs
-        graph_output_names = {output.name for output in graph.output}
+        used_names = _subgraph_captures(graph)
+        used_names.update(name for node in graph.node for name in node.input if name)
+        used_names.update(output.name for output in graph.output)
 
         # Remove unused Constant nodes
         unused_nodes = [
             node
             for node in graph.node
-            if (
-                node.op_type == "Constant"
-                and node.output[0] not in graph_output_names
-                and node.output[0] not in input_name_to_nodes
-            )
+            if node.op_type == "Constant" and node.output[0] not in used_names
         ]
 
         for node in unused_nodes:
@@ -1928,12 +1934,7 @@ class PatternRewriter:
 
         # Remove unused initializers
         unused_initializers = [
-            initializer
-            for initializer in graph.initializer
-            if (
-                initializer.name not in input_name_to_nodes
-                and initializer.name not in graph_output_names
-            )
+            initializer for initializer in graph.initializer if initializer.name not in used_names
         ]
 
         for initializer in unused_initializers:

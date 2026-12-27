@@ -56,6 +56,85 @@ def test_rewrite_placeholder_requires_concrete_shape(shape: tuple[int | str | No
             rewriter.rewrite([(matches, pattern_class)])
 
 
+@pytest.mark.parametrize("capture", ["product", "sum", "initializer", "constant"])
+def test_rewrite_preserves_if_captures(capture: str) -> None:
+    """Protect intermediate and constant values read only through an If branch."""
+    from contextlib import nullcontext
+
+    import onnxruntime as ort
+    from onnx import TensorProto, helper, numpy_helper
+
+    rng = np.random.default_rng(29)
+    shape = (2, 4)
+
+    def branch(op: str) -> onnx.GraphProto:
+        return helper.make_graph(
+            [helper.make_node(op, [capture], ["branch_out"])],
+            op,
+            [],
+            [helper.make_tensor_value_info("branch_out", TensorProto.FLOAT, shape)],
+        )
+
+    nodes = [
+        helper.make_node("MatMul", ["x", "weight"], ["product"]),
+        helper.make_node("Add", ["bias", "product"], ["sum"]),
+    ]
+    initializers = [
+        numpy_helper.from_array(rng.standard_normal((3, 4), dtype=np.float32), "weight"),
+        numpy_helper.from_array(rng.standard_normal(4, dtype=np.float32), "bias"),
+    ]
+    value = numpy_helper.from_array(rng.standard_normal(shape, dtype=np.float32), capture)
+    if capture == "initializer":
+        initializers.append(value)
+    elif capture == "constant":
+        nodes.append(helper.make_node("Constant", [], [capture], value=value))
+    nodes.append(
+        helper.make_node(
+            "If", ["cond"], ["observed"], then_branch=branch("Identity"), else_branch=branch("Neg")
+        )
+    )
+    graph = helper.make_graph(
+        nodes,
+        "if_capture",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3]),
+            helper.make_tensor_value_info("cond", TensorProto.BOOL, []),
+        ],
+        [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+            for name in ("sum", "observed")
+        ],
+        initializer=initializers,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model, full_check=True)
+    matcher = PatternMatcher(model)
+    matcher.register_pattern(MatMulAddPattern())
+    matches = matcher.match()
+    assert len(matches) == 1
+
+    warning = (
+        pytest.warns(UserWarning, match="Skipping non-removable pattern match")
+        if capture == "product"
+        else nullcontext()
+    )
+    with warning:
+        rewritten = PatternRewriter(model).rewrite([(matches, ReshapeGemmReshapePattern)])
+    onnx.checker.check_model(rewritten, full_check=True)
+    assert any(node.op_type == "Gemm" for node in rewritten.graph.node) == (capture != "product")
+
+    original, optimized = (
+        ort.InferenceSession(m.SerializeToString(), providers=["CPUExecutionProvider"])
+        for m in (model, rewritten)
+    )
+    for condition in (True, False):
+        feed = {"x": rng.standard_normal((2, 3), dtype=np.float32), "cond": np.asarray(condition)}
+        expected = original.run(None, feed)
+        actual = optimized.run(None, feed)
+        for before, after in zip(expected, actual, strict=True):
+            np.testing.assert_allclose(after, before, rtol=1e-5, atol=1e-6)
+
+
 class TestPatternRewriting:
     """Tests for pattern rewriting functionality."""
 
