@@ -62,8 +62,8 @@ from ..export.policy import export_policy_targets_for_request, resolve_export_co
 from ..loader.config import WinMLLoaderConfig, resolve_loader_config
 from ..optim.config import WinMLOptimizationConfig
 from ..quant.config import WinMLQuantizationConfig
+from ..utils import constants, normalize_ep_name
 from ..utils.config_utils import merge_config
-from ..utils.constants import EP_SUPPORTED_DEVICES, normalize_ep_name
 
 
 # NOTE: WinMLEvaluationConfig is imported lazily to avoid pulling
@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from torch import nn
 
     from ..eval.config import WinMLEvaluationConfig  # noqa: TC004
-    from ..utils.constants import EPAlias, EPNameOrAlias, RuntimeBackend
+    from ..utils.constants import RuntimeBackend
     from .precision import PrecisionPolicy
 
 ExportPolicyTargetRequest = tuple[str | None, str | None]
@@ -361,7 +361,7 @@ def _resolve_policy_target(device: str, ep: str | None) -> tuple[str, str | None
     available_eps = registry.available_eps()
     detection_error: RuntimeError | None = None
     for spec in EP_DEVICE_SPECS:
-        policy_devices = EP_SUPPORTED_DEVICES[spec.ep]
+        policy_devices = constants.EP_SUPPORTED_DEVICES[spec.ep]
         if (
             spec.device != detected_device
             or detected_device not in policy_devices
@@ -459,7 +459,7 @@ def _apply_target_policy(
 
     if policy.compile_provider is not None:
         config.compile = WinMLCompileConfig.for_provider(
-            cast("EPNameOrAlias", policy.compile_provider),
+            cast("constants.EPNameOrAlias", policy.compile_provider),
             device=policy.device,
         )
     else:
@@ -468,7 +468,7 @@ def _apply_target_policy(
         canonical = resolved_ep or default_ep_for_device(resolved_device)
         provider = ep_short_or_none(canonical) if canonical is not None else None
         config.compile = WinMLCompileConfig.for_provider(
-            cast("EPNameOrAlias | None", provider),
+            cast("constants.EPNameOrAlias | None", provider),
             device=resolved_device,
         )
 
@@ -572,7 +572,7 @@ def _resolve_quant_compile_config(
         return None, None
 
     compile_config = WinMLCompileConfig.for_provider(
-        cast("EPNameOrAlias | None", policy.compile_provider), device=policy.device
+        cast("constants.EPNameOrAlias | None", policy.compile_provider), device=policy.device
     )
     return _quant_config_for_policy(policy), compile_config
 
@@ -746,14 +746,14 @@ def generate_onnx_build_config(
                 # A saved binding bypasses device resolution in the compiler. Resolve
                 # it even for fixed precision and already quantized models. Flat
                 # targets can still resolve on the destination host at compile time.
-                if provider in EP_SUPPORTED_DEVICES and (
+                if provider in constants.EP_SUPPORTED_DEVICES and (
                     update_quant or (binding is not None and target_device == "auto")
                 ):
                     from .precision import resolve_precision
 
                     # With no compatible local hardware use the offline EP default.
                     compatible = not set(available_devices).isdisjoint(
-                        EP_SUPPORTED_DEVICES[provider]
+                        constants.EP_SUPPORTED_DEVICES[provider]
                     )
                     policy = resolve_precision(
                         device=target_device,
@@ -769,7 +769,7 @@ def generate_onnx_build_config(
                 if config.compile is not None and binding is not None:
                     config.compile.ep_device = replace(binding, device=target_device)
                     settings = config.compile.ep_config
-                    settings.provider = cast("EPAlias", binding.ep)
+                    settings.provider = cast("constants.EPAlias", binding.ep)
                     settings.device = target_device
                     if "device_type" in settings.provider_options:
                         settings.provider_options = {
@@ -938,11 +938,11 @@ def _merge_compile_override(
     if config.compile is None and fallback_device is not None:
         # A device-only request can reuse a compatible saved EP on another host.
         saved_ep = normalize_ep_name(
-            cast("EPNameOrAlias | None", override.get("execution_provider"))
+            cast("constants.EPNameOrAlias | None", override.get("execution_provider"))
         )
         if (
             not saved_ep
-            or fallback_device not in EP_SUPPORTED_DEVICES.get(saved_ep, ())
+            or fallback_device not in constants.EP_SUPPORTED_DEVICES.get(saved_ep, ())
             or override.get("device", "auto") not in ("auto", fallback_device)
         ):
             return config
