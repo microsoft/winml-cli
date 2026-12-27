@@ -347,6 +347,96 @@ class TestSurgeryPipeIntegration:
         assert PIPES[-1].name == "surgery"
 
 
+class TestRemoveIsNaNInAttentionMask:
+    @staticmethod
+    def _model(fill: np.ndarray, *, reverse: bool = False) -> onnx.ModelProto:
+        from onnx import TensorProto, helper
+
+        shape = (1, 4)
+        branches = ["prob", "fill"] if reverse else ["fill", "prob"]
+        out_shape = np.broadcast_shapes(shape, fill.shape)
+        graph = helper.make_graph(
+            [
+                helper.make_node("Softmax", ["logits"], ["prob"]),
+                helper.make_node("IsNaN", ["prob"], ["mask"]),
+                helper.make_node("Where", ["mask", *branches], ["guarded"]),
+                helper.make_node("Identity", ["guarded"], ["out"]),
+            ],
+            "softmax_guard",
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, shape)],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, out_shape)],
+            initializer=[numpy_helper.from_array(fill, "fill")],
+        )
+        return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+    @staticmethod
+    def _rewrite(model: onnx.ModelProto) -> onnx.ModelProto:
+        onnx.checker.check_model(model, full_check=True)
+        config = SurgeryPipeConfig(remove_isnan_in_attention_mask=True)
+        result = SurgeryPipe().process(model, config)
+        onnx.checker.check_model(result, full_check=True)
+        return result
+
+    @pytest.mark.parametrize(
+        ("reverse", "fill_shape"), [(False, ()), (False, (4,)), (True, ()), (False, (3, 1))]
+    )
+    def test_only_removes_shape_preserving_zero_guard(self, reverse, fill_shape) -> None:
+        import onnxruntime as ort
+
+        fill = np.zeros(fill_shape, dtype=np.float32)
+        model = self._model(fill, reverse=reverse)
+        result = self._rewrite(model)
+        logits = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
+
+        def run(graph: onnx.ModelProto) -> np.ndarray:
+            session = ort.InferenceSession(
+                graph.SerializeToString(), providers=["CPUExecutionProvider"]
+            )
+            return session.run(None, {"logits": logits})[0]
+
+        np.testing.assert_array_equal(run(result), run(model))
+        if not reverse and np.broadcast_shapes(logits.shape, fill.shape) == logits.shape:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    def test_preserves_nonzero_fallback(self) -> None:
+        model = self._model(np.ones((), dtype=np.float32))
+        assert self._rewrite(model) == model
+
+    @pytest.mark.parametrize("name", ["guarded", "mask"])
+    def test_preserves_graph_outputs(self, name: str) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        dtype = onnx.TensorProto.BOOL if name == "mask" else onnx.TensorProto.FLOAT
+        model.graph.output.append(onnx.helper.make_tensor_value_info(name, dtype, [1, 4]))
+        assert self._rewrite(model).graph.output == model.graph.output
+
+    def test_preserves_shared_mask(self) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        model.graph.node.append(onnx.helper.make_node("Not", ["mask"], ["valid"]))
+        model.graph.output.append(
+            onnx.helper.make_tensor_value_info("valid", onnx.TensorProto.BOOL, [1, 4])
+        )
+        assert self._rewrite(model) == model
+
+    @pytest.mark.parametrize("name", ["guarded", "mask"])
+    def test_preserves_nested_capture(self, name: str) -> None:
+        from onnx import TensorProto, helper
+
+        model = self._model(np.zeros((), dtype=np.float32))
+        dtype = TensorProto.BOOL if name == "mask" else TensorProto.FLOAT
+        branch = helper.make_graph(
+            [helper.make_node("Identity", [name], ["captured"])],
+            "branch",
+            [],
+            [helper.make_tensor_value_info("captured", dtype, [1, 4])],
+        )
+        model.graph.input.append(helper.make_tensor_value_info("condition", TensorProto.BOOL, []))
+        model.graph.node.append(
+            helper.make_node("If", ["condition"], ["extra"], then_branch=branch, else_branch=branch)
+        )
+        model.graph.output.append(helper.make_tensor_value_info("extra", dtype, [1, 4]))
+        assert self._rewrite(model) == model
+
+
 # =============================================================================
 # UNTIE-CONSTANT-BATCHED-MATMUL TESTS
 # =============================================================================
