@@ -528,6 +528,41 @@ class TestBuildOnnxReuse:
         mock_onnx_pipeline["copy"].assert_not_called()
         assert weights.read_bytes() == original
 
+    @pytest.mark.parametrize("filename", ["model.mlir", "model.mlir.data", "model_metadata.json"])
+    def test_cli_rebuild_protects_input_weights_at_conversion_outputs(
+        self, tmp_path, sample_onnx_config_minimal, filename
+    ):
+        from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.export import WinMLExportConfig
+        from winml.modelkit.export.cgc import CGCExporter
+
+        config = sample_onnx_config_minimal
+        config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
+        source = tmp_path / "source.onnx"
+        output = tmp_path / "out"
+        output.mkdir()
+        weights = output / filename
+        self._save_input(source, weights.relative_to(tmp_path).as_posix())
+        original = weights.read_bytes()
+        with (
+            patch.object(CGCExporter, "export_onnx") as convert,
+            pytest.raises(ValueError, match="Input weights"),
+        ):
+            _run_single_build(
+                config=config,
+                config_file=None,
+                model_id=str(source),
+                is_onnx=True,
+                resolved_dir=output,
+                rebuild=True,
+                cache_key=None,
+                ep=None,
+                device=None,
+                extra_kwargs={"skip_optimize": True},
+            )
+        convert.assert_not_called()
+        assert weights.read_bytes() == original
+
     @pytest.mark.parametrize("filename", ["source.onnx", "source.onnx.data"])
     def test_rebuild_rejects_linked_copy_targets_before_cleanup(
         self, tmp_path, sample_onnx_config_minimal, filename

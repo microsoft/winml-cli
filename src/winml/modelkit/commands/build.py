@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
     from ..build import BuildResult
     from ..config import WinMLBuildConfig
+    from ..export.cgc import CGCExporter
     from ..utils.constants import EPName, EPNameOrAlias
 
 logger = logging.getLogger(__name__)
@@ -1635,6 +1636,17 @@ def _run_single_build(
     start_time = time.monotonic()
 
     try:
+        final_name = f"{cache_key}_model.onnx" if cache_key else "model.onnx"
+        final_path = resolved_dir / final_name
+        converter = None
+        if config.convert is not None:
+            from .export import _get_exporter
+
+            converter = _get_exporter(
+                config.convert.target,
+                tuple(f"{key}={value}" for key, value in config.convert.options.items()),
+            )
+        conversion_path = final_path.with_suffix(".mlir")
         if _is_onnx:
             assert model_id is not None  # _is_onnx implies this
             stage_timings = _build_onnx_pipeline(
@@ -1642,6 +1654,9 @@ def _run_single_build(
                 onnx_path=Path(model_id),
                 output_dir=resolved_dir,
                 rebuild=rebuild,
+                conversion_outputs=(
+                    converter.output_artifacts(conversion_path) if rebuild and converter else ()
+                ),
                 ep=ep,
                 device=device,
                 extra_kwargs=extra_kwargs,
@@ -1659,14 +1674,14 @@ def _run_single_build(
                 preloaded_hf_config=preloaded_hf_config,
             )
 
-        final_name = f"{cache_key}_model.onnx" if cache_key else "model.onnx"
-        final_path = resolved_dir / final_name
         stage_timings = stage_timings or []
-        final_path = _run_convert_stage(
-            config=config,
-            current_path=final_path,
-            stage_timings=stage_timings,
-        )
+        if converter is not None:
+            final_path = _run_convert_stage(
+                converter=converter,
+                current_path=final_path,
+                output_path=conversion_path,
+                stage_timings=stage_timings,
+            )
         elapsed = time.monotonic() - start_time
         if final_path.exists() and stage_timings:
             config_json = resolved_dir / (
@@ -2077,27 +2092,18 @@ def _run_compile_stage(
 
 def _run_convert_stage(
     *,
-    config: WinMLBuildConfig,
+    converter: CGCExporter,
     current_path: Path,
+    output_path: Path,
     stage_timings: list[tuple[str, float | None]],
 ) -> Path:
     """Convert the final ONNX artifact to MLIR when configured."""
-    if config.convert is None:
-        return current_path
-
-    from ..export.cgc import CGCExporter
     from ..utils.console import StageLive
 
-    options = cli_utils.parse_options(
-        tuple(f"{key}={value}" for key, value in config.convert.options.items()),
-        CGCExporter.options_type,
-        param_hint="--cgc-options",
-    )
-    output_path = current_path.with_suffix(".mlir")
     with StageLive("convert", console) as sl:
         sl.set_status("Converting ONNX to MLIR...")
         started = time.monotonic()
-        CGCExporter(options).export_onnx(model=current_path, output_path=output_path)
+        converter.export_onnx(model=current_path, output_path=output_path)
         elapsed = time.monotonic() - started
         sl.set_done(elapsed)
         sl.artifact(str(output_path), _safe_size(output_path))
@@ -2268,6 +2274,7 @@ def _build_onnx_pipeline(
     ep: EPNameOrAlias | None,
     device: str | None,
     extra_kwargs: dict[str, Any],
+    conversion_outputs: tuple[Path, ...] = (),
 ) -> list[tuple[str, float | None]] | None:
     """ONNX build pipeline with cascading StageLive per stage.
 
@@ -2314,7 +2321,7 @@ def _build_onnx_pipeline(
             compiled_path,
             final_path,
             source=onnx_path,
-            metadata=(config_path, analyze_result_path),
+            metadata=(config_path, analyze_result_path, *conversion_outputs),
         )
 
     # Copy input ONNX to output dir
