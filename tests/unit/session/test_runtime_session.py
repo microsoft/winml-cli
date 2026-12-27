@@ -826,8 +826,9 @@ def test_run_releases_static_output_references(host_runtime):
     assert clock.reads == []
 
 
-def test_output_release_failure_is_reported(host_runtime, monkeypatch):
-    session, _clock, _calls, _durations, _buffers = host_runtime
+@pytest.mark.parametrize("run_fails", [False, True])
+def test_output_release_failure_is_reported(host_runtime, monkeypatch, run_fails):
+    session, _clock, _calls, _durations, buffers = host_runtime
     request_output = session._stage.request_output
     values = np.random.default_rng(42).normal(size=(2, 3)).astype(np.float32)
 
@@ -836,12 +837,19 @@ def test_output_release_failure_is_reported(host_runtime, monkeypatch):
             raise RuntimeError("output release failed")
         request_output(index)
 
+    def fail_run():
+        raise RuntimeError("pipeline failed")
+
     with monkeypatch.context() as patch:
         patch.setattr(session._stage, "request_output", fail_release)
-        with pytest.raises(RuntimeError, match="output release failed"):
+        if run_fails:
+            patch.setattr(session._pipeline, "run", fail_run)
+        with pytest.raises(
+            RuntimeError, match="pipeline failed" if run_fails else "output release failed"
+        ):
             session.run({"x": values, "bias": values.sum()})
+    assert buffers["outputs"][2] is None
     request_output(1)
-    request_output(2)
 
 
 def test_mlir_session_builds_runs_and_resets(

@@ -1045,14 +1045,21 @@ class WinMLRuntimeSession:
             return self._read_outputs(outputs)
 
         with _translate_native_errors("run"):
+            release_error: Exception | None = None
             try:
-                if self._perf_stats is not None:
-                    return self._perf_stats.record(_do)
-                return _do()
+                result = self._perf_stats.record(_do) if self._perf_stats is not None else _do()
             finally:
                 for index, output in enumerate(outputs):
                     if output is not None:
-                        self._stage.request_output(index)
+                        try:
+                            self._stage.request_output(index)
+                        except Exception as error:
+                            if release_error is None:
+                                release_error = error
+            # Only reached after successful inference. Never mask the primary failure.
+            if release_error is not None:
+                raise release_error
+            return result
 
     def compile(self) -> None:
         """Build the Runtime pipeline if it has not already been built."""
