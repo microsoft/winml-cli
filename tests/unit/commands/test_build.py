@@ -2038,6 +2038,46 @@ class TestBuildPipelineStageControls:
         self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
         assert other.read_bytes() == original
 
+    @pytest.mark.parametrize("absolute", [False, True])
+    def test_onnx_cache_separates_build_controls(self, tmp_path, payloads, monkeypatch, absolute):
+        from winml.modelkit.cache import get_model_dir
+        from winml.modelkit.inference.engine import _find_build_artifacts
+        from winml.modelkit.onnx import get_onnx_model_hash
+
+        monkeypatch.chdir(tmp_path)
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps(self._config("onnx", "fp16")))
+        model = str(source) if absolute else source.name
+        args = [
+            "-c",
+            str(config),
+            "-m",
+            model,
+            "--use-cache",
+            "--ep",
+            "cpu",
+            "--export-type",
+            "generic",
+        ]
+
+        for flags in ([], ["--no-optimize"], [], ["--no-optimize", "--rebuild"]):
+            result = _invoke([*args, *flags])
+            assert result.exit_code == 0, result.output
+
+        assert payloads["quantize"].call_count == 3
+        directory = get_model_dir(f"onnx-{get_onnx_model_hash(source)}", cache_dir=cache)
+        outputs = list(directory.glob("*_model.onnx"))
+        assert len(outputs) == 2
+        assert _find_build_artifacts(directory)[0] in outputs
+        for path in outputs:
+            prefix = path.name.removesuffix("model.onnx")
+            assert (path.parent / f"{prefix}winml_build_config.json").is_file()
+            assert (path.parent / f"{prefix}compiled.onnx").is_file()
+
     @pytest.mark.parametrize("graph_kind", ["qdq", "qoperator"])
     @pytest.mark.parametrize("quant_mode", ["fp16", "static"])
     @pytest.mark.parametrize(

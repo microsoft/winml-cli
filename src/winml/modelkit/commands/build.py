@@ -1346,15 +1346,18 @@ def build(
                 from ..loader import get_task_abbrev
 
                 task = config.loader.task if config.loader else None
-                resolved_dir = get_model_dir(
-                    model or "random-init",
-                    cache_dir=get_cache_dir(),
-                )
                 if not task:
                     raise click.UsageError(
                         "--use-cache requires loader.task in config. "
                         "The cache key is prefixed by the task abbreviation."
                     )
+                cache_id = model or "random-init"
+                if model_is_onnx and model:
+                    from ..onnx import get_onnx_model_hash
+
+                    # Use the Python loader's model identity, including external data.
+                    cache_id = f"onnx-{get_onnx_model_hash(model)}"
+                resolved_dir = get_model_dir(cache_id, cache_dir=get_cache_dir())
                 cache_key = get_cache_key(
                     get_task_abbrev(task),
                     config.generate_cache_key(),
@@ -1654,6 +1657,7 @@ def _run_single_build(
                 onnx_path=Path(model_id),
                 output_dir=resolved_dir,
                 rebuild=rebuild,
+                cache_key=cache_key,
                 conversion_outputs=(
                     converter.output_artifacts(conversion_path) if rebuild and converter else ()
                 ),
@@ -2274,6 +2278,7 @@ def _build_onnx_pipeline(
     ep: EPNameOrAlias | None,
     device: str | None,
     extra_kwargs: dict[str, Any],
+    cache_key: str | None = None,
     conversion_outputs: tuple[Path, ...] = (),
 ) -> list[tuple[str, float | None]] | None:
     """ONNX build pipeline with cascading StageLive per stage.
@@ -2298,13 +2303,14 @@ def _build_onnx_pipeline(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    stem = onnx_path.stem
+    stem = cache_key or onnx_path.stem
+    prefix = f"{cache_key}_" if cache_key else ""
     optimized_path = output_dir / f"{stem}_optimized.onnx"
     quantized_path = output_dir / f"{stem}_quantized.onnx"
     compiled_path = output_dir / f"{stem}_compiled.onnx"
-    final_path = output_dir / "model.onnx"
-    config_path = output_dir / "winml_build_config.json"
-    analyze_result_path = output_dir / "analyze_result.json"
+    final_path = output_dir / f"{prefix}model.onnx"
+    config_path = output_dir / f"{prefix}winml_build_config.json"
+    analyze_result_path = output_dir / f"{prefix}analyze_result.json"
 
     # Reuse check
     if final_path.exists() and not rebuild:
@@ -2324,8 +2330,9 @@ def _build_onnx_pipeline(
             metadata=(config_path, analyze_result_path, *conversion_outputs),
         )
 
-    # Copy input ONNX to output dir
-    current_path = output_dir / onnx_path.name
+    # A raw model.onnx in a shared cache shadows the keyed build during lookup.
+    # Keep the standalone output layout, but read cached inputs directly.
+    current_path = onnx_path if cache_key else output_dir / onnx_path.name
     if current_path.resolve() != onnx_path.resolve():
         copy_onnx_model(onnx_path, current_path)
 
