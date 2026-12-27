@@ -285,15 +285,29 @@ def compile_multiple_onnx(
     # Reserve every input before choosing directory outputs, including later models.
     output_dir = None if out_is_file else out
     next_suffix = {p.resolve(): 1 for p in paths} if output_dir is not None else {}
+    if output_dir is not None and config is not None:
+        from ..onnx import get_external_data_files
+
+        # A later model's external weights can have any filename, including
+        # one of the generated context names. Inspect graphs without loading weights.
+        for path in paths:
+            if path.is_file():
+                for location in get_external_data_files(path):
+                    next_suffix[(path.parent / location).resolve()] = 1
+
+    def occupied(candidate: Path) -> bool:
+        # Resolving symlinks does not reveal another name for a hard-linked file.
+        return candidate in next_suffix or (candidate.is_file() and candidate.stat().st_nlink > 1)
+
     for p in paths:
         resolved = out
         if output_dir is not None:
             resolved = output_dir / f"{p.stem}_ctx.onnx"
             base = resolved.resolve()
             candidate = base
-            if base in next_suffix:
-                suffix = next_suffix[base]
-                while candidate in next_suffix:
+            if occupied(base):
+                suffix = next_suffix.get(base, 1)
+                while occupied(candidate):
                     resolved = output_dir / f"{p.stem}_{suffix}_ctx.onnx"
                     candidate = resolved.resolve()
                     suffix += 1

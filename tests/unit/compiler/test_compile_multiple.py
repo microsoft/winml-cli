@@ -14,6 +14,8 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+import onnx
 import pytest
 
 from winml.modelkit.compiler import compile_multiple_onnx
@@ -76,23 +78,42 @@ class TestCompileMultipleNaming:
 
         assert len({Path(name) for name in _output_names(mock_compiler_cls)}) == len(models)
 
+    @pytest.mark.parametrize("external", [False, True])
+    @pytest.mark.parametrize("hardlink", [False, True])
     @pytest.mark.parametrize("later_input", ["m_ctx.onnx", "m_2_ctx.onnx"])
     @patch("winml.modelkit.compiler.compiler.Compiler")
     def test_directory_outputs_preserve_later_inputs(
-        self, mock_compiler_cls: MagicMock, tmp_path: Path, later_input: str
+        self,
+        mock_compiler_cls: MagicMock,
+        tmp_path: Path,
+        later_input: str,
+        external: bool,
+        hardlink: bool,
     ) -> None:
         out = tmp_path / "out"
         models = [tmp_path / name for name in ("a/m_1.onnx", "b/m.onnx", "c/m.onnx")]
-        models.append(out / later_input)
+        reserved = "reserved.onnx" if hardlink else later_input
+        models.append(out / ("later.onnx" if external else reserved))
+        weight = onnx.numpy_helper.from_array(np.arange(4), name="weight")
+        graph = onnx.helper.make_graph([], "model", [], [], [weight])
         for model in models:
             model.parent.mkdir(exist_ok=True)
-            model.touch()
+            onnx.save_model(
+                onnx.helper.make_model(graph),
+                model,
+                save_as_external_data=external and model == models[-1],
+                location=reserved,
+                size_threshold=0,
+            )
 
-        compile_multiple_onnx(models, tmp_path / "a" / ".." / "out")
+        if hardlink:
+            (out / later_input).hardlink_to(out / reserved)
+        compile_multiple_onnx(models, tmp_path / "a" / ".." / "out", config=MagicMock())
 
         calls = mock_compiler_cls.return_value.compile.call_args_list
         outputs = {call.kwargs["output_path"].resolve() for call in calls}
         assert outputs.isdisjoint(models)
+        assert (out / later_input) not in outputs
         assert len(outputs) == len(models)
 
     @patch("winml.modelkit.compiler.compiler.Compiler")
