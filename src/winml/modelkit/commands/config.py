@@ -696,6 +696,8 @@ def _generate_pipeline_configs(
     if output:
         for component_name in components:
             suffixed = output.with_stem(f"{output.stem}_{component_name}")
+            if suffixed.is_dir():
+                raise click.UsageError(f"Config output is a directory: {suffixed}")
             cli_utils.guard_output(suffixed, overwrite)
 
     for component_name, component_task in components.items():

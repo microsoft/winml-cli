@@ -175,7 +175,9 @@ def mock_generate_config():
 # =============================================================================
 
 
-@pytest.mark.parametrize("mode", ["collision", "overwrite", "stdout"])
+@pytest.mark.parametrize(
+    "mode", ["collision", "overwrite", "stdout", "directory", "overwrite_directory"]
+)
 def test_composite_output_preflight(runner, tmp_path, mock_generate_config, mode):
     from winml.modelkit.commands.config import config
 
@@ -184,11 +186,14 @@ def test_composite_output_preflight(runner, tmp_path, mock_generate_config, mode
     first = tmp_path / "config_first.json"
     second = tmp_path / "config_second.json"
     original = json.dumps({"existing": True})
-    second.write_text(original)
+    if mode.endswith("directory"):
+        second.mkdir()
+    else:
+        second.write_text(original)
     args = ["-m", "test-model"]
     if mode != "stdout":
         args += ["-o", str(output)]
-    if mode == "overwrite":
+    if mode in ("overwrite", "overwrite_directory"):
         args.append("--overwrite")
 
     with patch(
@@ -197,7 +202,13 @@ def test_composite_output_preflight(runner, tmp_path, mock_generate_config, mode
     ):
         result = runner.invoke(config, args)
 
-    if mode == "collision":
+    if mode.endswith("directory"):
+        assert result.exit_code == 2, result.output
+        assert str(second) in result.output
+        assert second.is_dir()
+        assert not first.exists()
+        mock_generate_config.assert_not_called()
+    elif mode == "collision":
         assert result.exit_code != 0
         assert str(second) in result.output
         assert "--overwrite" in result.output
