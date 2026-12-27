@@ -76,8 +76,7 @@ def text_tokenizer():
 
 
 def _text_model(tmp_path, inputs):
-    import onnx
-    from onnx import TensorProto, helper
+    from onnx import TensorProto, helper, save
 
     graph = helper.make_graph(
         [helper.make_node("Concat", list(inputs), ["out"], axis=1)],
@@ -89,7 +88,7 @@ def _text_model(tmp_path, inputs):
         [helper.make_tensor_value_info("out", TensorProto.INT64, [1, None])],
     )
     path = tmp_path / "text.onnx"
-    onnx.save(
+    save(
         helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=10),
         str(path),
     )
