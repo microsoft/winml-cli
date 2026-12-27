@@ -22,10 +22,7 @@ import pytest
 import torch
 from transformers.modeling_outputs import BaseModelOutput
 
-from winml.modelkit.models.winml.composite_model import (
-    COMPOSITE_MODEL_REGISTRY,
-    WinMLCompositeModel,
-)
+from winml.modelkit.models.winml import COMPOSITE_MODEL_REGISTRY, WinMLCompositeModel
 
 
 class _StubComposite(WinMLCompositeModel):
@@ -581,6 +578,73 @@ def test_decoder_only_accepts_resolved_device() -> None:
     )
 
     assert model._device == "gpu"
+
+
+@pytest.mark.parametrize(
+    ("cache_name", "prefix_len", "prompt_len"),
+    [
+        ("WinMLSlidingWindowCache", 0, 6),
+        ("WinMLSlidingWindowCache", 1, 6),
+        ("WinMLSlidingWindowCache", 0, 9),
+        ("WinMLStaticCache", 0, 6),
+        ("WinMLStaticCache", 1, 6),
+    ],
+)
+def test_decoder_only_partial_prefill_matches_token_generation(
+    cache_name: str, prefix_len: int, prompt_len: int
+) -> None:
+    from transformers import PretrainedConfig
+
+    import winml.modelkit.models.winml as winml_models
+
+    cache_cls = getattr(winml_models, cache_name)
+    config = PretrainedConfig(num_hidden_layers=1)
+    shape = [1, 1, 8, 1]
+
+    class _Decoder:
+        def __init__(self, width: int) -> None:
+            self.io_config = {
+                "input_names": ["input_ids", "past_0_key"],
+                "input_shapes": [[1, width], shape],
+                "input_types": [np.int64, np.float32],
+            }
+
+        def __call__(self, input_ids, position_ids, attention_mask, past_0_key, past_0_value):
+            # Like the exported graph, update all slots in the fixed-width input.
+            width = self.io_config["input_shapes"][0][1]
+            assert input_ids.shape[1] == width
+            cache = cache_cls.create(config, shape, torch.float32)
+            cache.layers[0].keys = past_0_key.clone()
+            cache.layers[0].values = past_0_value.clone()
+            cache.step = int(position_ids[0, 0])
+            query = cache.get_query_cache_position(shape[2], width)
+            current = (input_ids + position_ids).float()[:, None, :, None]
+            _, values = cache.update(current, current, 0, cache_kwargs={"cache_position": query})
+            # Causal prefix sums expose missing history at every real query position.
+            sums = (values[:, 0, :, 0] * attention_mask).cumsum(dim=1)
+            return {
+                "logits": sums[:, query, None],
+                "present_0_key": current,
+                "present_0_value": current,
+            }
+
+    model = winml_models.WinMLDecoderOnlyModel(
+        {"decoder_prefill": _Decoder(4), "decoder_gen": _Decoder(1)}, config
+    )
+    tokens = torch.arange(1, prefix_len + prompt_len + 1).unsqueeze(0)
+    reference = cache_cls.create(config, shape, torch.float32)
+    expected = torch.cat(
+        [model(input_ids=token, past_key_values=reference).logits for token in tokens.split(1, 1)],
+        dim=1,
+    )
+    cache = cache_cls.create(config, shape, torch.float32)
+    if prefix_len:
+        model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
+    result = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
+
+    torch.testing.assert_close(result.logits, expected[:, prefix_len:])
+    assert cache.step == reference.step
+    torch.testing.assert_close(cache.layers[0].values, reference.layers[0].values)
 
 
 def test_zero_shot_image_classification_accepts_resolved_device() -> None:

@@ -26,8 +26,8 @@ How it works:
 
    - **Prefill** (``input_ids`` has multiple tokens): chunks into
      ``prefill_seq_len`` pieces and runs the prefill ONNX model in a loop.
-     Right-pads the last chunk; only writes real tokens' KV into the cache
-     (padding positions are discarded).  Returns logits for ALL real
+     Pads only the first chunk of an empty cache and writes only real
+     tokens' KV into the cache. Returns logits for ALL real
      positions ``[1, seq_len, vocab]`` — matches HF convention, enabling
      both generation (last-token selection) and perplexity evaluation
      (shifted cross-entropy over all positions).
@@ -337,14 +337,21 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
         seq_len = input_ids.shape[1]
         all_logits: list[torch.Tensor] = []
 
-        for start in range(0, seq_len, self._prefill_seq_len):
-            end = min(start + self._prefill_seq_len, seq_len)
+        # A fixed-width FIFO update appends padding too. Put the short chunk
+        # first so padding never separates cached history from new tokens.
+        width = self._prefill_seq_len
+        prefill_len = min(seq_len, max(0, self._max_cache_len - cache.step))
+        if cache.step:
+            prefill_len -= prefill_len % width
+        first = prefill_len % width or width
+        for end in range(first, prefill_len + 1, width):
+            start = max(0, end - width)
             chunk_len = end - start
 
             padded_ids, position_ids, pad_len = cache.prepare_prefill_chunk(
                 input_ids[:, start:end],
-                start,
-                self._prefill_seq_len,
+                cache.step,
+                width,
             )
             attn_mask = cache.build_decoder_mask(self._max_cache_len, chunk_len)
 
@@ -378,6 +385,12 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
                     t = v if isinstance(v, torch.Tensor) else torch.tensor(v)
                     real_outputs[k] = t[:, :, real, :]
             cache.update_all_layers(real_outputs)
+
+        # Append any remaining tokens individually to avoid padding a populated
+        # cache or evicting history needed by earlier queries in the same chunk.
+        all_logits.extend(
+            self._run_gen(input_ids[:, i : i + 1], cache) for i in range(prefill_len, seq_len)
+        )
 
         return torch.cat(all_logits, dim=1)
 
