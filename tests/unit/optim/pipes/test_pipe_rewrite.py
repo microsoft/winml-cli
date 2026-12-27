@@ -422,6 +422,58 @@ class TestMatMulAddRewrite:
             pytest.skip("No Gemm group found")
         return group
 
+    @pytest.mark.parametrize(
+        ("width", "bias_width"), [(1, 5), (5, 1), (5, 5), ("width", 5), (1, "bias_width")]
+    )
+    def test_matmul_add_rewrite_preserves_bias_broadcast(
+        self, width: int | str, bias_width: int | str
+    ) -> None:
+        """Gemm can broadcast a bias into the product, but cannot expand that product."""
+        import numpy as np
+        import onnxruntime as ort
+
+        graph = oh.make_graph(
+            [
+                oh.make_node("MatMul", ["x", "weight"], ["product"]),
+                oh.make_node("Add", ["bias", "product"], ["out"]),
+            ],
+            "broadcast_bias",
+            [
+                oh.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2, 3, 4]),
+                oh.make_tensor_value_info("weight", onnx.TensorProto.FLOAT, [4, width]),
+                oh.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, [bias_width]),
+            ],
+            [oh.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [2, 3, None])],
+        )
+        model = oh.make_model(graph, opset_imports=[oh.make_opsetid("", 17)])
+        rng = np.random.default_rng(13)
+        feed = {
+            "x": rng.standard_normal((2, 3, 4), dtype=np.float32),
+            "weight": rng.standard_normal(
+                (4, width if isinstance(width, int) else 1), dtype=np.float32
+            ),
+            "bias": rng.standard_normal(
+                bias_width if isinstance(bias_width, int) else 5, dtype=np.float32
+            ),
+        }
+
+        def run(model: onnx.ModelProto) -> np.ndarray:
+            onnx.checker.check_model(model, full_check=True)
+            session = ort.InferenceSession(
+                model.SerializeToString(), providers=["CPUExecutionProvider"]
+            )
+            return session.run(None, feed)[0]
+
+        reference = run(model)
+        rewritten = RewritePipe().process(
+            model, RewritePipe.build_config(matmuladd_reshapegemm=True)
+        )
+        actual = run(rewritten)
+        assert actual.shape == reference.shape
+        np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=1e-6)
+        fused = any(node.op_type == "Gemm" for node in rewritten.graph.node)
+        assert fused == (reference.shape[-1] == feed["weight"].shape[-1])
+
     def test_matmul_add_rewrite_produces_valid_model(self, gemm_group: RewriteGroup) -> None:
         model, _, _ = _build_self_matching_model("MatMulAddPattern")
         cap_name = gemm_group.flag_name

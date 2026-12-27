@@ -183,7 +183,7 @@ class MatMulAddPattern(Pattern):
 
         Validates shape constraints:
         - B must be 2D (like in Gemm)
-        - C must be 1D (like in Gemm)
+        - C must be a vector that broadcasts into the product without expanding it
         - A can be N-dimensional (unlike Gemm which requires 2D)
 
         Args:
@@ -197,21 +197,17 @@ class MatMulAddPattern(Pattern):
         if pattern_result is None:
             return None
 
-        # Validate shape constraints
-        # A (input 0): can be N-dimensional, no constraint
-        # B (input 1): must be 2D
-        # C (input 2): must be 1D
-        input_infos = pattern_result.input_infos
+        weight = pattern_result.input_infos.get("B")
+        bias = pattern_result.input_infos.get("C")
+        if weight is None or weight.shape is None or len(weight.shape) != 2:
+            return None
+        if bias is None or bias.shape is None or len(bias.shape) != 1:
+            return None
 
-        if "B" in input_infos:
-            b_shape = input_infos["B"].shape
-            if b_shape is not None and len(b_shape) != 2:
-                return None  # B must be 2D
-
-        if "C" in input_infos:
-            c_shape = input_infos["C"].shape
-            if c_shape is not None and len(c_shape) != 1:
-                return None  # C must be 1D
+        # Add can expand a width-one product. Gemm fixes its width from B.
+        width = weight.shape[1]
+        if not isinstance(width, int) or width <= 0 or bias.shape[0] not in (1, width):
+            return None
 
         return pattern_result
 
