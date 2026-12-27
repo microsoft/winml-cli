@@ -3620,6 +3620,58 @@ class TestConfigOnnxAutoDetect:
         assert resolved is None
         assert data["compile"] == (saved if saved_device == target["device"] else None)
 
+    @pytest.mark.parametrize("device", ["npu", "cpu"])
+    @pytest.mark.parametrize("bound", [False, True])
+    def test_sparse_onnx_saved_auto_device_requires_supported_target(self, tmp_path, device, bound):
+        from winml.modelkit.session import EPDeviceTarget
+
+        saved = WinMLCompileConfig.for_qnn()
+        saved.ep_config.provider_options["htp_performance_mode"] = "burst"
+        if bound:
+            saved.ep_device = EPDeviceTarget(ep="qnn", device="auto")
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=None):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target={"device": device}
+            )
+        assert resolved is None
+        if device == "cpu":
+            assert data["compile"] is None
+        else:
+            expected = WinMLCompileConfig.for_qnn(device=device)
+            expected.ep_config.provider_options.update(saved.ep_config.provider_options)
+            if bound:
+                expected.ep_device = EPDeviceTarget(ep="qnn", device=device)
+            assert data["compile"] == expected.to_dict()
+
+    @pytest.mark.parametrize(
+        "precision,quant",
+        [
+            (None, None),
+            (None, {"samples": 3}),
+            (None, {"mode": "fp16", "samples": 3}),
+            ("auto", {"samples": 3}),
+            ("w8a16", {"samples": 3}),
+            ("fp32", {"samples": 3}),
+        ],
+    )
+    def test_sparse_onnx_saved_provider_quantization_matches_explicit_ep(
+        self, tmp_path, precision, quant
+    ):
+        target = {"device": "npu"}
+        if precision is not None:
+            target["precision"] = precision
+        ep = "vitisai"
+        override = {"compile": {"execution_provider": ep, "device": target["device"]}}
+        if quant is not None:
+            override["quant"] = quant
+        control = tmp_path / "explicit"
+        control.mkdir()
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=None):
+            expected, _, _ = self._run_sparse_onnx(control, override, target=target | {"ep": ep})
+            actual, _, _ = self._run_sparse_onnx(tmp_path, override, target=target)
+        assert actual["compile"] == expected["compile"]
+        assert actual["quant"] == expected["quant"]
+
     @pytest.mark.parametrize(
         "ep", ["OpenVINOExecutionProvider", "QNNExecutionProvider", "DmlExecutionProvider"]
     )

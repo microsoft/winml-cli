@@ -693,8 +693,35 @@ def generate_onnx_build_config(
             fallback_device = None
             if explicit_targets is not None:
                 preserve_target = compiled or bool(explicit_targets & {"device", "ep"})
-                if not compiled and "device" in explicit_targets and "ep" not in explicit_targets:
+                if (
+                    config.compile is None
+                    and not compiled
+                    and "device" in explicit_targets
+                    and "ep" not in explicit_targets
+                ):
                     fallback_device = device.lower()
+            if "compile" in override:
+                config = _merge_compile_override(
+                    config,
+                    override.pop("compile"),
+                    preserve_target=preserve_target,
+                    fallback_device=fallback_device,
+                )
+                if fallback_device is not None and config.compile is not None:
+                    # The original policy had no EP. Check the saved provider's
+                    # quantization policy before applying any sparse tuning.
+                    from .precision import resolve_precision
+
+                    policy = resolve_precision(
+                        device=fallback_device,
+                        ep=config.compile.ep_config.provider,
+                        precision=precision,
+                        task=task,
+                        backend=backend,
+                    )
+                    if policy.skip_quantization:
+                        config.quant = None
+            if explicit_targets is not None:
                 precision_fields = {"mode", "weight_type", "activation_type", "rtn_bits"}
                 # Tuning alone cannot enable a stage skipped by the target policy.
                 tuning_only = isinstance(quant_override, dict) and precision_fields.isdisjoint(
@@ -709,13 +736,6 @@ def generate_onnx_build_config(
                 elif "precision" in explicit_targets and isinstance(override.get("quant"), dict):
                     for key in precision_fields:
                         override["quant"].pop(key, None)
-            if "compile" in override:
-                config = _merge_compile_override(
-                    config,
-                    override.pop("compile"),
-                    preserve_target=preserve_target,
-                    fallback_device=fallback_device,
-                )
         config = merge_config(config, override)
         if config.compile is not None:
             # A resolved binding takes precedence over flat fields. QAIRT only
@@ -870,12 +890,18 @@ def _merge_compile_override(
         if (
             not saved_ep
             or fallback_device not in EP_SUPPORTED_DEVICES.get(saved_ep, ())
-            or override.get("device", fallback_device) != fallback_device
+            or override.get("device", "auto") not in ("auto", fallback_device)
         ):
             return config
         config.compile = WinMLCompileConfig.for_provider(saved_ep, device=fallback_device)
         if config.compile is None:
             return config
+        # Bind an unpinned device before comparing targets so compatible options
+        # survive and an auto binding cannot override the explicit device.
+        if override.get("device") == "auto":
+            override = {**override, "device": fallback_device}
+            if target is not None:
+                override["ep_device"]["device"] = fallback_device
 
     merged = config.compile.to_dict() if config.compile is not None else {}
     binding = merged.get("ep_device") or {}
