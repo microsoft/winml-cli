@@ -56,6 +56,9 @@ def _ensure_evaluate_transformers_compat() -> None:
 class WinMLEvaluator:
     """Base evaluator. Loads dataset, creates pipeline, runs HF evaluator."""
 
+    # Custom scoring loops can skip rows or consume token blocks instead of samples.
+    _evaluated_samples: int | None = None
+
     def __init__(
         self,
         config: WinMLEvaluationConfig,
@@ -98,7 +101,9 @@ class WinMLEvaluator:
                     )
                 kwargs.pop(key)
 
-        return cast("dict[str, Any]", task_evaluator.compute(**kwargs))
+        metrics = task_evaluator.compute(**kwargs)
+        self._evaluated_samples = len(self.data)
+        return cast("dict[str, Any]", metrics)
 
     def prepare_data(self) -> Dataset:
         """Load dataset, shuffle, sample, and align labels."""

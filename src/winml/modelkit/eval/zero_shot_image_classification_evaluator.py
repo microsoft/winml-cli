@@ -78,6 +78,7 @@ class WinMLZeroShotImageClassificationEvaluator(WinMLEvaluator):
         from .metrics.top_k_accuracy import TopKAccuracyMetric
 
         metric = TopKAccuracyMetric()
+        self._evaluated_samples = 0
 
         for sample in tqdm(self.data, desc="Evaluating", unit="sample"):
             image = sample.get(self._image_col)
@@ -90,5 +91,6 @@ class WinMLZeroShotImageClassificationEvaluator(WinMLEvaluator):
             pred_labels = [r["label"] for r in results]
 
             metric.update(pred_labels, self._candidate_labels[label_idx])
+            self._evaluated_samples += 1
 
         return metric.compute()
