@@ -434,29 +434,34 @@ class TestResultContract:
 
 
 class TestProcessLifecycle:
-    if sys.platform == "win32":
+    @pytest.mark.parametrize("failure", ["setup", "terminate"])
+    def test_failed_job_operation_closes_handle(self, runner, monkeypatch, failure) -> None:
+        import ctypes
 
-        @pytest.mark.parametrize("failure", ["setup", "terminate"])
-        def test_failed_job_operation_closes_handle(self, runner, monkeypatch, failure) -> None:
-            import ctypes
+        kernel = MagicMock()
+        handle = 1 << 32  # Exercise a handle wider than a C int.
+        kernel.CreateJobObjectW.return_value = handle
+        kernel.NtResumeProcess.return_value = 0
+        if failure == "setup":
+            kernel.AssignProcessToJobObject.side_effect = OSError("assignment failed")
+        kernel.TerminateJobObject.return_value = False
+        monkeypatch.setattr(runner.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+        if not hasattr(ctypes, "WinError"):
+            monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+            monkeypatch.setattr(ctypes, "WinError", OSError, raising=False)
 
-            kernel = MagicMock()
-            handle = 1 << 32  # Exercise a handle wider than a C int.
-            kernel.CreateJobObjectW.return_value = handle
-            kernel.NtResumeProcess.return_value = 0
-            if failure == "setup":
-                kernel.AssignProcessToJobObject.side_effect = OSError("assignment failed")
-            kernel.TerminateJobObject.return_value = False
-            monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel)
+        with (
+            pytest.raises(OSError),
+            contextlib.closing(runner._ProcessTreeGuard(MagicMock(_handle=123))) as guard,
+        ):
+            guard.terminate()
 
-            with (
-                pytest.raises(OSError),
-                contextlib.closing(runner._ProcessTreeGuard(MagicMock(_handle=123))) as guard,
-            ):
-                guard.terminate()
-
-            kernel.CloseHandle.assert_called_once()
-            assert kernel.CloseHandle.call_args.args[0].value == handle
+        kernel.AssignProcessToJobObject.assert_called_once()
+        if failure == "terminate":
+            kernel.TerminateJobObject.assert_called_once()
+        kernel.CloseHandle.assert_called_once()
+        assert kernel.CloseHandle.call_args.args[0].value == handle
 
     def test_guard_setup_failure_cleans_spawned_process(self, runner, monkeypatch) -> None:
         cleaned: list[int] = []
@@ -499,6 +504,7 @@ class TestProcessLifecycle:
         with pytest.raises(ValueError, match="Out of range float values"):
             runner._write_json(tmp_path / "result.json", {"value": float("nan")})
 
+    # Only Windows jobs kill orphaned descendants on handle close if termination fails.
     @pytest.mark.parametrize("job_failure", [False, True] if sys.platform == "win32" else [False])
     def test_timeout_kills_descendant_holding_output_pipe(
         self, runner, monkeypatch, job_failure
