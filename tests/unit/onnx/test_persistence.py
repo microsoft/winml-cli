@@ -338,6 +338,7 @@ class TestSaveOnnx:
         assert step2_path.exists()
         assert f"{step1_path.name}.data" in caplog.text
         assert "copy_onnx_model" in caplog.text
+        assert "sparse" in caplog.text and "function" in caplog.text
 
         # Verify that external data markers were preserved in the re-saved model
         resaved = onnx.load(str(step2_path), load_external_data=False)
@@ -446,6 +447,58 @@ class TestSaveOnnx:
         assert sidecar.read_bytes() == original
         nested = load_onnx(source).functions[0].node[0].attribute[0].g
         assert uses_external_data(nested.initializer[0])
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_function_default_preserves_sidecar(self, tmp_path: Path, nested: bool) -> None:
+        model = _make_model_with_initializer()
+        source = tmp_path / "source.onnx"
+        sidecar = source.with_suffix(".onnx.data")
+        tensor = _make_model_with_two_initializers().graph.initializer[0]
+        expected = tensor.raw_data
+        external_data_helper.set_external_data(tensor, location=sidecar.name)
+        external_data_helper.save_external_data(tensor, str(tmp_path))
+        tensor.ClearField("raw_data")
+        default = helper.make_graph(
+            [helper.make_node("Constant", [], [tensor.name], value=tensor)],
+            "default",
+            [],
+            [helper.make_tensor_value_info(tensor.name, tensor.data_type, tensor.dims)],
+        )
+        model.functions.append(
+            helper.make_function(
+                "local",
+                "Fallback",
+                ["x"],
+                ["y"],
+                [helper.make_node("Identity", ["x"], ["y"])],
+                model.opset_import,
+                attribute_protos=[helper.make_attribute("fallback", default if nested else tensor)],
+            )
+        )
+        onnx.save_model(model, source)
+        save_onnx(load_onnx(source, load_weights=False), source, threshold_size=0)
+
+        assert sidecar.read_bytes() == expected
+        assert load_onnx(source, load_weights=False).functions == model.functions
+
+    def test_repeated_inline_saves_restore_function_metadata(self, tmp_path: Path) -> None:
+        model = _make_model_with_initializer()
+        tensor = model.graph.initializer[0]
+        sidecar = tmp_path / "weights.bin"
+        value = numpy_helper.to_array(tensor).copy()
+        node = helper.make_node("Constant", [], [tensor.name], value=tensor)
+        external_data_helper.set_external_data(node.attribute[0].t, location=sidecar.name)
+        model.functions.append(
+            helper.make_function("local", "Value", [], node.output, [node], model.opset_import)
+        )
+        onnx.save_model(model, tmp_path / "source.onnx")
+        edited = model.functions[0].node[0].attribute[0].t
+        edited.raw_data = (value * 2).tobytes()
+        before = model.SerializeToString()
+        for _ in range(2):
+            save_onnx(model, tmp_path / "output.onnx", location=sidecar.name)
+            assert model.SerializeToString() == before
+            assert sidecar.read_bytes() == value.tobytes()
 
     @pytest.mark.parametrize("use_external_data", [True, False])
     def test_small_loaded_marker_is_relocated_without_old_offset(
@@ -592,13 +645,17 @@ class TestSaveOnnx:
         np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[0]), second)
 
     @pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+    @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("edit", ["unloaded", "raw", "typed"])
     def test_graph_destination_cannot_overwrite_external_weights(
-        self, tmp_path: Path, alias: str, edit: str
+        self, tmp_path: Path, alias: str, nested: bool, edit: str
     ) -> None:
         source = tmp_path / "source.onnx"
-        weights = tmp_path / "weights.onnx"
-        save_onnx(_make_model_with_initializer(), source, threshold_size=0, location=weights.name)
+        directory = tmp_path / "data" if nested else tmp_path
+        directory.mkdir(exist_ok=True)
+        weights = directory / "weights.onnx"
+        location = weights.relative_to(tmp_path).as_posix()
+        save_onnx(_make_model_with_initializer(), source, threshold_size=0, location=location)
         original = load_onnx(source)
         graph = load_onnx(source, load_weights=False)
         if edit != "unloaded":
@@ -608,21 +665,38 @@ class TestSaveOnnx:
             else:
                 graph.graph.initializer[0].float_data.extend(updated.tolist())
 
-        destination = weights if alias == "direct" else tmp_path / "alias.onnx"
+        destination = weights if alias == "direct" else directory / "alias.onnx"
         if alias == "hardlink":
             destination.hardlink_to(weights)
         elif alias == "symlink":
             destination.symlink_to(weights)
         destination.with_suffix(".onnx.data").write_bytes(source.read_bytes())
-        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
 
-        with pytest.raises(ONNXSaveError, match="overlaps") as exc:
+        with pytest.raises(ONNXSaveError, match="external weights") as exc:
             save_onnx(graph, destination, threshold_size=0)
 
         assert exc.value.path == destination
         assert destination.samefile(weights)
-        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
         assert load_onnx(source) == original
+
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_oversized_inline_fallback_preserves_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mixed: bool
+    ) -> None:
+        model = _make_model_with_two_initializers() if mixed else _make_model_with_initializer()
+        updated = numpy_helper.to_array(model.graph.initializer[0]) * 2
+        source = tmp_path / "source.onnx"
+        save_onnx(model, source, threshold_size=0)
+        model.graph.initializer[0].raw_data = updated.tobytes()
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        # Exercise the protobuf limit without allocating a multi-gigabyte model.
+        monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", updated.nbytes)
+        with pytest.raises(ONNXSaveError, match="unused sidecar") as exc:
+            save_onnx(model, source, threshold_size=0)
+        assert exc.value.path == source
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
 
     @pytest.mark.parametrize("location", [None, "weights.bin"])
     def test_graph_only_resave_preserves_sidecar(

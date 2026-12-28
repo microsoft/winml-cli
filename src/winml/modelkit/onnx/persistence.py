@@ -28,6 +28,8 @@ from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
+    from google.protobuf.message import Message
+
 
 logger = logging.getLogger(__name__)
 
@@ -158,45 +160,37 @@ def load_onnx(
     return model
 
 
-def _extra_tensors(
-    graph: onnx.GraphProto | onnx.FunctionProto, *, in_function: bool = False
-) -> Iterator[onnx.TensorProto]:
-    """Find sparse components and local function initializers omitted by ONNX 1.20."""
-    if isinstance(graph, onnx.GraphProto):
-        if in_function:
-            yield from graph.initializer
-        for sparse in graph.sparse_initializer:
-            yield sparse.values
-            yield sparse.indices
-    for node in graph.node:
-        for attr in node.attribute:
-            if attr.HasField("sparse_tensor"):
-                yield attr.sparse_tensor.values
-                yield attr.sparse_tensor.indices
-            for sparse in attr.sparse_tensors:
-                yield sparse.values
-                yield sparse.indices
-            if attr.HasField("g"):
-                yield from _extra_tensors(attr.g, in_function=in_function)
-            for nested in attr.graphs:
-                yield from _extra_tensors(nested, in_function=in_function)
+def _model_tensors(model: onnx.ModelProto) -> Iterator[onnx.TensorProto]:
+    """Visit each tensor once, including sparse components and function defaults."""
+    pending: list[Message] = [model]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, onnx.TensorProto):
+            yield item
+            continue
+        for field, value in item.ListFields():
+            if field.message_type is not None:
+                pending.extend(value if field.is_repeated else (value,))
 
 
 def _prepare_external_data(
     model: onnx.ModelProto,
 ) -> tuple[list[onnx.TensorProto], set[str], list[onnx.TensorProto]]:
     """Separate rewritable raw tensors, unresolved locations and inline-only edits."""
-    loaded: list[onnx.TensorProto] = []
+    # ONNX can write only tensors its helper visits. In 1.20 it visits function
+    # attributes twice and omits other tensors, including default attributes.
+    loaded = {
+        id(tensor): tensor
+        for tensor in _get_all_tensors(model)
+        if uses_external_data(tensor) and tensor.HasField("raw_data")
+    }
     locations: set[str] = set()
     inline_edits: list[onnx.TensorProto] = []
 
-    def prepare(tensor: onnx.TensorProto, *, writable: bool) -> None:
-        if not uses_external_data(tensor):
-            return
-        if writable and tensor.HasField("raw_data"):
-            loaded.append(tensor)
-            return
-        if not (
+    for tensor in _model_tensors(model):
+        if not uses_external_data(tensor) or id(tensor) in loaded:
+            continue
+        if (
             tensor.HasField("raw_data")
             or tensor.float_data
             or tensor.int32_data
@@ -205,20 +199,12 @@ def _prepare_external_data(
             or tensor.double_data
             or tensor.uint64_data
         ):
+            inline_edits.append(tensor)
+        else:
             locations.update(
                 entry.value for entry in tensor.external_data if entry.key == "location"
             )
-            return
-
-        inline_edits.append(tensor)
-
-    for tensor in _get_all_tensors(model):
-        prepare(tensor, writable=True)
-    graphs: tuple[onnx.GraphProto | onnx.FunctionProto, ...] = (model.graph, *model.functions)
-    for graph in graphs:
-        for tensor in _extra_tensors(graph, in_function=isinstance(graph, onnx.FunctionProto)):
-            prepare(tensor, writable=False)
-    return loaded, locations, inline_edits
+    return list(loaded.values()), locations, inline_edits
 
 
 @contextmanager
@@ -253,7 +239,10 @@ def save_onnx(
     If any external weights are unloaded, preserve their references. Loaded
     weights can use a new, unreferenced sidecar when they reach the threshold.
     Otherwise they stay inline. Existing sidecars are never copied to another
-    directory. Use ``copy_onnx_model`` to copy a model together with its weights.
+    directory. Use ``copy_onnx_model`` for ordinary dense weights. Copy sparse
+    weights, local function graph initializers and function defaults separately.
+    To replace an existing graph, its external references must be available
+    beside the destination so overlap with the weights can be checked.
 
     Args:
         model: The ``onnx.ModelProto`` to save.
@@ -282,10 +271,17 @@ def save_onnx(
         if entry.key == "location"
     )
     destination = path.resolve()
+    replacing = path.exists()
     for weight in weights:
-        if destination == weight.resolve() or (
-            path.exists() and weight.exists() and path.samefile(weight)
-        ):
+        # A bare ModelProto does not retain its source directory. A missing
+        # relative reference could be the very file we are about to replace.
+        if replacing and not weight.is_file():
+            raise ONNXSaveError(
+                f"Cannot verify external weights at {weight} before replacing {path}. "
+                "Save to a new graph path or copy the weights first.",
+                path=path,
+            )
+        if destination == weight.resolve() or (replacing and path.samefile(weight)):
             raise ONNXSaveError(f"Graph destination overlaps external weights: {path}", path=path)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -294,8 +290,9 @@ def save_onnx(
         missing = sorted(loc for loc in locations if not (path.parent / loc).is_file())
         if missing:
             logger.warning(
-                "External data missing beside %s: %s. Use copy_onnx_model to copy the model "
-                "with its weights.",
+                "External data missing beside %s: %s. Use copy_onnx_model for ordinary dense "
+                "weights. Copy sparse weights, local function graph initializers and function "
+                "defaults separately.",
                 path,
                 ", ".join(missing),
             )
@@ -364,6 +361,15 @@ def save_onnx(
             _raise_save_error(e, path)
     else:
         logger.debug("Saving ONNX model without writing sidecars to %s", path)
+        if mixed or loaded:
+            raw_size = sum(len(tensor.raw_data) for tensor in _model_tensors(model))
+            if raw_size >= onnx.checker.MAXIMUM_PROTOBUF:
+                raise ONNXSaveError(
+                    f"Inline weights exceed the protobuf size limit for {path}. "
+                    "Set use_external_data=True, threshold_size=0 and choose an unused sidecar "
+                    "location.",
+                    path=path,
+                )
         try:
             with _inline_tensor_edits(inline_edits + loaded):
                 onnx.save_model(model, str(path))
