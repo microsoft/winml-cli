@@ -75,13 +75,15 @@ def build_onnx_model(
         ValueError: If onnx_path is not a file or config validation fails.
         RuntimeError: If a pipeline stage fails.
     """
-    hack_max_optim_iterations: int = kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = kwargs.pop("allow_unsupported_nodes", False)
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = kwargs.get("skip_optimize", False)
     onnx_kwargs = {
         "use_external_data": kwargs.get("use_external_data", True),
     }
 
     onnx_path = Path(onnx_path)
+    original_input: Path | None = kwargs.pop("_original_input", None)
     output_dir = Path(output_dir)
 
     # =========================================================================
@@ -129,30 +131,49 @@ def build_onnx_model(
 
     # Rebuild: clean old ONNX artifacts to prevent stale files
     if rebuild:
-        _clean_rebuild_outputs(
+        plan = _clean_rebuild_outputs(
             output_dir,
             optimized_path,
             quantized_path,
             compiled_path,
             final_path,
+            config=config,
             source=onnx_path,
-            metadata=(config_path, analyze_result_path, manifest_path),
+            metadata=(config_path, manifest_path),
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=hack_max_optim_iterations,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                result = build_onnx_model(
+                    onnx_path=staging.parent / "input" / onnx_path.name,
+                    _original_input=onnx_path,
+                    config=config,
+                    output_dir=staging,
+                    rebuild=False,
+                    ep=ep,
+                    device=device,
+                    cache_key=cache_key,
+                    **kwargs,
+                )
+            return result._published_to(output_dir)
 
     stages_completed: list[str] = []
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Copy input ONNX to output dir as starting point
-    current_path = output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
+    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
+    current_path = onnx_path
+    if not rebuild and original_input is None:
+        current_path = output_dir / onnx_path.name
+        if current_path.resolve() != onnx_path.resolve():
+            copy_onnx_model(onnx_path, current_path)
 
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
     # Shared with build_hf_model via ``common.run_build_stages``.
     # =========================================================================
-    skip_optimize: bool = kwargs.pop("skip_optimize", False)
     stages = run_build_stages(
         current_path=current_path,
         optimized_path=optimized_path,
@@ -209,7 +230,7 @@ def build_onnx_model(
 
     manifest = WinMLManifest(
         source="onnx",
-        input_onnx=str(onnx_path),
+        input_onnx=str(original_input or onnx_path),
         timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         elapsed_seconds=round(elapsed, 3),
         final_artifact=final_path.name,

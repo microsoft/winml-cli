@@ -1643,12 +1643,14 @@ def _run_single_build(
         final_path = resolved_dir / final_name
         converter = None
         if config.convert is not None:
-            from .export import _get_exporter
+            from ..export.cgc import CGCExporter
 
-            converter = _get_exporter(
-                config.convert.target,
+            options = cli_utils.parse_options(
                 tuple(f"{key}={value}" for key, value in config.convert.options.items()),
+                CGCExporter.options_type,
+                param_hint="--cgc-options",
             )
+            converter = CGCExporter(options)
         conversion_path = final_path.with_suffix(".mlir")
         if _is_onnx:
             assert model_id is not None  # _is_onnx implies this
@@ -1671,6 +1673,9 @@ def _run_single_build(
                 model_id=model_id,
                 output_dir=resolved_dir,
                 rebuild=rebuild,
+                conversion_outputs=(
+                    converter.output_artifacts(conversion_path) if rebuild and converter else ()
+                ),
                 cache_key=cache_key,
                 ep=ep,
                 device=device,
@@ -1723,6 +1728,12 @@ def _safe_size(path: Path) -> int:
         return 0
 
 
+def _show_artifact(sl: Any, path: Path, publish_dir: Path | None) -> None:
+    """Show the published location and measure the file where it was built."""
+    display_path = publish_dir / path.name if publish_dir is not None else path
+    sl.artifact(str(display_path), _safe_size(path))
+
+
 def _show_io(sl: Any, config: WinMLBuildConfig) -> None:
     """Show I/O tensors in a StageLive."""
     export_cfg = config.export
@@ -1760,6 +1771,7 @@ def _run_optimize_stage(
     analyze_output_path: Path | None = None,
     allow_unsupported_nodes: bool = False,
     skip_optimize: bool = False,
+    publish_dir: Path | None = None,
 ) -> tuple[Path, float]:
     """Run the optimize stage inside a StageLive context.
 
@@ -1900,7 +1912,7 @@ def _run_optimize_stage(
             sl.detail(f"[dim]Autoconf {conv_str} after {analyze_iters} iteration(s)[/dim]")
 
         sl.set_done(opt_elapsed)
-        sl.artifact(str(optimized_path), _safe_size(optimized_path))
+        _show_artifact(sl, optimized_path, publish_dir)
         sl.blank()
 
     stage_timings.append(("Optimize", opt_elapsed))
@@ -1913,6 +1925,7 @@ def _run_quantize_stage(
     current_path: Path,
     quantized_path: Path,
     stage_timings: list[tuple[str, float | None]],
+    publish_dir: Path | None = None,
 ) -> Path:
     """Run the quantize stage (if quant is configured).
 
@@ -2014,7 +2027,7 @@ def _run_quantize_stage(
                 f"  [dim](weight/activation)[/dim]",
             )
 
-        sl.artifact(str(quantized_path), _safe_size(quantized_path))
+        _show_artifact(sl, quantized_path, publish_dir)
         sl.blank()
 
     stage_timings.append((stage_name, elapsed))
@@ -2027,6 +2040,7 @@ def _run_compile_stage(
     current_path: Path,
     compiled_path: Path,
     stage_timings: list[tuple[str, float | None]],
+    publish_dir: Path | None = None,
 ) -> Path:
     """Run the compile stage inside a StageLive context (if compile is configured).
 
@@ -2086,10 +2100,7 @@ def _run_compile_stage(
         except Exception:
             logger.debug("Could not load graph summary", exc_info=True)
 
-        sl.artifact(
-            str(compiled_path),
-            _safe_size(compiled_path),
-        )
+        _show_artifact(sl, compiled_path, publish_dir)
     stage_timings.append(("Compile", _compile_elapsed))
     return current_path
 
@@ -2131,6 +2142,8 @@ def _build_hf_pipeline(
     device: str | None,
     extra_kwargs: dict[str, Any],
     preloaded_hf_config: Any | None = None,
+    conversion_outputs: tuple[Path, ...] = (),
+    publish_dir: Path | None = None,
 ) -> list[tuple[str, float | None]] | None:
     """HF build pipeline with cascading StageLive per stage.
 
@@ -2142,9 +2155,9 @@ def _build_hf_pipeline(
     from ..onnx import copy_onnx_model
     from ..utils.console import StageLive
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
     model_label = model_id or "random-init"
 
     # ── Validate + setup ─────────────────────────────────────────
@@ -2177,9 +2190,34 @@ def _build_hf_pipeline(
     if rebuild:
         from ..build.common import _clean_rebuild_outputs
 
-        _clean_rebuild_outputs(
-            output_dir, export_path, optimized_path, quantized_path, compiled_path, final_path
+        plan = _clean_rebuild_outputs(
+            output_dir,
+            optimized_path,
+            quantized_path,
+            compiled_path,
+            final_path,
+            config=config,
+            export=export_path,
+            metadata=(config_path, *conversion_outputs),
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=max_iters,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                return _build_hf_pipeline(
+                    config=config,
+                    model_id=model_id,
+                    output_dir=staging,
+                    rebuild=False,
+                    cache_key=cache_key,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                    preloaded_hf_config=preloaded_hf_config,
+                    conversion_outputs=conversion_outputs,
+                    publish_dir=output_dir,
+                )
 
     current_path = export_path
 
@@ -2215,7 +2253,7 @@ def _build_hf_pipeline(
         if config.loader.task:
             sl.kv("Task:", f"[cyan]{config.loader.task}[/cyan]")
         _show_io(sl, config)
-        sl.artifact(str(export_path), _safe_size(export_path))
+        _show_artifact(sl, export_path, publish_dir)
         sl.blank()
 
     stage_timings.append(("Export", _export_elapsed))
@@ -2230,6 +2268,7 @@ def _build_hf_pipeline(
         max_iters=max_iters,
         stage_timings=stage_timings,
         show_io_first=False,
+        publish_dir=publish_dir,
         analyze_output_path=analyze_result_path,
         allow_unsupported_nodes=allow_unsupported_nodes,
         skip_optimize=skip_optimize or config.skip_optimize,
@@ -2252,6 +2291,7 @@ def _build_hf_pipeline(
         current_path=current_path,
         quantized_path=quantized_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Compile stage ────────────────────────────────────────────
@@ -2260,6 +2300,7 @@ def _build_hf_pipeline(
         current_path=current_path,
         compiled_path=compiled_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Finalize ─────────────────────────────────────────────────
@@ -2280,6 +2321,7 @@ def _build_onnx_pipeline(
     extra_kwargs: dict[str, Any],
     cache_key: str | None = None,
     conversion_outputs: tuple[Path, ...] = (),
+    publish_dir: Path | None = None,
 ) -> list[tuple[str, float | None]] | None:
     """ONNX build pipeline with cascading StageLive per stage.
 
@@ -2288,10 +2330,11 @@ def _build_onnx_pipeline(
     """
     from ..build.common import _clean_rebuild_outputs, ensure_pre_quantized_stamped
     from ..onnx import copy_onnx_model, is_quantized_onnx
+    from ..utils import MANIFEST_FILENAME, WinMLManifest
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
 
     # ── Validate + setup ─────────────────────────────────────────
     if not onnx_path.exists():
@@ -2311,6 +2354,7 @@ def _build_onnx_pipeline(
     final_path = output_dir / f"{prefix}model.onnx"
     config_path = output_dir / f"{prefix}winml_build_config.json"
     analyze_result_path = output_dir / f"{prefix}analyze_result.json"
+    manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}" if cache_key else None
 
     # Reuse check
     if final_path.exists() and not rebuild:
@@ -2320,21 +2364,43 @@ def _build_onnx_pipeline(
     stage_timings: list[tuple[str, float | None]] = []
 
     if rebuild:
-        _clean_rebuild_outputs(
+        metadata = (config_path, *conversion_outputs)
+        if manifest_path is not None:
+            metadata += (manifest_path,)
+        plan = _clean_rebuild_outputs(
             output_dir,
             optimized_path,
             quantized_path,
             compiled_path,
             final_path,
+            config=config,
             source=onnx_path,
-            metadata=(config_path, analyze_result_path, *conversion_outputs),
+            metadata=metadata,
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=max_iters,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                return _build_onnx_pipeline(
+                    config=config,
+                    onnx_path=staging.parent / "input" / onnx_path.name,
+                    output_dir=staging,
+                    rebuild=False,
+                    cache_key=cache_key,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                    conversion_outputs=conversion_outputs,
+                    publish_dir=output_dir,
+                )
 
     # A raw model.onnx in a shared cache shadows the keyed build during lookup.
-    # Keep the standalone output layout, but read cached inputs directly.
-    current_path = onnx_path if cache_key else output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
+    current_path = onnx_path
+    if not cache_key and not rebuild and publish_dir is None:
+        current_path = output_dir / onnx_path.name
+        if current_path.resolve() != onnx_path.resolve():
+            copy_onnx_model(onnx_path, current_path)
 
     if not config.is_cgc:
         # Keep the CLI ONNX path aligned with the library build paths: if a user
@@ -2355,6 +2421,7 @@ def _build_onnx_pipeline(
         max_iters=max_iters,
         stage_timings=stage_timings,
         show_io_first=True,
+        publish_dir=publish_dir,
         analyze_output_path=analyze_result_path,
         allow_unsupported_nodes=allow_unsupported_nodes,
         skip_optimize=skip_optimize or config.skip_optimize,
@@ -2368,6 +2435,7 @@ def _build_onnx_pipeline(
         current_path=current_path,
         quantized_path=quantized_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Compile stage ────────────────────────────────────────────
@@ -2376,10 +2444,20 @@ def _build_onnx_pipeline(
         current_path=current_path,
         compiled_path=compiled_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Finalize ─────────────────────────────────────────────────
     if current_path != final_path:
         copy_onnx_model(current_path, final_path)
+
+    # Directory lookups use the manifest to distinguish tasks for the same input graph.
+    if manifest_path is not None:
+        WinMLManifest(
+            source="onnx",
+            task=config.loader.task,
+            cache_key=cache_key,
+            final_artifact=final_path.name,
+        ).save(manifest_path)
 
     return stage_timings

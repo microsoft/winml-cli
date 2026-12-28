@@ -24,7 +24,7 @@ import gc
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +71,16 @@ class BuildResult:
     elapsed: float = 0.0
     reused: bool = False
     manifest_path: Path | None = None
+
+    def _published_to(self, output_dir: Path) -> BuildResult:
+        """Point a staged build's result at its published artifacts."""
+        return replace(
+            self,
+            output_dir=output_dir,
+            final_onnx_path=output_dir / self.final_onnx_path.name,
+            config_path=output_dir / self.config_path.name,
+            manifest_path=output_dir / self.manifest_path.name if self.manifest_path else None,
+        )
 
 
 # =============================================================================
@@ -140,8 +150,9 @@ def build_hf_model(
             after analyzer convergence.
     """
     # TODO: Move hack_max_optim_iterations to global env config
-    hack_max_optim_iterations: int = kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = kwargs.pop("allow_unsupported_nodes", False)
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = kwargs.get("skip_optimize", False)
 
     # ONNX-level kwargs forwarded to export, optimize, quantize stages
     onnx_kwargs = {
@@ -176,6 +187,7 @@ def build_hf_model(
     compiled_path = output_dir / _name("compiled.onnx")
     final_path = output_dir / _name("model.onnx")
     config_path = output_dir / _name("winml_build_config.json")
+    analyze_result_path = output_dir / _name("analyze_result.json")
     manifest_path = output_dir / _name(MANIFEST_FILENAME)
 
     # Check for existing artifact (skip build if present and not rebuilding)
@@ -191,9 +203,39 @@ def build_hf_model(
 
     # Rebuild: clean old ONNX artifacts to prevent stale files from skipped stages
     if rebuild:
-        _clean_rebuild_outputs(
-            output_dir, export_path, optimized_path, quantized_path, compiled_path, final_path
+        plan = _clean_rebuild_outputs(
+            output_dir,
+            optimized_path,
+            quantized_path,
+            compiled_path,
+            final_path,
+            config=config,
+            export=export_path,
+            metadata=(config_path, manifest_path),
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=hack_max_optim_iterations,
+            skip_build=skip_build,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                result = build_hf_model(
+                    config=config,
+                    output_dir=staging,
+                    model_id=model_id,
+                    pytorch_model=pytorch_model,
+                    rebuild=False,
+                    skip_build=skip_build,
+                    trust_remote_code=trust_remote_code,
+                    random_init=random_init,
+                    cache_key=cache_key,
+                    ep=ep,
+                    device=device,
+                    model_type=model_type,
+                    hf_config=hf_config,
+                    **kwargs,
+                )
+            return result._published_to(output_dir)
 
     stages_completed: list[str] = []
     stages_skipped: list[str] = []
@@ -243,7 +285,6 @@ def build_hf_model(
     # [3]-[6] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
     # Shared with build_onnx_model via ``common.run_build_stages``.
     # =========================================================================
-    skip_optimize: bool = kwargs.pop("skip_optimize", False)
     if skip_build:
         copy_onnx_model(export_path, final_path)
         config_path.write_text(json.dumps(config.to_dict(), indent=2))
@@ -266,7 +307,7 @@ def build_hf_model(
             hack_max_optim_iterations=hack_max_optim_iterations,
             skip_optimize=skip_optimize or config.skip_optimize,
             allow_unsupported_nodes=allow_unsupported_nodes,
-            analyze_result_path=output_dir / _name("analyze_result.json"),
+            analyze_result_path=analyze_result_path,
             onnx_kwargs=onnx_kwargs,
         )
     stages_completed.extend(stages.stages_completed)

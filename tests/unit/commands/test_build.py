@@ -1932,7 +1932,7 @@ class TestBuildPipelineStageControls:
             patch("winml.modelkit.build.common.analyze_onnx", return_value=analysis) as analyze,
             patch("winml.modelkit.quant.quantize_onnx", side_effect=convert_payload) as quantize,
             patch("winml.modelkit.compiler.compile_onnx", side_effect=convert_payload) as compile_,
-            patch("winml.modelkit.utils.console.StageLive"),
+            patch("winml.modelkit.utils.console.StageLive") as live,
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="CPUExecutionProvider", device="cpu"),
@@ -1945,6 +1945,7 @@ class TestBuildPipelineStageControls:
                 "analyze": analyze,
                 "quantize": quantize,
                 "compile": compile_,
+                "progress": live.return_value.__enter__.return_value,
             }
 
     def _invoke_pipeline(
@@ -2028,6 +2029,149 @@ class TestBuildPipelineStageControls:
         assert (output_dir / optimized_name).is_file()
         assert (output_dir / "model.onnx").is_file()
 
+    def test_invalid_freeze_dims_reports_usage_error(self, tmp_path):
+        from click import UsageError
+
+        source = tmp_path / "input.onnx"
+        self._write_model(source, "raw")
+        result = _invoke(
+            [
+                "-m",
+                str(source),
+                "-o",
+                str(tmp_path / "output"),
+                "--backend",
+                "cgc",
+                "--export-type",
+                "generic",
+                "--cgc-options",
+                "freeze-dims=batch=0",
+            ]
+        )
+        assert result.exit_code == UsageError.exit_code, result.output
+        assert "freeze-dims" in result.output
+        assert "Export failed" not in result.output
+
+    @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
+    @pytest.mark.parametrize(
+        ("flags", "config_skip"),
+        [
+            (("--max-optim-iterations", "0"), False),
+            (("--no-analyze", "--max-optim-iterations", "5"), False),
+            (("--no-optimize",), False),
+            ((), True),
+        ],
+    )
+    def test_rebuild_preserves_unused_analysis_output(
+        self, tmp_path, payloads, input_kind, flags, config_skip
+    ):
+        out = tmp_path / "out"
+        out.mkdir()
+        other = out / "reference.onnx"
+        self._write_model(other, "raw")
+        original = other.read_bytes()
+        analysis = out / "analyze_result.json"
+        analysis.hardlink_to(other)
+
+        self._invoke_pipeline(
+            tmp_path, payloads, input_kind, "fp16", ("--rebuild", *flags), config_skip=config_skip
+        )
+
+        assert analysis.samefile(other)
+        assert other.read_bytes() == original
+        payloads["analyze"].assert_not_called()
+
+    @pytest.mark.parametrize(
+        "filename",
+        ["model.mlir", "model.mlir.data", "model_metadata.json", "winml_build_config.json"],
+    )
+    @pytest.mark.parametrize("owner", ["input", "link", "neighbor"])
+    def test_cli_rebuild_protects_input_at_conversion_outputs(self, tmp_path, filename, owner):
+        import numpy as np
+        from onnx import helper, numpy_helper, save_model
+
+        from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.config import WinMLBuildConfig
+        from winml.modelkit.export import WinMLExportConfig
+        from winml.modelkit.export.cgc import CGCExporter
+
+        config = WinMLBuildConfig.from_dict({"export": None})
+        config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
+        source = tmp_path / "source.onnx"
+        output = tmp_path / "out"
+        output.mkdir()
+        target = output / filename
+        if owner == "link":
+            # Serialize as binary ONNX before moving to a possibly JSON-named target.
+            self._write_model(source, "raw")
+            source.rename(target)
+            source.symlink_to(target)
+            error = "Input model"
+        else:
+            graph_path = source
+            if owner == "neighbor":
+                config.export = WinMLExportConfig()
+                config.loader.task = "feature-extraction"
+                graph_path = output / "reference.onnx"
+                error = "reference.onnx"
+            else:
+                error = "Input weights"
+            tensor = numpy_helper.from_array(np.arange(16, dtype=np.float32), name="weights")
+            graph = helper.make_graph([], "fixture", [], [], initializer=[tensor])
+            save_model(
+                helper.make_model(graph),
+                graph_path,
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=target.relative_to(graph_path.parent).as_posix(),
+                size_threshold=0,
+            )
+        original = target.read_bytes()
+        previous = output / "model.onnx"
+        self._write_model(previous, "raw")
+        with (
+            patch("winml.modelkit.build.hf._load_model", side_effect=AssertionError),
+            patch.object(CGCExporter, "export_onnx") as convert,
+            pytest.raises(ValueError, match=error),
+        ):
+            _run_single_build(
+                config=config,
+                config_file=None,
+                model_id=str(source),
+                is_onnx=owner != "neighbor",
+                resolved_dir=output,
+                rebuild=True,
+                cache_key=None,
+                ep=None,
+                device=None,
+                extra_kwargs={"skip_optimize": True},
+            )
+        convert.assert_not_called()
+        assert target.read_bytes() == original
+        assert previous.is_file()
+
+    @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
+    def test_staged_rebuild_reports_published_artifacts(self, tmp_path, payloads, input_kind):
+        output = self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
+        published = {
+            path: path.stat().st_size
+            for path in output.glob("*.onnx")
+            if path.name not in {"input.onnx", "model.onnx"}
+        }
+        reported = {
+            Path(call.args[0]): call.args[1]
+            for call in payloads["progress"].artifact.call_args_list
+        }
+        assert published
+        assert reported == published
+
+    @pytest.mark.parametrize("flags", [("--rebuild",), ("--rebuild", "--no-compile"), ()])
+    def test_only_first_build_copies_onnx_input(self, tmp_path, payloads, flags):
+        output = self._invoke_pipeline(tmp_path, payloads, "onnx", "fp16", flags)
+        source = tmp_path / "input.onnx"
+        assert (output / source.name).exists() == ("--rebuild" not in flags)
+        assert (output / "model.onnx").read_bytes() == source.read_bytes()
+
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
     def test_rebuild_keeps_other_models_in_output_directory(self, tmp_path, payloads, input_kind):
         out = tmp_path / "out"
@@ -2035,11 +2179,24 @@ class TestBuildPipelineStageControls:
         other = out / "reference.onnx"
         self._write_model(other, "raw")
         original = other.read_bytes()
+        previous = out / "model.onnx"
+        self._write_model(previous, "qdq")
+        before = previous.read_bytes()
+        compile_payload = payloads["compile"].side_effect
+
+        def compile_with_previous_model(**kwargs):
+            assert previous.read_bytes() == before
+            return compile_payload(**kwargs)
+
+        payloads["compile"].side_effect = compile_with_previous_model
         self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
         assert other.read_bytes() == original
+        assert previous.read_bytes() == (tmp_path / "input.onnx").read_bytes()
 
     @pytest.mark.parametrize("absolute", [False, True])
-    def test_onnx_cache_separates_build_controls(self, tmp_path, payloads, monkeypatch, absolute):
+    def test_onnx_cache_separates_controls_and_tasks(
+        self, tmp_path, payloads, monkeypatch, absolute
+    ):
         from winml.modelkit.cache import get_model_dir
         from winml.modelkit.inference.engine import _find_build_artifacts
         from winml.modelkit.onnx import get_onnx_model_hash
@@ -2050,7 +2207,8 @@ class TestBuildPipelineStageControls:
         source = tmp_path / "model.onnx"
         self._write_model(source, "raw")
         config = tmp_path / "config.json"
-        config.write_text(json.dumps(self._config("onnx", "fp16")))
+        options = self._config("onnx", "fp16")
+        config.write_text(json.dumps(options), encoding="utf-8")
         model = str(source) if absolute else source.name
         args = [
             "-c",
@@ -2077,6 +2235,17 @@ class TestBuildPipelineStageControls:
             prefix = path.name.removesuffix("model.onnx")
             assert (path.parent / f"{prefix}winml_build_config.json").is_file()
             assert (path.parent / f"{prefix}compiled.onnx").is_file()
+
+        first_task = options["loader"]["task"]
+        second_task = "text-classification"
+        options["loader"]["task"] = options["quant"]["task"] = second_task
+        config.write_text(json.dumps(options), encoding="utf-8")
+        result = _invoke(args)
+        assert result.exit_code == 0, result.output
+        assert _find_build_artifacts(directory, task=first_task)[0] in outputs
+        assert _find_build_artifacts(directory, task=second_task)[0] not in outputs
+        with pytest.raises(FileNotFoundError, match="Multiple task variants"):
+            _find_build_artifacts(directory)
 
     @pytest.mark.parametrize("graph_kind", ["qdq", "qoperator"])
     @pytest.mark.parametrize("quant_mode", ["fp16", "static"])
@@ -2688,7 +2857,7 @@ class TestBuildOnnxPipelineRegressions:
         from winml.modelkit.commands.build import _build_onnx_pipeline
 
         onnx_file = tmp_path / "input.onnx"
-        onnx_file.write_bytes(b"fake-onnx-data")
+        TestBuildPipelineStageControls._write_model(onnx_file, "qdq")
         output_dir = tmp_path / "out"
 
         config = MagicMock()
@@ -2698,18 +2867,10 @@ class TestBuildOnnxPipelineRegressions:
         config.validate.return_value = None
         config.to_dict.return_value = {}
 
-        def _stamp(cfg: MagicMock, _path: Path) -> None:
-            cfg.skip_optimize = True
-            cfg.quant = None
-
         with (
             patch(
-                "winml.modelkit.build.common.ensure_pre_quantized_stamped",
-                side_effect=_stamp,
-            ) as mock_stamp,
-            patch(
                 "winml.modelkit.commands.build._run_optimize_stage",
-                return_value=(output_dir / onnx_file.name, None),
+                side_effect=lambda **kwargs: (kwargs["model_path"], None),
             ) as mock_opt,
             patch(
                 "winml.modelkit.commands.build._run_quantize_stage",
@@ -2731,7 +2892,6 @@ class TestBuildOnnxPipelineRegressions:
             )
 
         assert result is not None
-        mock_stamp.assert_called_once()
         assert mock_opt.call_args.kwargs["skip_optimize"] is True
         assert mock_quant.call_args.kwargs["config"].quant is None
 
