@@ -86,6 +86,18 @@ class TestPreparePipeline:
 
 
 class TestPrepareData:
+    @pytest.mark.parametrize("num_tokens", [-10, -1, 0, 1])
+    def test_invalid_token_budget_rejected_before_loading_corpus(self, num_tokens):
+        with patch.object(
+            WinMLTextGenerationEvaluator, "_load_corpus_tokens", return_value=list(range(12))
+        ) as load:
+            with pytest.raises(ValueError, match="num_tokens must be at least 2"):
+                _make_evaluator(
+                    corpus_tokens=list(range(12)),
+                    columns_mapping={"num_tokens": str(num_tokens), "seqlen": "4"},
+                )
+            load.assert_not_called()
+
     def test_defaults_from_schema(self) -> None:
         """Empty mapping -> num_tokens=8192, seqlen=2048 (single small block)."""
         evaluator = _make_evaluator(corpus_tokens=list(range(20)))
@@ -125,7 +137,7 @@ class TestPrepareData:
         with pytest.raises(ValueError, match="no scorable blocks"):
             _make_evaluator(
                 corpus_tokens=[0],
-                columns_mapping={"num_tokens": "1", "seqlen": "4"},
+                columns_mapping={"num_tokens": "2", "seqlen": "4"},
             )
 
 
