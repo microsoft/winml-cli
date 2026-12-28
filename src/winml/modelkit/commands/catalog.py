@@ -91,6 +91,7 @@ def _filter_models(
 def _filter_by_ep(
     models: list[dict[str, Any]],
     ep: EPNameOrAlias | None,
+    device: str | None = None,
 ) -> list[dict[str, Any]]:
     """Filter models by --ep (execution provider).
 
@@ -99,17 +100,22 @@ def _filter_by_ep(
     Args:
         models: Model list to filter.
         ep: Raw EP value from CLI (alias or full name), or ``None`` to skip.
+        device: Optional device that the selected provider must support.
 
     Returns:
         Filtered model list.
     """
     if ep is None:
-        return models
+        return _filter_by_device(models, device)
     ep_full = normalize_ep_name(ep)
+    target = device.upper() if device is not None else None
     return [
         m
         for m in models
-        if ep_full in {normalize_ep_name(k) for k in (m.get("supported_eps") or {})}
+        if any(
+            normalize_ep_name(key) == ep_full and (target is None or target in devices)
+            for key, devices in (m.get("supported_eps") or {}).items()
+        )
     ]
 
 
@@ -418,8 +424,7 @@ def catalog(
         raise click.ClickException(f"Failed to load model catalog: {e}") from e
 
     models = _filter_models(data["models"], model_type=model_type, task=task)
-    models = _filter_by_ep(models, ep)
-    models = _filter_by_device(models, device)
+    models = _filter_by_ep(models, ep, device)
 
     json_mode = output_format == "json"
 

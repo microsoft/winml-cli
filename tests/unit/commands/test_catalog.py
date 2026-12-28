@@ -600,6 +600,17 @@ def test_cli_device_filter_shows_eps_col(runner, patched_catalog):
     assert "EPs" in result.output
 
 
+@pytest.mark.parametrize("device", ["CPU", "GPU", "NPU"])
+def test_catalog_matches_device_on_the_requested_provider(runner, patched_catalog, device):
+    models = MINIMAL_CATALOG["models"]
+    for alias in sorted({key for model in models for key in model["supported_eps"]}):
+        expected = [model for model in models if device in model["supported_eps"].get(alias, [])]
+        for ep in (alias, normalize_ep_name(alias)):
+            result = runner.invoke(catalog, ["--ep", ep, "--device", device, "--format", "json"])
+            assert result.exit_code == 0, result.output
+            assert json.loads(result.output) == expected, (ep, device)
+
+
 def test_cli_ep_and_device_hides_extra_col(runner, patched_catalog):
     result = runner.invoke(catalog, ["--ep", "qnn", "--device", "NPU"])
     assert result.exit_code == 0
