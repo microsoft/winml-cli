@@ -212,6 +212,20 @@ class TestMAPMetricBoxConversion:
 class TestMAPMetricEdgeCases:
     """Test edge cases: empty images, unmapped labels."""
 
+    @pytest.mark.parametrize("box_count,label_count", [(2, 1), (1, 2), (0, 1), (1, 0)])
+    @pytest.mark.parametrize("ignored", [False, True])
+    def test_mismatched_target_lengths_rejected(self, box_count, label_count, ignored):
+        reference = {
+            "boxes": [[i, i, i + 1, i + 1] for i in range(box_count)],
+            "labels": [-1 if ignored else i for i in range(label_count)],
+        }
+        with pytest.raises(ValueError, match="same number"):
+            MAPMetric().compute(
+                predictions=[{"boxes": [], "scores": [], "labels": []}],
+                references=[reference],
+                box_format="xyxy",
+            )
+
     def test_empty_image_no_crash(self) -> None:
         """Image with no GT and no predictions should not crash."""
         metric = MAPMetric()
