@@ -20,6 +20,16 @@ from winml.modelkit.eval import TopKAccuracyMetric, WinMLZeroShotImageClassifica
 
 
 class TestTopKAccuracyMetric:
+    @pytest.mark.parametrize("ks", [(1, 1, 5), (5, 1, 5, 1)])
+    def test_duplicate_k_values_count_each_sample_once(self, ks):
+        metric = TopKAccuracyMetric(ks=iter(ks))
+        unique = TopKAccuracyMetric(ks=dict.fromkeys(ks))
+        for predictions, reference in [(["cat", "dog"], "cat"), (["dog", "cat"], "cat")]:
+            metric.update(predictions, reference)
+            unique.update(predictions, reference)
+        assert metric.compute() == unique.compute()
+        assert all(0 <= value <= 100 for value in metric.compute().values())
+
     def test_perfect_predictions(self):
         metric = TopKAccuracyMetric()
         metric.update(["cat", "dog", "bird"], "cat")
@@ -153,9 +163,10 @@ def _make_evaluator(class_names=None):
 
     with (
         patch("datasets.load_dataset", return_value=mock_ds),
-        patch("transformers.pipeline", return_value=mock_pipe),
+        patch("winml.modelkit.inference.pipeline.create_pipeline", return_value=mock_pipe),
     ):
         ev = WinMLZeroShotImageClassificationEvaluator(config, model)
+        assert ev.pipe is mock_pipe
 
     return ev, mock_pipe
 
