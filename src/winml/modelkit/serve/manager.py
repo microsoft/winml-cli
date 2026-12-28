@@ -255,6 +255,7 @@ class ModelSlotManager:
         self._idle_timeout = idle_timeout_sec
         self._default_device = default_device
         self._slots: dict[str, ModelSlot] = {}
+        self._retired: dict[int, ModelSlot] = {}  # multiple generations can share a model ID
         self._lock = asyncio.Lock()  # guards _slots mutations
         self._loading: set[str] = set()  # model IDs currently being loaded
 
@@ -350,11 +351,9 @@ class ModelSlotManager:
         return slot.engine, status
 
     def shutdown(self) -> None:
-        """Release all resources on server shutdown."""
-        for slot in self._slots.values():
-            if slot.expiry_task and not slot.expiry_task.done():
-                slot.expiry_task.cancel()
-            slot.engine.unload()
+        """Stop routing requests and release each engine when its last lease returns."""
+        for slot in (*self._slots.values(), *self._retired.values()):
+            self._retire_slot(slot)
         self._slots.clear()
 
     async def load_model(
@@ -503,9 +502,17 @@ class ModelSlotManager:
 
             # Release the duplicate outside the lock. If cleanup fails or is
             # cancelled, borrow() has not yet taken responsibility for our lease.
+            def report_failure(done: asyncio.Future[None]) -> None:
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.error("Failed to unload duplicate model %s", model_id, exc_info=error)
+
+            cleanup = None
             try:
-                await loop.run_in_executor(None, engine.unload)
-            except BaseException:
+                cleanup = loop.run_in_executor(None, engine.unload)
+                await asyncio.shield(cleanup)
+            except BaseException as error:
+                if isinstance(error, asyncio.CancelledError) and cleanup is not None:
+                    cleanup.add_done_callback(report_failure)
                 await self._release_slot(slot)
                 raise
             return slot
@@ -538,17 +545,29 @@ class ModelSlotManager:
         self._slots[slot.model_id] = slot
         # A concurrent borrow can finish before or after publication. Carry over
         # its idle policy, leaving fresh explicit loads untimed until first use.
-        if previous is not None and (previous.refcount or previous.expiry_task is not None):
-            if previous.expiry_task is not None:
-                previous.expiry_task.cancel()
-            self._schedule_expiry(slot)
+        if previous is not None:
+            if previous.refcount or previous.expiry_task is not None:
+                self._schedule_expiry(slot)
+            self._retire_slot(previous)
+
+    def _retire_slot(self, slot: ModelSlot) -> None:
+        """Keep displaced engines accounted for while borrowers still own them."""
+        if slot.expiry_task is not None:
+            slot.expiry_task.cancel()
+            slot.expiry_task = None
+        self._retired[id(slot)] = slot
+        if slot.refcount == 0:
+            slot.engine.unload()
+            del self._retired[id(slot)]
 
     async def _release_slot(self, slot: ModelSlot) -> None:
         async with self._lock:
+            slot.refcount = max(0, slot.refcount - 1)
             # A concurrent load may have published a different slot under the same ID.
             if self._slots.get(slot.model_id) is not slot:
+                if slot.refcount == 0:
+                    self._retire_slot(slot)
                 return
-            slot.refcount = max(0, slot.refcount - 1)
             slot.last_used = time.monotonic()
             self._schedule_expiry(slot)
 
@@ -583,7 +602,7 @@ class ModelSlotManager:
 
     async def _maybe_evict(self, exclude: str) -> None:
         """Evict LRU idle slot if total memory would exceed budget."""
-        total = sum(s.memory_mb for s in self._slots.values())
+        total = sum(s.memory_mb for s in (*self._slots.values(), *self._retired.values()))
         if total < self._budget:
             return
 
@@ -597,8 +616,9 @@ class ModelSlotManager:
                 "ModelSlotManager: evicting %s (LRU, memory budget exceeded)",
                 slot.model_id,
             )
+            total -= slot.memory_mb
             self._evict_slot(slot)
-            if sum(s.memory_mb for s in self._slots.values()) < self._budget:
+            if total < self._budget:
                 break
 
 
