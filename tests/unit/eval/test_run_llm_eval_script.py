@@ -10,14 +10,12 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
-import subprocess
 import sys
 import time
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import jsonschema
-import psutil
 import pytest
 
 
@@ -436,65 +434,29 @@ class TestResultContract:
 
 
 class TestProcessLifecycle:
-    def test_termination_failure_preserves_timeout_and_reaps_child(self, runner) -> None:
-        child = MagicMock(pid=123)
-        child.poll.return_value = None
-        child.communicate.side_effect = [subprocess.TimeoutExpired("child", 1), ("", "")]
-        with (
-            patch.object(runner.subprocess, "Popen", return_value=child),
-            patch.object(runner, "_ProcessTreeGuard") as guard,
-            patch.object(runner, "_kill_process_tree") as fallback,
-        ):
-            guard.return_value.terminate.side_effect = OSError("job termination failed")
-            result = runner._run_process(["child"], timeout=1)
-
-        assert result.timed_out
-        assert result.exit_code == -1
-        fallback.assert_called_once_with(child.pid)
-        guard.return_value.close.assert_called_once()
-
-    # Only Windows jobs support killing descendants on the last handle close.
     if sys.platform == "win32":
 
-        @pytest.mark.parametrize("kill_on_close", [True, False], ids=["default", "preserve"])
-        def test_job_close_controls_worker_lifetime_after_root_exit(
-            self, runner, tmp_path: Path, kill_on_close: bool
-        ) -> None:
-            pid_file = tmp_path / "worker.pid"
-            worker_code = "import time; time.sleep(30)"
-            root_code = "\n".join(
-                [
-                    "import subprocess, sys",
-                    "from pathlib import Path",
-                    f"worker = subprocess.Popen([sys.executable, '-c', {worker_code!r}])",
-                    "Path(sys.argv[1]).write_text(str(worker.pid))",
-                ]
-            )
-            with subprocess.Popen(  # noqa: S603
-                [sys.executable, "-c", root_code, str(pid_file)],
-                creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004,  # CREATE_SUSPENDED
-            ) as root:
-                try:
-                    options = {} if kill_on_close else {"kill_on_close": False}
-                    with contextlib.closing(runner._ProcessTreeGuard(root, **options)):
-                        assert root.wait(timeout=10) == 0
-                        worker = psutil.Process(int(pid_file.read_text()))
-                        assert worker.is_running()
-                finally:
-                    if root.poll() is None:
-                        runner._kill_process_tree(root.pid)
+        @pytest.mark.parametrize("failure", ["setup", "terminate"])
+        def test_failed_job_operation_closes_handle(self, runner, monkeypatch, failure) -> None:
+            import ctypes
 
-            try:
-                if kill_on_close:
-                    worker.wait(timeout=5)
-                    assert not worker.is_running()
-                else:
-                    with pytest.raises(psutil.TimeoutExpired):
-                        worker.wait(timeout=0.5)
-            finally:
-                with contextlib.suppress(psutil.NoSuchProcess):
-                    worker.kill()
-                    worker.wait(timeout=5)
+            kernel = MagicMock()
+            handle = 1 << 32  # Exercise a handle wider than a C int.
+            kernel.CreateJobObjectW.return_value = handle
+            kernel.NtResumeProcess.return_value = 0
+            if failure == "setup":
+                kernel.AssignProcessToJobObject.side_effect = OSError("assignment failed")
+            kernel.TerminateJobObject.return_value = False
+            monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel)
+
+            with (
+                pytest.raises(OSError),
+                contextlib.closing(runner._ProcessTreeGuard(MagicMock(_handle=123))) as guard,
+            ):
+                guard.terminate()
+
+            kernel.CloseHandle.assert_called_once()
+            assert kernel.CloseHandle.call_args.args[0].value == handle
 
     def test_guard_setup_failure_cleans_spawned_process(self, runner, monkeypatch) -> None:
         cleaned: list[int] = []
@@ -537,13 +499,11 @@ class TestProcessLifecycle:
         with pytest.raises(ValueError, match="Out of range float values"):
             runner._write_json(tmp_path / "result.json", {"value": float("nan")})
 
-    @pytest.mark.parametrize(
-        "job_failure", [None, "exited", "running"] if sys.platform == "win32" else [None]
-    )
+    @pytest.mark.parametrize("job_failure", [False, True] if sys.platform == "win32" else [False])
     def test_timeout_kills_descendant_holding_output_pipe(
         self, runner, monkeypatch, job_failure
     ) -> None:
-        child_code = "import threading; threading.Event().wait(15)"
+        child_code = "import threading; threading.Event().wait(60)"
         parent_code = (
             f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child_code!r}])"
         )
@@ -553,11 +513,6 @@ class TestProcessLifecycle:
             monkeypatch.setattr(
                 runner._ProcessTreeGuard, "terminate", MagicMock(side_effect=OSError)
             )
-            if job_failure == "running":
-                parent_code += "; import time; time.sleep(15)"
-                monkeypatch.setattr(
-                    psutil.Process, "children", MagicMock(side_effect=psutil.AccessDenied)
-                )
         result = runner._run_process([sys.executable, "-c", parent_code], timeout=1)
 
         assert result.timed_out is True
