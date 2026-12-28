@@ -236,9 +236,9 @@ def save_onnx(
     Automatically decides whether to write weights inline or as an external
     ``.data`` sidecar file based on model size and options.
 
-    If any external weights are unloaded, preserve their references. Loaded
-    weights can use a new, unreferenced sidecar when they reach the threshold.
-    Otherwise they stay inline. Existing sidecars are never copied to another
+    If any external weights are unloaded, preserve their references. Edits to
+    externally marked weights can use a fresh sidecar. If the requested sidecar
+    exists, edits stay inline. Existing sidecars are never copied to another
     directory. Use ``copy_onnx_model`` for ordinary dense weights. Copy sparse
     weights, local function graph initializers and function defaults separately.
     To replace an existing graph, its external references must be available
@@ -305,11 +305,9 @@ def save_onnx(
             and all(target != (path.parent / loc).resolve() for loc in locations)
         )
     elif loaded:
-        # An existing marked sidecar may still belong to another saved graph.
-        target = ext_path.resolve()
-        save_external = target != destination and (
-            not ext_path.exists(follow_symlinks=False)
-            or all(target != weight.resolve() for weight in weights)
+        # Relative locations cannot establish ownership after a directory change.
+        save_external = (
+            not ext_path.exists(follow_symlinks=False) and ext_path.resolve() != destination
         )
     else:
         save_external = use_external_data and (
@@ -319,7 +317,7 @@ def save_onnx(
     if save_external:
         # Delete any pre-existing sidecar so onnx.save_model doesn't raise
         # FileExistsError (e.g. when ORT quantize() already wrote the file).
-        if not mixed and ext_path.exists():
+        if not mixed and not loaded and ext_path.exists():
             ext_path.unlink()
             logger.debug("Removed existing external data sidecar: %s", ext_path)
         # ONNX's size cutoff skips small tensors, including previously marked ones.
@@ -361,21 +359,20 @@ def save_onnx(
             _raise_save_error(e, path)
     else:
         logger.debug("Saving ONNX model without writing sidecars to %s", path)
-        if mixed or loaded:
-            raw_size = sum(len(tensor.raw_data) for tensor in _model_tensors(model))
-            if raw_size >= onnx.checker.MAXIMUM_PROTOBUF:
+        with _inline_tensor_edits(inline_edits + loaded):
+            # Measure the complete inline protobuf before partial-save cleanup can run.
+            if model.ByteSize() >= onnx.checker.MAXIMUM_PROTOBUF:
                 raise ONNXSaveError(
-                    f"Inline weights exceed the protobuf size limit for {path}. "
+                    f"Inline model exceeds the protobuf size limit for {path}. "
                     "Set use_external_data=True, threshold_size=0 and choose an unused sidecar "
                     "location.",
                     path=path,
                 )
-        try:
-            with _inline_tensor_edits(inline_edits + loaded):
+            try:
                 onnx.save_model(model, str(path))
-        except OSError as e:
-            _cleanup_partial_save(path)
-            _raise_save_error(e, path)
+            except OSError as e:
+                _cleanup_partial_save(path)
+                _raise_save_error(e, path)
 
 
 def cleanup_onnx(path: str | Path) -> list[Path]:

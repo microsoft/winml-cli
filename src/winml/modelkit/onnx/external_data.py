@@ -26,7 +26,13 @@ import numpy as np
 import onnx
 from onnx import external_data_helper
 
-from .persistence import _cleanup_partial_save, _raise_save_error, load_onnx, save_onnx
+from .persistence import (
+    _cleanup_partial_save,
+    _model_tensors,
+    _raise_save_error,
+    load_onnx,
+    save_onnx,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -135,7 +141,7 @@ def get_external_data_files(model_path: str | Path) -> list[str]:
     """
     file_names: set[str] = set()
     model = load_onnx(model_path, load_weights=False, validate=False)
-    for tensor in external_data_helper._get_all_tensors(model):
+    for tensor in _model_tensors(model):
         if external_data_helper.uses_external_data(tensor):
             file_names.add(
                 external_data_helper.ExternalDataInfo(tensor).location,
@@ -291,7 +297,7 @@ def _copy_single_external(
 
     # Load .onnx structure only, patch location, save
     model = load_onnx(src, load_weights=False, validate=False)
-    for tensor in external_data_helper._get_all_tensors(model):
+    for tensor in _model_tensors(model):
         if external_data_helper.uses_external_data(tensor):
             info = external_data_helper.ExternalDataInfo(tensor)
             # set_external_data requires raw_data field to exist (Olive pattern)
