@@ -338,9 +338,8 @@ class InferenceEngine:
                 model already in a build dir, point ``model_path`` at the
                 explicit .onnx file inside it.
             allow_unsupported_nodes: If True, warn instead of raising when the
-                analyzer reports unsupported nodes during an HF build. Note: has
-                no effect on raw .onnx files or pre-built build directories
-                (no build/analyze step runs in those paths).
+                analyzer reports unsupported nodes during an HF or ONNX build.
+                Has no effect when the build is skipped.
         """
         # Hub-hosted ONNX (e.g. ``onnx-community/sam3-tracker-ONNX/onnx/...``)
         # is downloaded once and treated as a local .onnx path thereafter.
@@ -381,7 +380,14 @@ class InferenceEngine:
                 else:
                     raise
         elif path.suffix.lower() == ".onnx" and path.exists():
-            self._load_from_onnx(path, task=task, device=device, ep=ep, skip_build=skip_build)
+            self._load_from_onnx(
+                path,
+                task=task,
+                device=device,
+                ep=ep,
+                skip_build=skip_build,
+                allow_unsupported_nodes=allow_unsupported_nodes,
+            )
         else:
             self._load_from_hf(
                 str(model_path),
@@ -1037,6 +1043,7 @@ class InferenceEngine:
         device: str,
         ep: str | None,
         skip_build: bool = True,
+        allow_unsupported_nodes: bool = False,
     ) -> None:
         from ..models.auto import WinMLAutoModel
 
@@ -1044,7 +1051,11 @@ class InferenceEngine:
         self._model_id = None
         ep_device = _resolve_ep_device(device=device, ep=ep)
         self._model = WinMLAutoModel.from_onnx(
-            onnx_path, task=task, ep_device=ep_device, skip_build=skip_build
+            onnx_path,
+            task=task,
+            ep_device=ep_device,
+            skip_build=skip_build,
+            allow_unsupported_nodes=allow_unsupported_nodes,
         )
         logger.info("Loaded from ONNX: %s task=%s skip_build=%s", onnx_path, task, skip_build)
 

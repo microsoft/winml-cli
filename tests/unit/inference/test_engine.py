@@ -402,19 +402,29 @@ class TestLoadForwardsAllowUnsupportedNodes:
         assert captured.get("allow_unsupported_nodes") is True
 
 
-def test_load_routes_mixed_case_onnx_to_local_loader(tmp_path: Path) -> None:
-    source = tmp_path / "model.ONNX"
+@pytest.mark.parametrize("suffix", [".onnx", ".ONNX", ".OnNx"])
+def test_load_routes_local_onnx_with_build_options(tmp_path: Path, suffix: str) -> None:
+    source = tmp_path / f"model{suffix}"
     source.touch()
     engine = InferenceEngine()
+    task = "image-classification"
     with (
         patch.object(engine, "_load_from_hf") as load_hf,
-        patch.object(engine, "_load_from_onnx") as load_onnx,
+        patch("winml.modelkit.inference.engine._resolve_ep_device") as resolve,
+        patch("winml.modelkit.models.auto.WinMLAutoModel.from_onnx") as load_onnx,
         patch.object(engine, "_create_pipeline", return_value=None),
     ):
-        engine.load(source, task="image-classification")
+        engine.load(source, task=task, skip_build=False, allow_unsupported_nodes=True)
 
     load_hf.assert_not_called()
-    assert load_onnx.call_args.args[0] == source
+    assert engine.task == task
+    load_onnx.assert_called_once_with(
+        source,
+        task=task,
+        ep_device=resolve.return_value,
+        skip_build=False,
+        allow_unsupported_nodes=True,
+    )
 
 
 class TestLoadSchemaOnly:
