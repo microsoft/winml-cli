@@ -56,8 +56,18 @@ def test_rewrite_placeholder_requires_concrete_shape(shape: tuple[int | str | No
             rewriter.rewrite([(matches, pattern_class)])
 
 
-@pytest.mark.parametrize("capture", ["product", "sum", "initializer", "constant"])
-def test_rewrite_preserves_if_captures(capture: str) -> None:
+@pytest.mark.parametrize(
+    ("capture", "collision"),
+    [
+        ("product", None),
+        ("sum", None),
+        ("initializer", None),
+        ("constant", None),
+        ("sum", "branch_output"),
+        ("sum", "captured_output"),
+    ],
+)
+def test_rewrite_preserves_if_captures(capture: str, collision: str | None) -> None:
     """Protect intermediate and constant values read only through an If branch."""
     from contextlib import nullcontext
 
@@ -107,6 +117,21 @@ def test_rewrite_preserves_if_captures(capture: str) -> None:
         initializer=initializers,
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    if collision:
+        # Discover a generated initializer name without depending on its spelling.
+        probe = PatternMatcher(model)
+        probe.register_pattern(MatMulAddPattern())
+        result = PatternRewriter(model).rewrite([(probe.match(), ReshapeGemmReshapePattern)])
+        existing = {value.name for value in graph.initializer}
+        name = next(value.name for value in result.graph.initializer if value.name not in existing)
+        if collision == "captured_output":
+            model.graph.node[1].output[0] = model.graph.output[0].name = name
+        for attr in model.graph.node[-1].attribute:
+            if collision == "branch_output":
+                attr.g.node[0].output[0] = attr.g.output[0].name = name
+            else:
+                attr.g.node[0].input[0] = name
+
     onnx.checker.check_model(model, full_check=True)
     matcher = PatternMatcher(model)
     matcher.register_pattern(MatMulAddPattern())
