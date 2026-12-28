@@ -160,14 +160,15 @@ class WinMLEvaluator:
     def _fixed_seq_length(self) -> int | None:
         """Return the model's fixed sequence length, or ``None`` if dynamic.
 
-        Reads ``io_config["input_shapes"]`` and treats an integer second
-        dimension as a static sequence length. Subclasses use this to decide
-        whether tokenized inputs need to be padded/truncated to a fixed size.
+        Scan for a 2-D input with an integer sequence dimension, matching
+        the shared pipeline factory. Ignore image tensors and other ranks
+        so an unrelated input axis cannot become the tokenizer length.
         """
         io_config = getattr(self.model, "io_config", None) or {}
         shapes = io_config.get("input_shapes") or [[]]
-        if len(shapes[0]) > 1 and isinstance(shapes[0][1], int):
-            return shapes[0][1]
+        for shape in shapes:
+            if len(shape) == 2 and isinstance(shape[1], int):
+                return shape[1]
         return None
 
     def _pad_or_truncate(self, encoding: Any, tokenizer: Any) -> Any:

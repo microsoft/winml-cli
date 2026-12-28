@@ -53,14 +53,14 @@ class TextSimilarityMetric:
         self._references: list[list[str]] = []
 
     def update(self, prediction: str, references: str | list[str]) -> None:
-        """Record a pair, skipping samples with no nonempty reference strings."""
+        """Record one (prediction, reference(s)) pair."""
         if isinstance(references, str):
             references = [references]
-        references = [r for r in references if r]
-        if not references:
+        valid_refs = [r for r in references if r]
+        if not valid_refs:
             return
         self._predictions.append((prediction or "").strip())
-        self._references.append(references)
+        self._references.append(valid_refs)
 
     def compute(self) -> dict[str, Any]:
         """Return aggregated metrics."""

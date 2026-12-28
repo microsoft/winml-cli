@@ -45,27 +45,20 @@ class TestLevenshtein:
 
 
 class TestEmptyMetric:
-    @pytest.mark.parametrize("references", ["", [""], ["", ""]])
-    def test_empty_reference_strings_are_skipped(self, references):
-        metric = TextSimilarityMetric()
-        empty = metric.compute()
-        metric.update("anything", references)
-        assert metric.compute() == empty
-
-    @pytest.mark.parametrize("empty_first", [False, True])
-    def test_empty_references_do_not_change_valid_sample_metrics(self, empty_first):
-        metric = TextSimilarityMetric()
-        valid = TextSimilarityMetric()
+    def test_skipped_row_keeps_predictions_aligned_with_mixed_references(self) -> None:
         references = ["", "a cat on a rock", ""]
-        expected_references = references.copy()
-        if empty_first:
-            metric.update("discarded prediction", [""])
+        original = references.copy()
+        expected = TextSimilarityMetric()
+        expected.update("a dog in the park", "the dog in the park")
+        expected.update("a cat on a stone", original[1])
+
+        metric = TextSimilarityMetric()
+        metric.update("a dog in the park", "the dog in the park")
+        metric.update("discarded prediction", [""])
         metric.update("a cat on a stone", references)
-        valid.update("a cat on a stone", references[1])
-        if not empty_first:
-            metric.update("discarded prediction", [""])
-        assert metric.compute() == valid.compute()
-        assert references == expected_references
+
+        assert metric.compute() == expected.compute()
+        assert references == original
 
     def test_no_samples_returns_none(self) -> None:
         m = TextSimilarityMetric()
@@ -76,6 +69,12 @@ class TestEmptyMetric:
         m = TextSimilarityMetric()
         m.update("anything", [])  # no refs => skipped
         assert m.compute()["n_samples"] == 0
+
+    @pytest.mark.parametrize("refs", ["", ["", ""]])
+    def test_blank_string_references_skipped(self, refs: str | list[str]) -> None:
+        m = TextSimilarityMetric()
+        m.update("anything", refs)
+        assert m.compute() == {"cer": None, "cider": None, "n_samples": 0}
 
 
 class TestCER:

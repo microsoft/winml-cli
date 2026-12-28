@@ -39,18 +39,15 @@ class WinMLQuestionAnsweringEvaluator(WinMLEvaluator):
     def prepare_pipeline(self) -> Pipeline:
         """Create pipeline and set tokenizer padding for fixed-shape ONNX.
 
-        Extracts sequence length from ``io_config["input_shapes"][0][1]``
-        (shape of the first input's second dimension, typically seq_len).
+        Extracts sequence length from the first fixed 2-D input shape.
         If io_config is unavailable or the shape cannot be resolved, the
         tokenizer keeps its own default max length and a warning is logged.
         """
         pipe = super().prepare_pipeline()
 
         if pipe.tokenizer is not None:
-            io_config = getattr(self.model, "io_config", None) or {}
-            shapes = io_config.get("input_shapes", [])
-            if shapes and len(shapes[0]) > 1 and isinstance(shapes[0][1], int):
-                max_length = shapes[0][1]
+            max_length = self._fixed_seq_length()
+            if max_length is not None:
                 pipe.tokenizer.model_max_length = max_length
                 pipe._preprocess_params.setdefault("padding", "max_length")
                 pipe._preprocess_params.setdefault("max_seq_len", max_length)
