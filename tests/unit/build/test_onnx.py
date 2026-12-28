@@ -68,7 +68,7 @@ def sample_onnx_config_minimal():
 def fake_onnx(tmp_path: Path) -> Path:
     """Create a fake ONNX file in tmp_path."""
     onnx_file = tmp_path / "input_model.onnx"
-    onnx_file.write_text("fake-onnx")
+    TestBuildOnnxReuse._save_input(onnx_file)
     return onnx_file
 
 
@@ -828,12 +828,12 @@ class TestBuildOnnxReuse:
 
         sample_onnx_config.quant = None
         with patch("winml.modelkit.build.common.compile_onnx", side_effect=compile_model):
-            for _ in range(2):
+            for attempt in range(2):
                 result = build_onnx_model(
                     source,
                     config=sample_onnx_config,
                     output_dir=output,
-                    rebuild=True,
+                    rebuild=attempt > 0 or dependency != "external_context",
                     _original_input=tmp_path / "ignored.onnx",
                     skip_optimize=True,
                 )
@@ -847,6 +847,43 @@ class TestBuildOnnxReuse:
             assert (output / context).read_bytes() == binary
         else:
             assert source.is_symlink()
+
+    @pytest.mark.parametrize("replace", [False, True])
+    def test_input_context_must_still_match_at_publication(self, tmp_path, replace):
+        import onnx
+
+        from winml.modelkit.build.common import _StagedRebuild
+
+        source = tmp_path / "source.onnx"
+        self._save_input(source)
+        context = tmp_path / "runtime.ctx"
+        context.write_bytes(source.read_bytes())
+        model = onnx.load(source)
+        model.graph.node.append(
+            onnx.helper.make_node(
+                "EPContext",
+                [],
+                ["context"],
+                domain="com.microsoft",
+                embed_mode=0,
+                ep_cache_context=context.name,
+            )
+        )
+        onnx.save_model(model, source)
+        output = tmp_path / "out"
+        output.mkdir()
+        target = output / context.name
+        target.write_bytes(context.read_bytes())
+        final = output / "model.onnx"
+        plan = _StagedRebuild(output, set(), {final}, set(), output / ".winml-rebuild.lock", source)
+        with pytest.raises(ValueError, match="context changed"), plan.stage() as stage:
+            onnx.save_model(model, stage / final.name)
+            if replace:
+                target.write_bytes(source.read_bytes())
+            else:
+                target.unlink()
+        assert not final.exists()
+        assert target.exists() == replace
 
     @pytest.mark.parametrize("external", [False, True])
     def test_rebuild_reuses_matching_copy(self, tmp_path, sample_onnx_config_minimal, external):

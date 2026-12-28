@@ -630,7 +630,8 @@ class TestCacheKey:
         )
         # Verify export was called with prefixed path
         export_call = mock_pipeline["export"].call_args
-        assert export_call.kwargs["output_path"] == tmp_path / "imgcls_abc123_export.onnx"
+        assert export_call.kwargs["output_path"].name == "imgcls_abc123_export.onnx"
+        assert (tmp_path / "imgcls_abc123_export.onnx").is_file()
 
     def test_cache_key_prefixes_optimize_path(
         self, tmp_path: Path, sample_config, mock_pipeline
@@ -642,7 +643,8 @@ class TestCacheKey:
             cache_key="imgcls_abc123",
         )
         opt_call = mock_pipeline["optimize"].call_args
-        assert opt_call.kwargs["output"] == tmp_path / "imgcls_abc123_optimized.onnx"
+        assert opt_call.kwargs["output"].name == "imgcls_abc123_optimized.onnx"
+        assert (tmp_path / "imgcls_abc123_optimized.onnx").is_file()
 
     def test_cache_key_none_uses_unprefixed_names(
         self, tmp_path: Path, sample_config, mock_pipeline
