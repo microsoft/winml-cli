@@ -2144,9 +2144,9 @@ def _build_hf_pipeline(
     from ..onnx import copy_onnx_model
     from ..utils.console import StageLive
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
     model_label = model_id or "random-init"
 
     # ── Validate + setup ─────────────────────────────────────────
@@ -2179,7 +2179,7 @@ def _build_hf_pipeline(
     if rebuild:
         from ..build.common import _clean_rebuild_outputs
 
-        _clean_rebuild_outputs(
+        plan = _clean_rebuild_outputs(
             output_dir,
             optimized_path,
             quantized_path,
@@ -2187,8 +2187,25 @@ def _build_hf_pipeline(
             final_path,
             config=config,
             export=export_path,
-            metadata=(config_path, analyze_result_path, *conversion_outputs),
+            metadata=(config_path, *conversion_outputs),
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=max_iters,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                return _build_hf_pipeline(
+                    config=config,
+                    model_id=model_id,
+                    output_dir=staging,
+                    rebuild=False,
+                    cache_key=cache_key,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                    preloaded_hf_config=preloaded_hf_config,
+                    conversion_outputs=conversion_outputs,
+                )
 
     current_path = export_path
 
@@ -2297,9 +2314,9 @@ def _build_onnx_pipeline(
     from ..build.common import _clean_rebuild_outputs, ensure_pre_quantized_stamped
     from ..onnx import copy_onnx_model, is_quantized_onnx
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
 
     # ── Validate + setup ─────────────────────────────────────────
     if not onnx_path.exists():
@@ -2327,7 +2344,7 @@ def _build_onnx_pipeline(
     stage_timings: list[tuple[str, float | None]] = []
 
     if rebuild:
-        _clean_rebuild_outputs(
+        plan = _clean_rebuild_outputs(
             output_dir,
             optimized_path,
             quantized_path,
@@ -2335,8 +2352,23 @@ def _build_onnx_pipeline(
             final_path,
             config=config,
             source=onnx_path,
-            metadata=(config_path, analyze_result_path, *conversion_outputs),
+            metadata=(config_path, *conversion_outputs),
+            analyze_result_path=analyze_result_path,
+            skip_optimize=skip_optimize or config.skip_optimize,
+            max_iterations=max_iters,
         )
+        if plan is not None:
+            with plan.stage() as staging:
+                return _build_onnx_pipeline(
+                    config=config,
+                    onnx_path=onnx_path,
+                    output_dir=staging,
+                    rebuild=False,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                    conversion_outputs=conversion_outputs,
+                )
 
     # Copy input ONNX to output dir
     current_path = output_dir / onnx_path.name

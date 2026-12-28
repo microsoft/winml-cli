@@ -328,6 +328,79 @@ class TestBuildHfModel:
         assert "export" in result.stages_completed
         mock_pipeline["export"].assert_called_once()
 
+    @pytest.mark.parametrize("symlink", [False, True], ids=["hardlink", "symlink"])
+    @pytest.mark.parametrize(
+        ("cache_key", "filename"),
+        [
+            (None, "model.onnx.data"),
+            (None, "export_htp_metadata.json"),
+            ("variant", "variant_export_htp_metadata.json"),
+        ],
+    )
+    def test_hf_rebuild_rejects_linked_sidecar_before_cleanup(
+        self, tmp_path, sample_config_no_quant_compile, mock_pipeline, symlink, cache_key, filename
+    ):
+        import onnx
+
+        other = tmp_path / "other.onnx"
+        graph = onnx.helper.make_graph([], "fixture", [], [])
+        onnx.save_model(onnx.helper.make_model(graph), other)
+        original = other.read_bytes()
+        output = tmp_path / "out"
+        output.mkdir()
+        previous = output / (f"{cache_key}_model.onnx" if cache_key else "model.onnx")
+        previous.write_bytes(original)
+        sidecar = output / filename
+        (sidecar.symlink_to if symlink else sidecar.hardlink_to)(other)
+
+        with pytest.raises(ValueError, match="linked"):
+            build_hf_model(
+                config=sample_config_no_quant_compile,
+                output_dir=output,
+                pytorch_model=mock_pipeline["model"],
+                rebuild=True,
+                skip_build=True,
+                cache_key=cache_key,
+            )
+        mock_pipeline["export"].assert_not_called()
+        assert other.read_bytes() == original
+        assert previous.is_file()
+        assert sidecar.samefile(other)
+
+    def test_failed_rebuild_keeps_previous_artifacts(self, tmp_path, sample_config, mock_pipeline):
+        result = build_hf_model(config=sample_config, output_dir=tmp_path, model_id="test")
+        originals = {path: path.read_bytes() for path in tmp_path.iterdir()}
+        mock_pipeline["compile"].side_effect = RuntimeError("compile failed")
+
+        with pytest.raises(RuntimeError, match="compile failed"):
+            build_hf_model(config=sample_config, output_dir=tmp_path, model_id="test", rebuild=True)
+
+        assert result.final_onnx_path.is_file()
+        assert {path: path.read_bytes() for path in tmp_path.iterdir()} == originals
+
+    @pytest.mark.parametrize("kwargs", [{"skip_optimize": True}, {"hack_max_optim_iterations": 0}])
+    def test_rebuild_preserves_unused_analysis_output(
+        self, tmp_path, sample_config_no_quant_compile, mock_pipeline, kwargs
+    ):
+        original = tmp_path / "original.json"
+        original.write_text(json.dumps(sample_config_no_quant_compile.to_dict()))
+        analysis = tmp_path / "analyze_result.json"
+        analysis.hardlink_to(original)
+        before = original.read_bytes()
+
+        result = build_hf_model(
+            config=sample_config_no_quant_compile,
+            output_dir=tmp_path,
+            model_id="test",
+            rebuild=True,
+            **kwargs,
+        )
+
+        assert result.final_onnx_path.is_file()
+        assert analysis.samefile(original)
+        assert original.read_bytes() == before
+        mock_pipeline["analyze"].assert_not_called()
+
     def test_rebuild_cleans_old_artifacts(
         self, tmp_path: Path, sample_config, mock_pipeline
     ) -> None:
@@ -641,14 +714,23 @@ class TestCacheKey:
         prefix = f"{cache_key}_" if cache_key else ""
         other = tmp_path / f"{prefix}reference.onnx"
         other.touch()
-        build_hf_model(
+        result = build_hf_model(
             config=sample_config,
             output_dir=tmp_path,
             model_id="test",
             cache_key=cache_key,
             rebuild=True,
+            skip_optimize=True,
         )
         assert other.is_file()
+        assert result.output_dir == tmp_path
+        assert result.final_onnx_path == tmp_path / f"{prefix}model.onnx"
+        assert result.config_path == tmp_path / f"{prefix}winml_build_config.json"
+        assert result.manifest_path == tmp_path / f"{prefix}build_manifest.json"
+        assert result.final_onnx_path.is_file()
+        assert result.config_path.is_file()
+        assert result.manifest_path.is_file()
+        assert "optimize" in result.stages_skipped
 
 
 # =============================================================================

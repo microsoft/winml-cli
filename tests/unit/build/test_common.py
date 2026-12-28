@@ -2,20 +2,21 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 # --------------------------------------------------------------------------
-"""Tests for build.common — the optimize/analyze loop.
-
-Focus: the ``allow_unsupported_nodes`` gate around the "unsupported nodes
-persist" RuntimeError. Mock-based, no real optimize/analyze.
-"""
+"""Tests for the optimize/analyze loop and publication of staged rebuilds."""
 
 from __future__ import annotations
 
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+import onnx
 import pytest
 
+from winml.modelkit.build import build_onnx_model
 from winml.modelkit.build.common import run_optimize_analyze_loop
+from winml.modelkit.compiler import CompileResult
 from winml.modelkit.config import WinMLBuildConfig
 
 
@@ -116,3 +117,155 @@ class TestAllowUnsupportedNodesGate:
         # No raise; loop returns its 5-tuple and logs a warning.
         assert result[0] == optimized
         assert "Unsupported nodes persist" in caplog.text
+
+
+def _save_graph(path: Path, location: str | None = None) -> None:
+    weight = onnx.numpy_helper.from_array(np.arange(4, dtype=np.float32), name=path.stem)
+    graph = onnx.helper.make_graph([], path.stem, [], [], [weight])
+    if location:
+        (path.parent / location).parent.mkdir(parents=True, exist_ok=True)
+    onnx.save_model(
+        onnx.helper.make_model(graph),
+        path,
+        save_as_external_data=location is not None,
+        location=location,
+        size_threshold=0,
+    )
+
+
+_PROVIDER_FILES = (
+    "nested/runtime.ctx",
+    "nested/runtime.1234567890abcdef.ctx",
+    "partition_schematic.bin",
+)
+
+
+def _compile_bundle(*, model_path: Path, output_path: Path, **kwargs: object) -> CompileResult:
+    for name in _PROVIDER_FILES:
+        sidecar = output_path.parent / name
+        sidecar.parent.mkdir(exist_ok=True)
+        sidecar.write_bytes(model_path.read_bytes())
+    (output_path.parent / "nested" / "provider.lock").touch()
+    _save_graph(output_path)
+    return CompileResult(success=True, output_path=output_path)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [*product(("input", "neighbor"), _PROVIDER_FILES), ("nested_neighbor", _PROVIDER_FILES[0])],
+)
+def test_provider_outputs_preserve_weights_before_cleanup(
+    tmp_path: Path, name: str, owner: str
+) -> None:
+    source = tmp_path / "input.onnx"
+    out = tmp_path / "out"
+    out.mkdir()
+    _save_graph(source, f"out/{name}" if owner == "input" else None)
+    if owner == "neighbor":
+        _save_graph(out / "neighbor.onnx", name)
+    elif owner == "nested_neighbor":
+        _save_graph((out / name).with_name("neighbor.onnx"), Path(name).name)
+    _save_graph(out / "quantized.onnx")
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    with (
+        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
+        pytest.raises(ValueError),
+    ):
+        build_onnx_model(source, config=_config(), output_dir=out, rebuild=True, skip_optimize=True)
+
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+
+def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source, "original.weights")
+    original = source.read_bytes()
+    old_binary = tmp_path / _PROVIDER_FILES[0]
+    old_binary.parent.mkdir()
+    old_binary.touch()
+    stale = tmp_path / "quantized.onnx"
+    _save_graph(stale)
+
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
+        result = build_onnx_model(
+            source, config=_config(), output_dir=tmp_path, rebuild=True, skip_optimize=True
+        )
+
+    assert result.output_dir == tmp_path
+    assert result.final_onnx_path == tmp_path / "model.onnx"
+    assert result.final_onnx_path.read_bytes() == (tmp_path / "compiled.onnx").read_bytes()
+    assert result.config_path.is_file()
+    assert result.manifest_path and result.manifest_path.is_file()
+    for name in _PROVIDER_FILES:
+        assert (tmp_path / name).read_bytes() == (tmp_path / "optimized.onnx").read_bytes()
+    assert source.read_bytes() == original
+    assert not (tmp_path / "input.onnx.data").exists()
+    assert not stale.exists()
+    assert not (tmp_path / "nested" / "provider.lock").exists()
+
+
+@pytest.mark.parametrize("conflict", ["directory", "graph", "hardlink", "linked_parent"])
+def test_staged_rebuild_rejects_unsafe_destinations(tmp_path: Path, conflict: str) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    out = tmp_path / "out"
+    out.mkdir()
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    previous = out / "optimized.onnx"
+    _save_graph(previous)
+    target = out / ("other.onnx" if conflict == "graph" else "provider.bin")
+    if conflict == "directory":
+        target.mkdir()
+    elif conflict == "graph":
+        _save_graph(target)
+    elif conflict == "hardlink":
+        target.hardlink_to(source)
+    else:
+        target.symlink_to(tmp_path, target_is_directory=True)
+        target = target / "outside.ctx"
+    original = source.read_bytes()
+
+    with (
+        pytest.raises(ValueError),
+        _StagedRebuild(out, {source.resolve()}, {previous}, set()).stage() as stage,
+    ):
+        artifact = stage / target.relative_to(out)
+        artifact.parent.mkdir(exist_ok=True)
+        artifact.write_bytes(previous.read_bytes())
+
+    assert previous.is_file()
+    assert source.read_bytes() == original
+    assert not (tmp_path / "outside.ctx").exists()
+
+
+def test_staged_rebuild_rolls_back_failed_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    stale = tmp_path / "quantized.onnx"
+    final = tmp_path / "model.onnx"
+    previous = tmp_path / "runtime.bin"
+    for path in (stale, final, previous):
+        _save_graph(path)
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+    replace = Path.replace
+    with (
+        pytest.raises(OSError, match="publication failed"),
+        _StagedRebuild(tmp_path, set(), {stale, final}, set()).stage() as stage,
+    ):
+
+        def fail_last(path: Path, target: Path) -> Path:
+            if path == stage / final.name and target == final:
+                raise OSError("publication failed")
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", fail_last)
+        _save_graph(stage / final.name)
+        (stage / previous.name).write_bytes(stale.read_bytes())
+        (stage / "nested").mkdir()
+        (stage / "nested" / "new.bin").touch()
+
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before

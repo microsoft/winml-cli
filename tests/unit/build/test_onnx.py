@@ -511,6 +511,8 @@ class TestBuildOnnxReuse:
             "analyze_result.json",
             "build_manifest.json",
             "compile.log",
+            "compiled.bin",
+            "compiled.onnx.publish.lock",
         ],
     )
     def test_rebuild_preserves_external_weights_in_a_nested_output_directory(
@@ -611,60 +613,119 @@ class TestBuildOnnxReuse:
             )
         assert onnx.load(link) == original
 
-    @pytest.mark.parametrize(
-        "filename",
-        ["model.mlir", "model.mlir.data", "model_metadata.json", "winml_build_config.json"],
-    )
-    @pytest.mark.parametrize("owner", ["input", "link", "neighbor"])
-    def test_cli_rebuild_protects_input_at_conversion_outputs(
-        self, tmp_path, sample_onnx_config_minimal, filename, owner
+    @pytest.mark.parametrize("owner", ["source", "neighbor"])
+    def test_rebuild_protects_external_context_binary(
+        self, tmp_path, sample_onnx_config_minimal, owner
     ):
-        from winml.modelkit.commands.build import _run_single_build
-        from winml.modelkit.export import WinMLExportConfig
-        from winml.modelkit.export.cgc import CGCExporter
+        import onnx
 
-        config = sample_onnx_config_minimal
-        config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
         source = tmp_path / "source.onnx"
+        self._save_input(source)
+        stale = tmp_path / "quantized.onnx"
+        self._save_input(stale)
+        binary = stale.with_suffix(".onnx.data")
+        context = source if owner == "source" else tmp_path / "reference.onnx"
+        binary.write_bytes(stale.read_bytes())
+        original = binary.read_bytes()
+        graph = onnx.load(context if context.exists() else source)
+        graph.graph.node.append(
+            onnx.helper.make_node(
+                "EPContext",
+                [],
+                ["context"],
+                domain="com.microsoft",
+                embed_mode=0,
+                ep_cache_context=binary.name,
+            )
+        )
+        onnx.save_model(graph, context)
+        build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=tmp_path,
+            rebuild=True,
+            skip_optimize=True,
+        )
+        assert binary.read_bytes() == original
+        assert not stale.exists()
+
+    def test_rebuild_can_replace_previous_final_with_same_input_name(
+        self, tmp_path, sample_onnx_config_minimal
+    ):
+        import onnx
+
+        source = tmp_path / "model.onnx"
+        self._save_input(source)
         output = tmp_path / "out"
         output.mkdir()
-        target = output / filename
-        if owner == "link":
-            self._save_input(source)
-            source.rename(target)
-            source.symlink_to(target)
-            error = "Input model"
-        elif owner == "neighbor":
-            config.export = WinMLExportConfig()
-            config.loader.task = "feature-extraction"
-            self._save_input(output / "reference.onnx", filename)
-            error = "reference.onnx"
-        else:
-            self._save_input(source, target.relative_to(tmp_path).as_posix())
-            error = "Input weights"
-        original = target.read_bytes()
+        previous = onnx.load(source)
+        previous.doc_string = output.name
+        onnx.save_model(previous, output / source.name)
+        result = build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=output,
+            rebuild=True,
+            skip_optimize=True,
+        )
+        assert onnx.load(result.final_onnx_path) == onnx.load(source)
+
+    def test_rebuild_rejects_unrelated_copy_destination(self, tmp_path, sample_onnx_config_minimal):
+        import onnx
+
+        source = tmp_path / "source.onnx"
+        self._save_input(source)
+        output = tmp_path / "out"
+        output.mkdir()
+        neighbor = output / source.name
+        other = onnx.load(source)
+        other.doc_string = neighbor.name
+        onnx.save_model(other, neighbor)
         previous = output / "model.onnx"
         self._save_input(previous)
-        with (
-            patch("winml.modelkit.build.hf._load_model", side_effect=AssertionError),
-            patch.object(CGCExporter, "export_onnx") as convert,
-            pytest.raises(ValueError, match=error),
-        ):
-            _run_single_build(
-                config=config,
-                config_file=None,
-                model_id=str(source),
-                is_onnx=owner != "neighbor",
-                resolved_dir=output,
+        before = {p: p.read_bytes() for p in output.iterdir()}
+        with pytest.raises(ValueError, match=r"source.onnx"):
+            build_onnx_model(
+                source,
+                config=sample_onnx_config_minimal,
+                output_dir=output,
                 rebuild=True,
-                cache_key=None,
-                ep=None,
-                device=None,
-                extra_kwargs={"skip_optimize": True},
+                skip_optimize=True,
             )
-        convert.assert_not_called()
-        assert target.read_bytes() == original
-        assert previous.is_file()
+        assert {p: p.read_bytes() for p in output.iterdir()} == before
+
+    @pytest.mark.parametrize("external", [False, True])
+    def test_rebuild_reuses_matching_copy(self, tmp_path, sample_onnx_config_minimal, external):
+        from winml.modelkit.onnx import copy_onnx_model
+
+        source = tmp_path / "source.onnx"
+        self._save_input(source, "original.bin" if external else None)
+        output = tmp_path / "out"
+        copy_onnx_model(source, output / source.name)
+        result = build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=output,
+            rebuild=True,
+            skip_optimize=True,
+        )
+        assert result.final_onnx_path.is_file()
+
+    def test_rebuild_skips_quantization_for_prequantized_source(
+        self, tmp_path, sample_onnx_config, mock_onnx_pipeline
+    ):
+        source = tmp_path / "source.onnx"
+        self._save_input(source)
+        output = tmp_path / "out"
+        output.mkdir()
+        weights = output / "quantized.onnx.data"
+        self._save_input(output / "neighbor.onnx", weights.name)
+        original = weights.read_bytes()
+        mock_onnx_pipeline["is_quantized_onnx"].return_value = True
+        sample_onnx_config.compile = None
+        build_onnx_model(source, config=sample_onnx_config, output_dir=output, rebuild=True)
+        mock_onnx_pipeline["quantize"].assert_not_called()
+        assert weights.read_bytes() == original
 
     def test_rebuild_rejects_graph_at_staged_weight_path(
         self, tmp_path, sample_onnx_config_minimal
@@ -697,40 +758,6 @@ class TestBuildOnnxReuse:
                 skip_optimize=True,
             )
         assert not target.exists()
-
-    @pytest.mark.parametrize("symlink", [False, True])
-    def test_hf_rebuild_rejects_linked_sidecar_before_cleanup(self, tmp_path, symlink):
-        from winml.modelkit.build import build_hf_model
-        from winml.modelkit.config import WinMLBuildConfig
-
-        other = tmp_path / "other.onnx"
-        self._save_input(other)
-        output = tmp_path / "out"
-        output.mkdir()
-        previous = output / "model.onnx"
-        self._save_input(previous)
-        sidecar = previous.with_suffix(".onnx.data")
-        (sidecar.symlink_to if symlink else sidecar.hardlink_to)(other)
-        original = other.read_bytes()
-
-        def export(output_path, **kwargs):
-            self._save_input(output_path, output_path.name + ".data")
-
-        config = WinMLBuildConfig.from_dict({"loader": {"task": "feature-extraction"}})
-        with (
-            patch("winml.modelkit.build.hf.export_onnx", side_effect=export),
-            pytest.raises(ValueError, match="linked"),
-        ):
-            build_hf_model(
-                config=config,
-                output_dir=output,
-                pytorch_model=MagicMock(),
-                rebuild=True,
-                skip_build=True,
-            )
-        assert other.read_bytes() == original
-        assert previous.is_file()
-        assert sidecar.samefile(other)
 
     @pytest.mark.parametrize("filename", ["source.onnx", "source.onnx.data"])
     def test_rebuild_rejects_linked_copy_targets_before_cleanup(

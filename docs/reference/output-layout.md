@@ -237,8 +237,13 @@ the same model pattern more than once.
   skipped entirely.
 - Pass `--rebuild` (CLI) or `force_rebuild=True` (Python API) to force a fresh
   build.
-- On rebuild, all old `.onnx` and `.onnx.data` files are deleted before the
-  pipeline runs.
+- A rebuild cleans only the named stages for the selected build. It retains
+  weights and external context binaries referenced by other models, including
+  shared files from skipped stages. A conflicting write stops the rebuild
+  before it removes the previous stages.
+- When compilation is enabled, the build first writes to a temporary directory.
+  It checks the actual provider-generated filenames before publishing the bundle.
+  Rebuilding in a shared directory therefore needs space for both versions.
 
 ---
 
