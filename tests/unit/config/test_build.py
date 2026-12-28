@@ -954,6 +954,28 @@ class TestHfOverridePolicyPrecedence:
         assert isinstance(result.export.output_tensors[0], OutputTensorSpec)
         assert result.to_dict()["export"]["output_tensors"] == [{"name": "logits"}]
 
+    def test_submodule_trace_uses_merged_export_inputs(
+        self, mock_hf_config, mock_model_class, mock_loader_config, mock_export_config
+    ) -> None:
+        inputs = mock_export_config.input_tensors
+        patch_spec = {"name": inputs[0].name, "shape": [2, 8], "dtype": "int32"}
+        override = {"export": {"input_tensors": [patch_spec]}}
+        args = mock_hf_config, mock_model_class, mock_loader_config, mock_export_config
+        expected = self._run(*args, override_data=override).export.input_tensors
+
+        with patch(
+            "winml.modelkit.config.build._find_submodules_by_class", return_value=[]
+        ) as trace:
+            self._run(*args, module="Block", override_data=override)
+
+        trace.assert_called_once()
+        assert trace.call_args.kwargs["input_shapes"] == [
+            spec.concrete_shape() for spec in expected
+        ]
+        assert trace.call_args.kwargs["input_dtypes"] == [spec.dtype for spec in expected]
+        assert trace.call_args.kwargs["input_names"] == [spec.name for spec in expected]
+        assert len(expected) == len(inputs)
+
     def test_sparse_json_uses_quant_compat_deserializer(
         self,
         mock_hf_config: MagicMock,
@@ -1850,8 +1872,9 @@ class TestFindSubmodulesByClass:
         assert len(results) == 1
         assert results[0].input_names == ["value"]
 
-    def test_torchinfo_uses_resolved_names_for_keyword_only_input(self) -> None:
-        """The hierarchy pass must bind keyword-only model inputs by name."""
+    @pytest.mark.parametrize("dtype", ["float32", "bool", "bfloat16"])
+    def test_torchinfo_uses_resolved_names_for_keyword_only_input(self, dtype: str) -> None:
+        """Bind keyword-only inputs by name and preserve their resolved dtype."""
         import torch
         from torch import nn
 
@@ -1873,12 +1896,13 @@ class TestFindSubmodulesByClass:
             KeywordOnlyWrapper(),
             "TargetLayer",
             input_shapes=[(1, 8)],
-            input_dtypes=["float32"],
+            input_dtypes=[dtype],
             input_names=["required_input"],
         )
 
         assert len(results) == 1
         assert results[0].input_names == ["value"]
+        assert results[0].input_dtypes == [dtype]
 
     def test_unnamed_input_uses_positional_torchinfo_binding(self) -> None:
         """A missing tensor name must retain positional model invocation."""

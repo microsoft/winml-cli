@@ -1176,8 +1176,9 @@ def generate_hf_build_config(
             # HF Auto* classes expose from_config(); base `type` annotation can't see it.
             model = resolved_class.from_config(hf_config)  # type: ignore[attr-defined]
 
-        # Extract input shapes and dtypes from export_config -- NO HARDCODED VALUES
-        input_tensors = [t for t in (export_config.input_tensors or []) if t.shape is not None]
+        # Trace the inputs after applying the same overrides used for full-model export.
+        specs = parent_config.export.input_tensors if parent_config.export is not None else None
+        input_tensors = [t for t in (specs or []) if t.shape is not None]
         input_shapes = [t.concrete_shape() for t in input_tensors]
         input_dtypes = [t.dtype for t in input_tensors]
         input_names = [t.name for t in input_tensors]
@@ -1582,6 +1583,7 @@ def _get_dtype_map() -> dict[str, torch.dtype]:
     import torch
 
     return {
+        "bfloat16": torch.bfloat16,
         "float16": torch.float16,
         "float32": torch.float32,
         "float64": torch.float64,
@@ -1792,7 +1794,7 @@ def _build_dummy_inputs(
         torch_dtype = dtype_map.get(dtype_str, torch.float32) if dtype_str else torch.float32
         configured_name = input_names[i] if input_names and i < len(input_names) else None
         input_name = configured_name or f"input_{i}"
-        if torch_dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+        if not torch_dtype.is_floating_point:
             inputs[input_name] = torch.ones(shape, dtype=torch_dtype)
         else:
             inputs[input_name] = torch.randn(shape, dtype=torch_dtype)
