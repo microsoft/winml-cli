@@ -750,7 +750,7 @@ def merge_export_overrides(
 
     if input_spec_patches is not None:
         base_tensors = config.export.input_tensors if config.export is not None else None
-        patched = _patch_input_tensors(base_tensors, input_spec_patches)
+        export_overrides["input_tensors"] = _patch_input_tensors(base_tensors, input_spec_patches)
         if config.export is not None and config.export.dynamic_axes:
             # Saved configs include inferred axes alongside explicit ones. Remove
             # symbols from the old shapes before deriving axes from the new ones.
@@ -763,10 +763,10 @@ def merge_export_overrides(
                         del axes[spec.name][index]
                 if not axes[spec.name]:
                     del axes[spec.name]
-            export = replace(config.export, input_tensors=patched, dynamic_axes=axes or None)
+            # Apply patched shapes and explicit axis overrides in the same merge.
+            # Otherwise an old explicit axis can reject its replacement prematurely.
+            export = replace(config.export, input_tensors=None, dynamic_axes=axes or None)
             config = replace(config, export=export)
-        else:
-            export_overrides["input_tensors"] = patched
 
     return merge_config(config, {"export": export_overrides}) if export_overrides else config
 
