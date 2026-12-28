@@ -401,14 +401,7 @@ class ModelSlotManager:
                 alias=alias,
                 description=description,
             )
-            previous = self._slots.get(model_id)
-            self._slots[model_id] = slot
-            # A concurrent borrow can finish before or after publication. Its
-            # replacement needs its own timer even if nobody borrows it again.
-            if previous is not None and (previous.refcount or previous.expiry_task is not None):
-                if previous.expiry_task is not None:
-                    previous.expiry_task.cancel()
-                self._schedule_expiry(slot)
+            self._publish_slot(slot)
             logger.info("ModelSlotManager: loaded %s (alias=%s)", model_id, alias)
 
     # ------------------------------------------------------------------
@@ -506,11 +499,9 @@ class ModelSlotManager:
             # Atomically publish the slot and remove from _loading
             async with self._lock:
                 self._loading.discard(model_id)
-                slot = ModelSlot(model_id=model_id, engine=engine)
-                self._slots[model_id] = slot
+                slot = ModelSlot(model_id=model_id, engine=engine, refcount=1)
+                self._publish_slot(slot)
                 logger.info("ModelSlotManager: loaded %s", model_id)
-                slot.refcount += 1
-                slot.last_used = time.monotonic()
                 return slot
 
         # Another coroutine is loading this model —
@@ -528,6 +519,17 @@ class ModelSlotManager:
                     return slot
                 if model_id not in self._loading:
                     raise RuntimeError(f"Model '{model_id}' failed to load")
+
+    def _publish_slot(self, slot: ModelSlot) -> None:
+        """Install a loaded slot and retire the previous timer under the manager lock."""
+        previous = self._slots.get(slot.model_id)
+        self._slots[slot.model_id] = slot
+        # A concurrent borrow can finish before or after publication. Carry over
+        # its idle policy, leaving fresh explicit loads untimed until first use.
+        if previous is not None and (previous.refcount or previous.expiry_task is not None):
+            if previous.expiry_task is not None:
+                previous.expiry_task.cancel()
+            self._schedule_expiry(slot)
 
     async def _release_slot(self, slot: ModelSlot) -> None:
         async with self._lock:

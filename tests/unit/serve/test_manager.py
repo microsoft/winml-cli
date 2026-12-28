@@ -139,3 +139,53 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
         assert slots.get_engine("a") is None
 
     asyncio.run(exercise())
+
+
+def test_lazy_publication_retires_explicit_replacement_timer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(manager, "InferenceEngine", lambda: Mock(memory_mb=1))
+
+    async def exercise() -> None:
+        slots = manager.ModelSlotManager(idle_timeout_sec=300)
+        pending: asyncio.Queue[asyncio.Event] = asyncio.Queue()
+
+        async def load(_executor, callback) -> None:
+            resume = asyncio.Event()
+            pending.put_nowait(resume)
+            await resume.wait()
+            callback()
+
+        async def borrow() -> None:
+            async with slots.borrow("a"):
+                assert slots._slots["a"].refcount == 1
+                assert slots._slots["a"].expiry_task is None
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", load)
+        lazy = asyncio.create_task(borrow())
+        resume_lazy = await pending.get()
+        first = asyncio.create_task(slots.load_model("a"))
+        resume_first = await pending.get()
+        second = asyncio.create_task(slots.load_model("a"))
+        resume_second = await pending.get()
+
+        resume_first.set()
+        await first
+        async with slots.borrow("a"):
+            resume_second.set()
+            await second
+            replaced_timer = slots._slots["a"].expiry_task
+            assert replaced_timer is not None and not replaced_timer.done()
+            resume_lazy.set()
+            await lazy
+
+        current_timer = slots._slots["a"].expiry_task
+        assert current_timer is not None and not current_timer.done()
+        assert replaced_timer is not current_timer
+        assert replaced_timer.cancelling() or replaced_timer.done()
+        slots.shutdown()
+        await asyncio.sleep(0)
+        assert replaced_timer.done()
+        assert current_timer.done()
+
+    asyncio.run(exercise())
