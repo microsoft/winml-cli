@@ -82,6 +82,19 @@ def create_annotation_image(label_map):
 
 
 class TestValidateSchema:
+    @pytest.mark.parametrize(
+        "mapping",
+        [
+            {"input_column": "annotation"},
+            {"annotation_column": "image"},
+            {"input_column": "mask", "annotation_column": "mask"},
+        ],
+    )
+    def test_input_and_annotation_must_be_distinct(self, mapping):
+        data = make_seg_dataset([], []).add_column("mask", [])
+        with pytest.raises(DatasetValidationError, match="input_column and annotation_column"):
+            make_evaluator(columns_mapping=mapping)._validate_schema(data)
+
     def test_remapped_input_column_is_used_during_dataset_preparation(self):
         from unittest.mock import patch
 
