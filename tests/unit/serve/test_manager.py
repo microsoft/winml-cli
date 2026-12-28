@@ -101,7 +101,7 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
         monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", load)
         monkeypatch.setattr(manager.asyncio, "sleep", wait_for_expiry)
         slots = manager.ModelSlotManager(idle_timeout_sec=timeout)
-        explicit_load = asyncio.create_task(slots.load_model("a"))
+        explicit_load = asyncio.create_task(slots.load_model("a", alias="chosen", ep="cpu"))
         await started.wait()
         async with AsyncExitStack() as earlier, AsyncExitStack() as current:
             original = await earlier.enter_async_context(slots.borrow("a"))
@@ -113,6 +113,8 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
             await explicit_load
             replacement = slots._slots["a"]
             assert original is not replacement.engine
+            assert replacement.alias == "chosen"
+            replacement.engine.load.assert_called_once_with("a", task=None, device="auto", ep="cpu")
             initial_timer = replacement.expiry_task
             if release_early:
                 assert old_timer is not initial_timer
@@ -141,10 +143,14 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
     asyncio.run(exercise())
 
 
-def test_lazy_publication_retires_explicit_replacement_timer(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("fail_unload", [False, True])
+def test_late_lazy_loader_reuses_explicit_replacement_and_retires_timer(
+    monkeypatch: pytest.MonkeyPatch, fail_unload: bool
 ) -> None:
-    monkeypatch.setattr(manager, "InferenceEngine", lambda: Mock(memory_mb=1))
+    duplicate, original, selected = (Mock(memory_mb=1) for _ in range(3))
+    monkeypatch.setattr(
+        manager, "InferenceEngine", Mock(side_effect=[duplicate, original, selected])
+    )
 
     async def exercise() -> None:
         slots = manager.ModelSlotManager(idle_timeout_sec=300)
@@ -157,28 +163,52 @@ def test_lazy_publication_retires_explicit_replacement_timer(
             callback()
 
         async def borrow() -> None:
-            async with slots.borrow("a"):
+            async with slots.borrow("a") as active:
+                assert active is selected
                 assert slots._slots["a"].refcount == 1
                 assert slots._slots["a"].expiry_task is None
 
-        monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", load)
-        lazy = asyncio.create_task(borrow())
-        resume_lazy = await pending.get()
-        first = asyncio.create_task(slots.load_model("a"))
-        resume_first = await pending.get()
-        second = asyncio.create_task(slots.load_model("a"))
-        resume_second = await pending.get()
+        def unload_duplicate() -> None:
+            assert not slots._lock.locked()
+            if fail_unload:
+                raise RuntimeError("duplicate unload failed")
+
+        duplicate.unload.side_effect = unload_duplicate
+        with monkeypatch.context() as loading:
+            loading.setattr(asyncio.get_running_loop(), "run_in_executor", load)
+            lazy = asyncio.create_task(borrow())
+            resume_lazy = await pending.get()
+            first = asyncio.create_task(slots.load_model("a"))
+            resume_first = await pending.get()
+            second = asyncio.create_task(
+                slots.load_model(
+                    "a", alias="chosen", description="explicit model", device="gpu", ep="dml"
+                )
+            )
+            resume_second = await pending.get()
 
         resume_first.set()
         await first
-        async with slots.borrow("a"):
+        async with slots.borrow("a") as first_engine:
+            assert first_engine is original
             resume_second.set()
             await second
             replaced_timer = slots._slots["a"].expiry_task
             assert replaced_timer is not None and not replaced_timer.done()
             resume_lazy.set()
-            await lazy
+            if fail_unload:
+                with pytest.raises(RuntimeError, match="duplicate unload failed"):
+                    await lazy
+            else:
+                await lazy
 
+        duplicate.unload.assert_called_once_with()
+        selected.unload.assert_not_called()
+        selected.load.assert_called_once_with("a", task=None, device="gpu", ep="dml")
+        assert slots.get_engine("a") is selected
+        assert slots._slots["a"].refcount == 0
+        assert slots._slots["a"].description == "explicit model"
+        assert await slots._resolve("_", "chosen") == "a"
         current_timer = slots._slots["a"].expiry_task
         assert current_timer is not None and not current_timer.done()
         assert replaced_timer is not current_timer

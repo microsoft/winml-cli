@@ -461,13 +461,8 @@ class ModelSlotManager:
         # Also decides whether *this* coroutine is the designated loader.
         am_loader = False
         async with self._lock:
-            slot = self._slots.get(model_id)
+            slot = self._claim_slot(model_id)
             if slot is not None:
-                if slot.expiry_task and not slot.expiry_task.done():
-                    slot.expiry_task.cancel()
-                    slot.expiry_task = None
-                slot.refcount += 1
-                slot.last_used = time.monotonic()
                 return slot
 
             if not load_if_missing:
@@ -496,29 +491,46 @@ class ModelSlotManager:
                     self._loading.discard(model_id)
                 raise
 
-            # Atomically publish the slot and remove from _loading
+            # An explicit load may have selected an engine while this one was loading.
             async with self._lock:
                 self._loading.discard(model_id)
-                slot = ModelSlot(model_id=model_id, engine=engine, refcount=1)
-                self._publish_slot(slot)
-                logger.info("ModelSlotManager: loaded %s", model_id)
-                return slot
+                slot = self._claim_slot(model_id)
+                if slot is None:
+                    slot = ModelSlot(model_id=model_id, engine=engine, refcount=1)
+                    self._publish_slot(slot)
+                    logger.info("ModelSlotManager: loaded %s", model_id)
+                    return slot
+
+            # Release the duplicate outside the lock. If cleanup fails or is
+            # cancelled, borrow() has not yet taken responsibility for our lease.
+            try:
+                await loop.run_in_executor(None, engine.unload)
+            except BaseException:
+                await self._release_slot(slot)
+                raise
+            return slot
 
         # Another coroutine is loading this model —
         # poll until the slot appears (the loader will finish shortly)
         while True:
             await asyncio.sleep(0.1)
             async with self._lock:
-                slot = self._slots.get(model_id)
+                slot = self._claim_slot(model_id)
                 if slot is not None:
-                    if slot.expiry_task and not slot.expiry_task.done():
-                        slot.expiry_task.cancel()
-                        slot.expiry_task = None
-                    slot.refcount += 1
-                    slot.last_used = time.monotonic()
                     return slot
                 if model_id not in self._loading:
                     raise RuntimeError(f"Model '{model_id}' failed to load")
+
+    def _claim_slot(self, model_id: str) -> ModelSlot | None:
+        """Acquire an existing slot under the manager lock."""
+        slot = self._slots.get(model_id)
+        if slot is not None:
+            if slot.expiry_task is not None:
+                slot.expiry_task.cancel()
+                slot.expiry_task = None
+            slot.refcount += 1
+            slot.last_used = time.monotonic()
+        return slot
 
     def _publish_slot(self, slot: ModelSlot) -> None:
         """Install a loaded slot and retire the previous timer under the manager lock."""
