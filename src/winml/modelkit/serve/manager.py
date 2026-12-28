@@ -283,7 +283,7 @@ class ModelSlotManager:
             async with slot.lock:
                 yield slot.engine
         finally:
-            await self._release_slot(resolved)
+            await self._release_slot(slot)
 
     async def list_models(self) -> list[dict]:
         """Return metadata for all currently loaded model slots."""
@@ -522,10 +522,10 @@ class ModelSlotManager:
                 if model_id not in self._loading:
                     raise RuntimeError(f"Model '{model_id}' failed to load")
 
-    async def _release_slot(self, model_id: str) -> None:
+    async def _release_slot(self, slot: ModelSlot) -> None:
         async with self._lock:
-            slot = self._slots.get(model_id)
-            if slot is None:
+            # A concurrent load may have published a different slot under the same ID.
+            if self._slots.get(slot.model_id) is not slot:
                 return
             slot.refcount = max(0, slot.refcount - 1)
             slot.last_used = time.monotonic()
@@ -535,7 +535,7 @@ class ModelSlotManager:
                 if slot.expiry_task and not slot.expiry_task.done():
                     slot.expiry_task.cancel()
                 slot.expiry_task = asyncio.get_running_loop().create_task(
-                    self._expire_slot(model_id, self._idle_timeout)
+                    self._expire_slot(slot.model_id, self._idle_timeout)
                 )
 
     async def _expire_slot(self, model_id: str, delay: float) -> None:

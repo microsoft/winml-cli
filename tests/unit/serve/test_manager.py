@@ -69,3 +69,39 @@ def test_old_idle_timer_cannot_evict_reloaded_model(
         assert slots.get_engine("a") is None
 
     asyncio.run(exercise())
+
+
+def test_late_release_cannot_start_idle_timer_on_active_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import AsyncExitStack
+
+    monkeypatch.setattr(manager, "InferenceEngine", lambda: Mock(memory_mb=1))
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def load(_executor, callback) -> None:
+            if not started.is_set():
+                started.set()
+                await resume.wait()
+            callback()
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", load)
+        slots = manager.ModelSlotManager(idle_timeout_sec=10)
+        explicit_load = asyncio.create_task(slots.load_model("a"))
+        await started.wait()
+        async with AsyncExitStack() as earlier:
+            original = await earlier.enter_async_context(slots.borrow("a"))
+            resume.set()
+            await explicit_load
+            async with slots.borrow("a", load_if_missing=False) as replacement:
+                assert original is not replacement
+                await earlier.aclose()
+                assert slots._slots["a"].expiry_task is None
+                with pytest.raises(RuntimeError, match="in use"):
+                    await slots.unload_model("a")
+        await slots.unload_model("a")
+
+    asyncio.run(exercise())
