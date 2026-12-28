@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .base_evaluator import WinMLEvaluator
+from .base_evaluator import WinMLEvaluator, _load_local_split
 
 
 if TYPE_CHECKING:
@@ -153,7 +153,7 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         """
         from pathlib import Path
 
-        from datasets import load_dataset, load_from_disk
+        from datasets import load_dataset
 
         from ..utils.eval_utils import get_default
 
@@ -164,7 +164,7 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         )
         ds_path = Path(ds_config.path).expanduser() if ds_config.path else None
         if ds_path and ds_path.is_dir():
-            dataset = load_from_disk(str(ds_path))
+            dataset = _load_local_split(str(ds_path), ds_config.split)
         else:
             dataset = load_dataset(
                 ds_config.path,
