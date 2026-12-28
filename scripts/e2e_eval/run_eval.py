@@ -2693,7 +2693,7 @@ def _run_winml_eval(
         # Best-effort single value for log lines; the site reads the full
         # metrics map by its own key, so a miss here is non-fatal.
         winml_key = ds_config.get("winml_metric_key") or ds_config.get("metric")
-        if winml_key and metrics and winml_key in metrics:
+        if winml_key and metrics and metrics.get(winml_key) is not None:
             num_samples = (dataset or {}).get("samples", ds_config.get("num_samples"))
             metric = {
                 "metric": winml_key,

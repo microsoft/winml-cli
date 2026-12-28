@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -990,16 +991,19 @@ def _write_and_display(
     result: EvalResult, output_path: Path | None, *, json_mode: bool = False
 ) -> None:
     """Display evaluation results and optionally save to JSON."""
+    payload = (
+        _sanitize_json_value(result.to_dict()) if (json_mode or output_path is not None) else None
+    )
     if json_mode:
-        click.echo(json.dumps(result.to_dict(), indent=2, default=_json_default))
+        click.echo(json.dumps(payload, indent=2, default=_json_default, allow_nan=False))
     else:
         console = Console()
         display_eval_report(result, console)
 
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with output_path.open("w") as f:
-            json.dump(result.to_dict(), f, indent=2, default=_json_default)
+        with output_path.open("w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, default=_json_default, allow_nan=False)
         Console(stderr=True).print(f"[green]Results saved to:[/green] {output_path}")
 
 
@@ -1115,6 +1119,17 @@ def _resolve_model_path(
     return None, model_id or value
 
 
+def _sanitize_json_value(obj: object) -> object:
+    """Recursively replace non-finite floats with None for strict JSON output."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
 def _json_default(obj: object) -> object:
     """Handle numpy types for JSON serialization."""
     import numpy as np
@@ -1122,9 +1137,10 @@ def _json_default(obj: object) -> object:
     if isinstance(obj, (np.integer,)):
         return int(obj)
     if isinstance(obj, (np.floating,)):
-        return float(obj)
+        val = float(obj)
+        return val if math.isfinite(val) else None
     if isinstance(obj, np.ndarray):
-        return obj.tolist()
+        return _sanitize_json_value(obj.tolist())
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
