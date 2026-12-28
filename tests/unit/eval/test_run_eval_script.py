@@ -3905,3 +3905,126 @@ class TestSingleDmlGpuPin:
         argv = ["run_eval", "--pin-single-dml-gpu", "--ep", "dml", "--device", "gpu"]
         with patch.object(sys, "argv", argv):
             assert run_eval.parse_args().pin_single_dml_gpu is True
+
+
+class TestNonFiniteMetricsHandling:
+    """E2E eval runner and PyTorch baseline behavior for non-finite metrics."""
+
+    def test_run_winml_eval_handles_null_selected_metric(self, run_eval, tmp_path):
+        def _fake_subprocess(args, _timeout):
+            out = Path(args[args.index("--output") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(
+                json.dumps(
+                    {
+                        "metrics": {"pseudo_perplexity": None, "nll": 710.0},
+                        "dataset": {"samples": 1},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return {
+                "exit_code": 0,
+                "stdout": "",
+                "stderr": "",
+                "elapsed": 1.0,
+                "timeout": False,
+                "command": " ".join(args),
+            }
+
+        ds_config = {
+            "dataset": "wikitext",
+            "split": "test",
+            "num_samples": 1,
+            "winml_metric_key": "pseudo_perplexity",
+        }
+        with patch.object(run_eval, "_run_subprocess", side_effect=_fake_subprocess):
+            res = run_eval._run_winml_eval(
+                _entry(hf_id="google-bert/bert-base-uncased", task="fill-mask"),
+                "cpu",
+                300,
+                ds_config,
+                tmp_path,
+                {"": "model.onnx"},
+                ep="cpu",
+            )
+
+        assert res["status"] == "PASS"
+        assert res["metric"] is None
+        assert res["metrics"] == {"pseudo_perplexity": None, "nll": 710.0}
+
+    def test_pytorch_baseline_non_finite_metric_fails_without_caching(
+        self, run_eval, tmp_path, capsys
+    ):
+        repo_root = Path(__file__).resolve().parents[3]
+        baseline_script = repo_root / "scripts" / "e2e_eval" / "run_pytorch_baseline.py"
+        spec = importlib.util.spec_from_file_location("_e2e_run_pytorch_baseline", baseline_script)
+        baseline_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(baseline_mod)
+
+        class _OverflowEvaluator:
+            def __init__(self, _cfg, _model):
+                pass
+
+            def compute(self):
+                return {"pseudo_perplexity": float("inf"), "nll": 710.0}
+
+        argv = [
+            "run_pytorch_baseline.py",
+            "--model",
+            "google-bert/bert-base-uncased",
+            "--task",
+            "fill-mask",
+            "--device",
+            "cpu",
+            "--dataset",
+            "wikitext",
+            "--split",
+            "test",
+            "--num-samples",
+            "1",
+            "--winml-metric-key",
+            "pseudo_perplexity",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(baseline_mod, "_load_pytorch_model", return_value=object()),
+            patch.object(baseline_mod, "_build_dataset_config", return_value=MagicMock()),
+            patch(
+                "winml.modelkit.eval.evaluate.get_evaluator_class", return_value=_OverflowEvaluator
+            ),
+            pytest.raises(SystemExit) as exc,
+        ):
+            baseline_mod.main()
+
+        captured = capsys.readouterr()
+        assert exc.value.code == 1
+        assert captured.out == ""
+        assert "Non-finite metric value" in captured.err
+
+        cache_path = tmp_path / "baseline_cache.json"
+        initial_cache = {"existing": {"metric": {"metric": "accuracy", "value": 0.9}}}
+        cache_path.write_text(json.dumps(initial_cache), encoding="utf-8")
+
+        def _fake_baseline_subprocess(args, _timeout):
+            return {
+                "exit_code": exc.value.code,
+                "stdout": captured.out,
+                "stderr": captured.err,
+                "elapsed": 0.1,
+                "timeout": False,
+                "command": " ".join(args),
+            }
+
+        entry = _entry(hf_id="google-bert/bert-base-uncased", task="fill-mask")
+        cli_args = argparse.Namespace(device="cpu", timeout=30, retry_failed=False, verbose=False)
+        with (
+            patch.object(run_eval, "BASELINE_CACHE_PATH", cache_path),
+            patch.object(run_eval, "_build_dataset"),
+            patch.object(run_eval, "_run_subprocess", side_effect=_fake_baseline_subprocess),
+            pytest.raises(SystemExit) as update_exc,
+        ):
+            run_eval._run_update_baseline([entry], cli_args)
+
+        assert update_exc.value.code == 1
+        assert json.loads(cache_path.read_text(encoding="utf-8")) == initial_cache
