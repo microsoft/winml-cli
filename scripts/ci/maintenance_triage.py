@@ -143,7 +143,8 @@ def aggregate_ci_receipts(
         }
         dependencies = _load_bounded_json(path.with_name("dependencies.json"))
         if dependencies and all(
-            dependencies.get(key) == run.get(key) for key in ("runId", "runAttempt", "group")
+            isinstance(run.get(key), str) and run[key] and dependencies.get(key) == run[key]
+            for key in ("runId", "runAttempt", "group", "workflowSha")
         ):
             steps = dependencies.get("steps")
             if isinstance(steps, list):
