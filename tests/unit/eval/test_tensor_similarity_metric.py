@@ -12,10 +12,8 @@ import math
 import numpy as np
 import pytest
 
-from winml.modelkit.eval.metrics.tensor_similarity import (
-    _SCALAR_METRICS,
-    TensorSimilarityMetric,
-)
+from winml.modelkit.eval.metrics import TensorSimilarityMetric
+from winml.modelkit.eval.metrics.tensor_similarity import _SCALAR_METRICS
 
 
 _STATS = ("mean", "std", "min", "max")
@@ -144,6 +142,25 @@ class TestDegenerateSignal:
 
 
 class TestAllNonFiniteAggregation:
+    @pytest.mark.parametrize("nan_first", [False, True])
+    def test_nan_extrema_do_not_depend_on_sample_order(self, nan_first):
+        ref = np.arange(1, 5, dtype=np.float64)
+        predictions = [ref + 0.1, np.full_like(ref, math.nan)]
+        if nan_first:
+            predictions.reverse()
+        metric = TensorSimilarityMetric()
+        finite = TensorSimilarityMetric()
+        finite.update(ref + 0.1, ref)
+        for prediction in predictions:
+            metric.update(prediction, ref)
+        result = metric.compute()
+        for name in _SCALAR_METRICS:
+            assert math.isnan(result[f"{name}_min"])
+            assert math.isnan(result[f"{name}_max"])
+            # Mean/std retain the documented finite-only aggregation policy.
+            for stat in ("mean", "std"):
+                assert result[f"{name}_{stat}"] == finite.compute()[f"{name}_{stat}"]
+
     def test_all_nan_predictions_aggregate_to_nan(self):
         # A model that emits NaN poisons cosine / MSE; the aggregate must
         # surface this as NaN, not as a false "+inf perfect match".

@@ -302,6 +302,47 @@ class TestONNXReferenceWithInputData:
         assert result
         assert all("logits" in per_output for per_output in result.values())
 
+    def test_nonfinite_decibel_scores_are_aggregated_per_output(self, tmp_path):
+        ref = np.arange(1, 5, dtype=np.float32)
+        offsets = np.exp2(np.arange(-2, 0))
+        # An exact match, a zero reference and an invalid prediction yield +inf, -inf and NaN.
+        nonfinite = [(ref, ref), (ref, np.zeros_like(ref)), (np.full_like(ref, np.nan), ref)]
+        finite = [(ref + offset, ref) for offset in offsets]
+        npz = tmp_path / "inputs.npz"
+        # Each output carries its own (candidate, reference) pair per sample.
+        np.savez(
+            npz,
+            mixed=np.asarray(finite + nonfinite, dtype=np.float32),
+            undefined=np.asarray(nonfinite[: len(finite)] + nonfinite, dtype=np.float32),
+        )
+
+        class PairModel:
+            def __init__(self, side):
+                self.io_config = {
+                    "input_names": ["mixed", "undefined"],
+                    "input_types": ["float32"] * 2,
+                }
+                self.side = side
+
+            def __call__(self, **inputs):
+                return {name: pair[:, self.side] for name, pair in inputs.items()}
+
+        config = WinMLEvaluationConfig(
+            model_path="cand.onnx", reference_path="ref.onnx", mode="compare", input_data=str(npz)
+        )
+        with patch("winml.modelkit.eval.evaluate.load_model", return_value=PairModel(1)):
+            evaluator = TensorSimilarityEvaluator(config, PairModel(0))  # type: ignore[arg-type]
+
+        result = evaluator.compute()
+        for metric, power in (("sqnr_db", np.mean(ref**2)), ("psnr_db", np.max(ref**2))):
+            scores = 10 * np.log10(power / offsets**2)
+            assert result[f"{metric}_mean"]["mixed"] == pytest.approx(scores.mean())
+            assert result[f"{metric}_std"]["mixed"] == pytest.approx(scores.std())
+            for stat in ("min", "max"):
+                assert np.isnan(result[f"{metric}_{stat}"]["mixed"])
+            for stat in ("mean", "std", "min", "max"):
+                assert np.isnan(result[f"{metric}_{stat}"]["undefined"])
+
 
 class TestReferenceLabelInDiagnostics:
     def test_non_overlapping_outputs_error_names_reference_onnx(self, tmp_path):
