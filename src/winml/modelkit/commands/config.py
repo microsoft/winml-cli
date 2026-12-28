@@ -325,7 +325,7 @@ def config(
         if config_file:
             config_path = Path(config_file)
             try:
-                content = config_path.read_text()
+                content = config_path.read_text(encoding="utf-8")
                 if not content.strip():
                     raise click.UsageError(f"Config file is empty: {config_path}")
                 data = json.loads(content)
@@ -344,7 +344,7 @@ def config(
         if shape_config_file:
             shape_config_path = Path(shape_config_file)
             try:
-                content = shape_config_path.read_text()
+                content = shape_config_path.read_text(encoding="utf-8")
                 if not content.strip():
                     raise click.UsageError(f"I/O config file is empty: {shape_config_path}")
                 shape_config = json.loads(content)
@@ -632,7 +632,7 @@ def config(
         if output:
             cli_utils.guard_output(output, overwrite)
             output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(config_json)
+            output.write_text(config_json, encoding="utf-8")
             suffix = f"  [dim]({_n_modules} submodules)[/dim]" if _n_modules else ""
             print_success(console, f"Config saved to: [bold]{output}[/bold]{suffix}")
         else:
@@ -737,7 +737,7 @@ def _generate_pipeline_configs(
             cli_utils.guard_output(suffixed, overwrite)
             suffixed.parent.mkdir(parents=True, exist_ok=True)
             tmp = suffixed.with_suffix(".json.tmp")
-            tmp.write_text(config_json)
+            tmp.write_text(config_json, encoding="utf-8")
             tmp.replace(suffixed)
             console.print(f"[green]Config saved to:[/green] {suffixed}")
         else:
