@@ -45,6 +45,21 @@ class TestLevenshtein:
 
 
 class TestEmptyMetric:
+    def test_skipped_row_keeps_predictions_aligned_with_mixed_references(self) -> None:
+        references = ["", "a cat on a rock", ""]
+        original = references.copy()
+        expected = TextSimilarityMetric()
+        expected.update("a dog in the park", "the dog in the park")
+        expected.update("a cat on a stone", original[1])
+
+        metric = TextSimilarityMetric()
+        metric.update("a dog in the park", "the dog in the park")
+        metric.update("discarded prediction", [""])
+        metric.update("a cat on a stone", references)
+
+        assert metric.compute() == expected.compute()
+        assert references == original
+
     def test_no_samples_returns_none(self) -> None:
         m = TextSimilarityMetric()
         result = m.compute()
