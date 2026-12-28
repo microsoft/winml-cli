@@ -423,21 +423,30 @@ class TestMatMulAddRewrite:
         return group
 
     @pytest.mark.parametrize(
-        ("width", "bias_width", "default_input"),
+        ("x_shape", "width", "bias_width", "default_input"),
         [
-            (1, 5, None),
-            (5, 1, None),
-            (5, 5, None),
-            ("width", 5, None),
-            (1, "bias_width", None),
-            (1, "bias_width", "bias"),
-            ("width", 5, "weight"),
-            (5, 1, "bias"),
-            (5, 5, "weight"),
+            ((2, 3, 4), 1, 5, None),
+            ((2, 3, 4), 5, 1, None),
+            ((2, 3, 4), 5, 5, None),
+            ((2, 3, 4), "width", 5, None),
+            ((2, 3, 4), 1, "bias_width", None),
+            ((2, 3, 4), 1, "bias_width", "bias"),
+            ((2, 3, 4), "width", 5, "weight"),
+            ((2, 3, 4), 5, 1, "bias"),
+            ((2, 3, 4), 5, 5, "weight"),
+            ((2, 3, 4), 5, 5, "x"),
+            (("batch", 3, 4), 5, 5, "x"),
+            ((2, None, 4), 5, 5, "x"),
+            ((2, 0, 4), 5, 5, None),
+            ((2, 3, 0), 5, 5, None),
         ],
     )
     def test_matmul_add_rewrite_preserves_bias_broadcast(
-        self, width: int | str, bias_width: int | str, default_input: str | None
+        self,
+        x_shape: tuple[int | str | None, ...],
+        width: int | str,
+        bias_width: int | str,
+        default_input: str | None,
     ) -> None:
         """Gemm can broadcast a bias into the product, but cannot expand that product."""
         import numpy as np
@@ -450,23 +459,24 @@ class TestMatMulAddRewrite:
             ],
             "broadcast_bias",
             [
-                oh.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2, 3, 4]),
-                oh.make_tensor_value_info("weight", onnx.TensorProto.FLOAT, [4, width]),
+                oh.make_tensor_value_info("x", onnx.TensorProto.FLOAT, x_shape),
+                oh.make_tensor_value_info("weight", onnx.TensorProto.FLOAT, [x_shape[-1], width]),
                 oh.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, [bias_width]),
             ],
-            [oh.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [2, 3, None])],
+            [oh.make_tensor_value_info("out", onnx.TensorProto.FLOAT, [*x_shape[:-1], None])],
         )
         model = oh.make_model(graph, opset_imports=[oh.make_opsetid("", 17)])
         rng = np.random.default_rng(13)
         if default_input:
-            # Both defaults permit Gemm, but an override may expand the product.
-            default_shape = (1,) if default_input == "bias" else (4, 5)
+            # Defaults permit Gemm, but runtime overrides may change the output shape.
+            default_shape = {"x": (2, 3, 4), "bias": (1,), "weight": (4, 5)}[default_input]
             default = rng.standard_normal(default_shape, dtype=np.float32)
             model.graph.initializer.append(onnx.numpy_helper.from_array(default, default_input))
+        actual_shape = tuple(d if isinstance(d, int) else 7 for d in x_shape)
         feed = {
-            "x": rng.standard_normal((2, 3, 4), dtype=np.float32),
+            "x": rng.standard_normal(actual_shape, dtype=np.float32),
             "weight": rng.standard_normal(
-                (4, width if isinstance(width, int) else 1), dtype=np.float32
+                (actual_shape[-1], width if isinstance(width, int) else 1), dtype=np.float32
             ),
             "bias": rng.standard_normal(
                 bias_width if isinstance(bias_width, int) else 5, dtype=np.float32
@@ -475,8 +485,10 @@ class TestMatMulAddRewrite:
 
         def run(model: onnx.ModelProto) -> np.ndarray:
             onnx.checker.check_model(model, full_check=True)
+            options = ort.SessionOptions()
+            options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
             session = ort.InferenceSession(
-                model.SerializeToString(), providers=["CPUExecutionProvider"]
+                model.SerializeToString(), options, providers=["CPUExecutionProvider"]
             )
             return session.run(None, feed)[0]
 
@@ -488,7 +500,8 @@ class TestMatMulAddRewrite:
         assert actual.shape == reference.shape
         np.testing.assert_allclose(actual, reference, rtol=1e-5, atol=1e-6)
         fused = any(node.op_type == "Gemm" for node in rewritten.graph.node)
-        assert fused == (reference.shape[-1] == feed["weight"].shape[-1])
+        fixed_nonempty = x_shape == actual_shape and feed["x"].size > 0
+        assert fused == (fixed_nonempty and reference.shape[-1] == feed["weight"].shape[-1])
 
     def test_matmul_add_rewrite_produces_valid_model(self, gemm_group: RewriteGroup) -> None:
         model, _, _ = _build_self_matching_model("MatMulAddPattern")

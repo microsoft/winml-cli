@@ -184,7 +184,7 @@ class MatMulAddPattern(Pattern):
         Validates shape constraints:
         - B must be 2D (like in Gemm)
         - C must be a vector that broadcasts into the product without expanding it
-        - A can be N-dimensional (unlike Gemm which requires 2D)
+        - A must have a fixed, nonempty shape for the two Reshape nodes
 
         Args:
             skeleton_match_result: The skeleton match result to validate.
@@ -197,26 +197,31 @@ class MatMulAddPattern(Pattern):
         if pattern_result is None:
             return None
 
-        weight = pattern_result.input_infos.get("B")
-        bias = pattern_result.input_infos.get("C")
-        if weight is None or weight.shape is None or len(weight.shape) != 2:
+        shapes = pattern_result.input_shapes
+        data, weight, bias = shapes.get("A"), shapes.get("B"), shapes.get("C")
+        # A zero in a Reshape target copies the corresponding input dimension.
+        # Flattening the batch axes changes which dimension would be copied.
+        if not data or any(not isinstance(dim, int) or dim <= 0 for dim in data):
             return None
-        if bias is None or bias.shape is None or len(bias.shape) != 1:
+        if weight is None or len(weight) != 2 or weight[0] != data[-1]:
+            return None
+        if bias is None or len(bias) != 1:
             return None
 
         # Add can expand a width-one product. Gemm fixes its width from B.
-        width = weight.shape[1]
-        if not isinstance(width, int) or width <= 0 or bias.shape[0] not in (1, width):
+        width = weight[1]
+        if not isinstance(width, int) or width <= 0 or bias[0] not in (1, width):
             return None
 
-        # An overridable initializer supplies a default shape in input_infos.
-        # Only the graph input declaration fixes the width at runtime.
-        width_inputs = {pattern_result.schema_input_to_value[name] for name in ("B", "C")}
+        # An initializer may hide dynamic graph inputs. The rewrite fixes all
+        # dimensions of A and the output and bias widths at match time.
         for graph_input in skeleton_match_result.matcher.graph.input:
-            if graph_input.name in width_inputs:
-                dims = graph_input.type.tensor_type.shape.dim
-                if not dims or not dims[-1].HasField("dim_value"):
-                    return None
+            if graph_input.name not in skeleton_match_result.inputs:
+                continue
+            start = 0 if graph_input.name == pattern_result.schema_input_to_value["A"] else -1
+            dims = graph_input.type.tensor_type.shape.dim[start:]
+            if not dims or any(not dim.HasField("dim_value") for dim in dims):
+                return None
 
         return pattern_result
 
