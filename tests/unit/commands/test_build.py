@@ -3376,3 +3376,16 @@ class TestBuildSubmodel:
         assert result.exit_code != 0
         assert "--submodel is not supported for module mode" in result.output
         mock_build_modules.assert_not_called()
+
+
+def test_load_config_oserror_raises_usage_error(tmp_path):
+    import click
+
+    from winml.modelkit.commands.build import _load_config
+
+    missing = tmp_path / "missing.json"
+    with pytest.raises(click.UsageError, match="Cannot read config file"):
+        _load_config(str(missing), no_quant=False, no_compile=None)
+
+    with pytest.raises(click.UsageError, match="Cannot read config file"):
+        _load_config(str(tmp_path), no_quant=False, no_compile=None)

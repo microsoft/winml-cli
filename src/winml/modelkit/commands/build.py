@@ -120,6 +120,8 @@ def _load_config(
         if not content.strip():
             raise click.UsageError(f"Config file is empty: {config_path}")
         data = json.loads(content)
+    except OSError as e:
+        raise click.UsageError(f"Cannot read config file {config_path}: {e}") from e
     except json.JSONDecodeError as e:
         raise click.UsageError(f"Invalid JSON in config: {e}") from e
 
