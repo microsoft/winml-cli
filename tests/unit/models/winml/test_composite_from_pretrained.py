@@ -705,10 +705,15 @@ def test_decoder_only_static_overflow_is_rejected_before_writing(
     decoder.assert_not_called()
 
 
-@pytest.mark.parametrize(("prefix_len", "append_len"), [(0, 6), (1, 9)])
+@pytest.mark.parametrize(
+    ("chunks", "use_onnx"),
+    [((6,), False), ((1, 9), False), ((1, 3, 6), True)],
+    ids=["partial-first", "overflow", "onnx-padded-continuation-and-overflow"],
+)
 @torch.inference_mode()
-def test_qwen_prefill_matches_token_generation(prefix_len: int, append_len: int) -> None:
-    """Exercise real multi-layer attention, including a continuation beyond the window."""
+def test_qwen_prefill_matches_token_generation(chunks: tuple[int, ...], use_onnx: bool) -> None:
+    """Compare each chunk and its cache against eager token-by-token attention."""
+    import onnxruntime as ort
     from transformers import Qwen3Config, Qwen3ForCausalLM
 
     from winml.modelkit.models.hf import MODEL_CLASS_MAPPING
@@ -727,16 +732,18 @@ def test_qwen_prefill_matches_token_generation(prefix_len: int, append_len: int)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(0)
         decoder = Qwen3ForCausalLM(config).eval()
-        tokens = torch.randint(config.vocab_size, (1, prefix_len + append_len))
+        tokens = torch.randint(config.vocab_size, (1, sum(chunks)))
     shape = [1, config.num_key_value_heads, 8, config.head_dim]
     wrapper = MODEL_CLASS_MAPPING[config.model_type, "feature-extraction"](
         decoder, config.num_hidden_layers
     ).eval()
 
     class _Session:
-        """Adapt the CPU export wrapper to the named ONNX session interface."""
+        """Adapt the eager wrapper or its exported graph to the named session interface."""
 
-        def __init__(self, io: QwenPrefillIOConfig | QwenGenIOConfig, width: int) -> None:
+        def __init__(
+            self, io: QwenPrefillIOConfig | QwenGenIOConfig, width: int, *, export: bool = False
+        ) -> None:
             self.io_config = {
                 "input_names": list(io.inputs),
                 "input_shapes": [[1, width], [1, shape[2]], [1, width]]
@@ -745,33 +752,57 @@ def test_qwen_prefill_matches_token_generation(prefix_len: int, append_len: int)
             }
             self.inputs = io.inputs
             self.outputs = io.outputs
+            self.session = None
+            if export:
+                args = (
+                    tokens[:, :width],
+                    (torch.arange(shape[2]) >= shape[2] - width).long().unsqueeze(0),
+                    torch.arange(width).unsqueeze(0),
+                    *(torch.zeros(shape) for _ in range(2 * config.num_hidden_layers)),
+                )
+                program = torch.onnx.export(
+                    wrapper,
+                    args,
+                    input_names=list(self.inputs),
+                    output_names=list(self.outputs),
+                    opset_version=18,
+                    dynamo=True,
+                )
+                self.session = ort.InferenceSession(
+                    program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"]
+                )
 
         def __call__(self, **feeds: torch.Tensor) -> dict[str, torch.Tensor]:
+            if self.session is not None:
+                values = self.session.run(None, {k: v.numpy() for k, v in feeds.items()})
+                return dict(zip(self.outputs, map(torch.from_numpy, values), strict=True))
             outputs = wrapper(*(feeds[name] for name in self.inputs))
             return dict(zip(self.outputs, outputs, strict=True))
 
-    model = WinMLDecoderOnlyModel(
-        {
-            "decoder_prefill": _Session(QwenPrefillIOConfig(config), 4),
-            "decoder_gen": _Session(QwenGenIOConfig(config), 1),
-        },
-        config,
-    )
+    def create_model(*, export: bool) -> WinMLDecoderOnlyModel:
+        return WinMLDecoderOnlyModel(
+            {
+                "decoder_prefill": _Session(QwenPrefillIOConfig(config), 4, export=export),
+                "decoder_gen": _Session(QwenGenIOConfig(config), 1, export=export),
+            },
+            config,
+        )
+
+    eager = create_model(export=False)
+    model = create_model(export=True) if use_onnx else eager
     cache = WinMLSlidingWindowCache.create(config, shape, torch.float32)
     reference = WinMLSlidingWindowCache.create(config, shape, torch.float32)
-    expected = torch.cat(
-        [model(input_ids=token, past_key_values=reference).logits for token in tokens.split(1, 1)],
-        dim=1,
-    )
-    if prefix_len:
-        model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
-    actual = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
-
-    torch.testing.assert_close(actual.logits, expected[:, prefix_len:])
-    assert cache.step == reference.step
-    for layer, expected_layer in zip(cache.layers, reference.layers, strict=True):
-        torch.testing.assert_close(layer.keys, expected_layer.keys)
-        torch.testing.assert_close(layer.values, expected_layer.values)
+    for chunk in tokens.split(chunks, dim=1):
+        expected = torch.cat(
+            [eager(input_ids=t, past_key_values=reference).logits for t in chunk.split(1, 1)],
+            dim=1,
+        )
+        actual = model(input_ids=chunk, past_key_values=cache)
+        torch.testing.assert_close(actual.logits, expected)
+        assert cache.step == reference.step
+        for layer, expected_layer in zip(cache.layers, reference.layers, strict=True):
+            torch.testing.assert_close(layer.keys, expected_layer.keys)
+            torch.testing.assert_close(layer.values, expected_layer.values)
 
 
 def test_zero_shot_image_classification_accepts_resolved_device() -> None:
