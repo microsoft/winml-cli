@@ -315,6 +315,7 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
         cache = self._resolve_cache(past_key_values)
 
         seq_len = input_ids.shape[1]
+        cache.validate_append(self._max_cache_len, seq_len)
         if seq_len > 1:
             logits = self._run_prefill(input_ids, cache)
         else:
@@ -334,19 +335,12 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
 
         Returns logits for ALL real input positions ``[1, seq_len, vocab_size]``.
         """
-        from .kv_cache import WinMLStaticCache
-
         seq_len = input_ids.shape[1]
         all_logits: list[torch.Tensor] = []
 
-        # Put the short chunk first. Static caches can right-pad it whenever
-        # the full write fits. FIFO left padding would separate existing history
-        # from the new tokens, so it is safe only on an empty cache.
+        # Run the short chunk first while there is room for the padded write.
         width = self._prefill_seq_len
-        available = max(0, self._max_cache_len - cache.step)
-        prefill_len = min(seq_len, available)
-        if available < width or (cache.step and not isinstance(cache, WinMLStaticCache)):
-            prefill_len -= prefill_len % width
+        prefill_len = cache.get_prefill_length(self._max_cache_len, seq_len, width)
         first = prefill_len % width or width
         for end in range(first, prefill_len + 1, width):
             start = max(0, end - width)
@@ -357,7 +351,9 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
                 cache.step,
                 width,
             )
-            attn_mask = cache.build_decoder_mask(self._max_cache_len, chunk_len)
+            attn_mask = cache.build_decoder_mask(
+                self._max_cache_len, chunk_len, right_padding=width - chunk_len - pad_len
+            )
 
             feeds: dict[str, Any] = {
                 "input_ids": padded_ids,

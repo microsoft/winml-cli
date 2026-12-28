@@ -584,7 +584,9 @@ def test_decoder_only_accepts_resolved_device() -> None:
     ("cache_name", "prefill_width", "prefix_len", "prompt_len", "expected_calls"),
     [
         ("WinMLSlidingWindowCache", 4, 0, 6, (2, 0)),
-        ("WinMLSlidingWindowCache", 4, 1, 6, (1, 2)),
+        ("WinMLSlidingWindowCache", 4, 1, 6, (2, 0)),
+        ("WinMLSlidingWindowCache", 64, 1, 63, (1, 0)),
+        ("WinMLSlidingWindowCache", 4, 5, 3, (0, 3)),
         ("WinMLSlidingWindowCache", 4, 0, 9, (2, 1)),
         ("WinMLStaticCache", 4, 0, 6, (2, 0)),
         ("WinMLStaticCache", 4, 1, 6, (2, 0)),
@@ -658,6 +660,103 @@ def test_decoder_only_partial_prefill_matches_token_generation(
     assert cache.step == reference.step
     torch.testing.assert_close(cache.layers[0].keys, reference.layers[0].keys)
     torch.testing.assert_close(cache.layers[0].values, reference.layers[0].values)
+
+
+@pytest.mark.parametrize(("prefix_len", "append_len"), [(5, 4), (8, 1)])
+def test_decoder_only_static_overflow_is_rejected_before_writing(
+    prefix_len: int, append_len: int
+) -> None:
+    from transformers import PretrainedConfig
+
+    from winml.modelkit.models.winml import WinMLDecoderOnlyModel, WinMLStaticCache
+
+    config = PretrainedConfig(num_hidden_layers=1)
+    shape = [1, 1, 8, 1]
+    cache = WinMLStaticCache.create(config, shape, torch.float32)
+    cache.step = prefix_len
+    decoder = MagicMock(
+        io_config={
+            "input_names": ["input_ids", "past_0_key"],
+            "input_shapes": [[1, 4], shape],
+            "input_types": [np.int64, np.float32],
+        },
+        side_effect=AssertionError("The decoder ran before the request was validated"),
+    )
+    model = WinMLDecoderOnlyModel({"decoder_prefill": decoder, "decoder_gen": decoder}, config)
+
+    with pytest.raises(ValueError, match="capacity"):
+        model(input_ids=torch.arange(append_len).unsqueeze(0), past_key_values=cache)
+    assert cache.step == prefix_len
+    decoder.assert_not_called()
+
+
+@pytest.mark.parametrize(("prefix_len", "append_len"), [(0, 6), (1, 9)])
+@torch.inference_mode()
+def test_qwen_prefill_matches_token_generation(prefix_len: int, append_len: int) -> None:
+    """Exercise real multi-layer attention, including a continuation beyond the window."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from winml.modelkit.models.hf import MODEL_CLASS_MAPPING
+    from winml.modelkit.models.hf.qwen import QwenGenIOConfig, QwenPrefillIOConfig
+    from winml.modelkit.models.winml import WinMLDecoderOnlyModel, WinMLSlidingWindowCache
+
+    config = Qwen3Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        decoder = Qwen3ForCausalLM(config).eval()
+        tokens = torch.randint(config.vocab_size, (1, prefix_len + append_len))
+    shape = [1, config.num_key_value_heads, 8, config.head_dim]
+    wrapper = MODEL_CLASS_MAPPING[config.model_type, "feature-extraction"](
+        decoder, config.num_hidden_layers
+    ).eval()
+
+    class _Session:
+        """Adapt the CPU export wrapper to the named ONNX session interface."""
+
+        def __init__(self, io: QwenPrefillIOConfig | QwenGenIOConfig, width: int) -> None:
+            self.io_config = {
+                "input_names": list(io.inputs),
+                "input_shapes": [[1, width], [1, shape[2]], [1, width]]
+                + [shape] * (2 * config.num_hidden_layers),
+                "input_types": [np.int64] * 3 + [np.float32] * (2 * config.num_hidden_layers),
+            }
+            self.inputs = io.inputs
+            self.outputs = io.outputs
+
+        def __call__(self, **feeds: torch.Tensor) -> dict[str, torch.Tensor]:
+            outputs = wrapper(*(feeds[name] for name in self.inputs))
+            return dict(zip(self.outputs, outputs, strict=True))
+
+    model = WinMLDecoderOnlyModel(
+        {
+            "decoder_prefill": _Session(QwenPrefillIOConfig(config), 4),
+            "decoder_gen": _Session(QwenGenIOConfig(config), 1),
+        },
+        config,
+    )
+    cache = WinMLSlidingWindowCache.create(config, shape, torch.float32)
+    reference = WinMLSlidingWindowCache.create(config, shape, torch.float32)
+    expected = torch.cat(
+        [model(input_ids=token, past_key_values=reference).logits for token in tokens.split(1, 1)],
+        dim=1,
+    )
+    if prefix_len:
+        model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
+    actual = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
+
+    torch.testing.assert_close(actual.logits, expected[:, prefix_len:])
+    assert cache.step == reference.step
+    for layer, expected_layer in zip(cache.layers, reference.layers, strict=True):
+        torch.testing.assert_close(layer.keys, expected_layer.keys)
+        torch.testing.assert_close(layer.values, expected_layer.values)
 
 
 def test_zero_shot_image_classification_accepts_resolved_device() -> None:

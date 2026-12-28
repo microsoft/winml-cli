@@ -137,14 +137,29 @@ class WinMLCache(StaticCache, ABC):
 
     # ----- Interface for WinMLEncoderDecoderModel.forward -----
 
+    def validate_append(self, max_len: int, num_new_tokens: int) -> None:
+        """Check the entire request before writing. Evicting caches have no hard limit."""
+
+    def get_prefill_length(self, max_len: int, num_new_tokens: int, width: int) -> int:
+        """Return the prefix that can use fixed-width writes without displacing history.
+
+        A partial chunk runs first, so only its real tokens take up space
+        before subsequent full chunks. The graph still writes all padded slots.
+        """
+        available = max_len - self.step
+        return min(num_new_tokens, available) if available >= width else 0
+
     @abstractmethod
-    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+    def build_decoder_mask(
+        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
+    ) -> torch.Tensor:
         """Build the decoder attention mask for the current step.
 
         Args:
             max_len: Total cache buffer length.
             num_new_tokens: Number of new tokens being added (1 for gen,
                 chunk_len for prefill).
+            right_padding: Trailing padding slots in the fixed-width write.
         """
 
     @abstractmethod
@@ -289,7 +304,9 @@ class WinMLStaticCache(WinMLCache):
 
         return k_out, v_out
 
-    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+    def build_decoder_mask(
+        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
+    ) -> torch.Tensor:
         """Left-aligned: first ``step + num_new_tokens`` positions are 1."""
         import torch
 
@@ -297,16 +314,19 @@ class WinMLStaticCache(WinMLCache):
         mask[0, : self.step + num_new_tokens] = 1
         return mask
 
-    def get_query_cache_position(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
-        """Buffer index == sequence position for static cache: ``[step..step+N)``."""
-        import torch
-
-        end = self.step + num_new_tokens
-        if end > max_len:
+    def validate_append(self, max_len: int, num_new_tokens: int) -> None:
+        """Reject overflow before any part of the request changes the cache."""
+        if self.step + num_new_tokens > max_len:
             raise ValueError(
                 f"Static KV cache capacity {max_len} exceeded: "
                 f"step {self.step} + {num_new_tokens} new token(s)."
             )
+
+    def get_query_cache_position(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+        """Buffer index == sequence position for static cache: ``[step..step+N)``."""
+        import torch
+
+        self.validate_append(max_len, num_new_tokens)
         return torch.arange(self.step, self.step + num_new_tokens, dtype=torch.int64)
 
     def prepare_prefill_chunk(
@@ -374,13 +394,15 @@ class WinMLSlidingWindowCache(WinMLCache):
 
         return new_k, new_v
 
-    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
-        """Right-aligned: rightmost ``step + num_new_tokens`` positions are 1."""
+    def build_decoder_mask(
+        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
+    ) -> torch.Tensor:
+        """Align history and real tokens immediately before any trailing padding."""
         import torch
 
-        filled = min(self.step + num_new_tokens, max_len)
+        end = max_len - right_padding
         mask = torch.zeros(1, max_len, dtype=torch.int64)
-        mask[0, max(0, max_len - filled) :] = 1
+        mask[0, max(0, end - self.step - num_new_tokens) : end] = 1
         return mask
 
     def get_query_cache_position(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
@@ -402,20 +424,21 @@ class WinMLSlidingWindowCache(WinMLCache):
         start: int,
         prefill_seq_len: int,
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """Left-pad: padding at start, real tokens at END."""
+        """Pad on the right when history must stay adjacent to the new tokens."""
         import torch
 
         chunk_len = chunk_ids.shape[1]
-        pad_len = prefill_seq_len - chunk_len
+        pad_len = 0 if self.step else prefill_seq_len - chunk_len
+        real = slice(pad_len, pad_len + chunk_len)
 
         padded_ids = torch.zeros(1, prefill_seq_len, dtype=chunk_ids.dtype)
-        padded_ids[0, pad_len:] = chunk_ids[0]
+        padded_ids[0, real] = chunk_ids[0]
 
         # Padding positions get 0 — RoPE computes embeddings for position 0 on these,
         # but the attention mask at build_decoder_mask masks them out before softmax,
         # so the RoPE artifacts don't influence outputs.
         position_ids = torch.zeros(1, prefill_seq_len, dtype=torch.int64)
-        position_ids[0, pad_len:] = torch.arange(start, start + chunk_len, dtype=torch.int64)
+        position_ids[0, real] = torch.arange(start, start + chunk_len, dtype=torch.int64)
 
         return padded_ids, position_ids, pad_len
 
