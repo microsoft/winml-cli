@@ -24,11 +24,9 @@ class PseudoPerplexityMetric:
 
     def update(self, token_log_probs: torch.Tensor) -> None:
         """Add a 1-D tensor of per-token log-probabilities to the aggregate."""
-        import torch
-
         if token_log_probs.numel() == 0:
             return
-        self._sum_log_p += float(token_log_probs.sum(dtype=torch.float64).item())
+        self._sum_log_p += float(token_log_probs.double().sum().item())
         self._n += int(token_log_probs.numel())
 
     def compute(self) -> dict[str, Any]:
@@ -36,9 +34,14 @@ class PseudoPerplexityMetric:
         if self._n == 0:
             raise ValueError("No tokens accumulated; call update() first.")
         mean_nll = -self._sum_log_p / self._n
+        try:
+            pppl = round(math.exp(mean_nll), 4)
+        except OverflowError:
+            pppl = float("inf")
+        nll = round(mean_nll, 4) if math.isfinite(mean_nll) else mean_nll
         return {
-            "pseudo_perplexity": round(math.exp(mean_nll), 4),
-            "nll": round(mean_nll, 4),
+            "pseudo_perplexity": pppl,
+            "nll": nll,
         }
 
     def reset(self) -> None:

@@ -260,3 +260,24 @@ class TestCompute:
         evaluator.data = [{"text": ""}, {"text": "  "}]
         with pytest.raises(ValueError, match="No tokens"):
             evaluator.compute()
+
+
+class TestPseudoPerplexityMetricOverflow:
+    def test_large_nll_returns_inf_instead_of_overflow(self) -> None:
+        from winml.modelkit.eval.metrics import PseudoPerplexityMetric
+
+        metric = PseudoPerplexityMetric()
+        metric.update(torch.tensor([-1000.0, -1000.0], dtype=torch.float32))
+        result = metric.compute()
+        assert result["nll"] == 1000.0
+        assert math.isinf(result["pseudo_perplexity"])
+
+    def test_fp16_log_probs_sum_in_float64(self) -> None:
+        from winml.modelkit.eval.metrics import PseudoPerplexityMetric
+
+        metric = PseudoPerplexityMetric()
+        # 2000 * -50.0 = -100000.0 overflows float16 (max ~65504), but mean NLL is 50.0.
+        metric.update(torch.full((2000,), -50.0, dtype=torch.float16))
+        result = metric.compute()
+        assert result["nll"] == pytest.approx(50.0, abs=1e-4)
+        assert math.isfinite(result["pseudo_perplexity"])

@@ -55,6 +55,12 @@ class TestEmptyMetric:
         m.update("anything", [])  # no refs => skipped
         assert m.compute()["n_samples"] == 0
 
+    @pytest.mark.parametrize("refs", ["", ["", ""]])
+    def test_blank_string_references_skipped(self, refs: str | list[str]) -> None:
+        m = TextSimilarityMetric()
+        m.update("anything", refs)
+        assert m.compute() == {"cer": None, "cider": None, "n_samples": 0}
+
 
 class TestCER:
     """CER edge cases."""

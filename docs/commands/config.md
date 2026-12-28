@@ -20,7 +20,7 @@ $ winml config [options]
 | `--task` | `-t` | `TEXT` | *(auto)* | Override the auto-detected task (e.g., `image-classification`, `text-classification`). When omitted, the first supported task for the model is selected automatically. |
 | `--model-class` | | `TEXT` | *(auto)* | Override the auto-detected model class (e.g., `CLIPTextModelWithProjection`). Useful for multi-component models. |
 | `--model-type` | | `TEXT` | *(auto)* | Override the auto-detected model type (e.g., `bert`, `resnet`). Can be used without `-m` to generate a config from HuggingFace default settings. |
-| `--module` | | `TEXT` | *(none)* | Generate configs for every submodule whose class name matches the given string (e.g., `ResNetConvLayer`). The output is a JSON array instead of a single object. |
+| `--module` | | `TEXT` | *(none)* | Generate a JSON array of configs for every submodule matching this class name (e.g., `ResNetConvLayer`). Requires a non-composite HuggingFace model. |
 | `--config` | `-c` | `PATH` | *(none)* | JSON override file in `WinMLBuildConfig` format. Fields present in this file take precedence over auto-detected values. |
 | `--shape-config` | | `PATH` | *(none)* | JSON file with input shape overrides for dummy input generation. Valid keys by modality — text: `sequence_length`; vision: `height`, `width`, `num_channels`; audio: `feature_size`, `nb_max_frames`, `audio_sequence_length`. |
 | `--input-specs` | | `PATH` | *(none)* | JSON file with input specifications for the HuggingFace export. Fields are patched onto the auto-resolved input tensors *by name* (unlisted inputs and their `dtype`/`value_range` are preserved); unknown names are appended. Only valid for a single HuggingFace export config (not `--module` or composite models). |

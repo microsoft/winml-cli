@@ -299,6 +299,33 @@ class TestTaskDatasetMapping:
 class TestDatasetCalibrationReaderFallback:
     """Tests for DatasetCalibrationReader with unsupported tasks."""
 
+    @pytest.mark.parametrize("source", ["python", "numpy", "torch"])
+    def test_cast_keeps_scalar_model_inputs_zero_dimensional(self, tmp_path, source):
+        import torch
+
+        from winml.modelkit.datasets import DatasetCalibrationReader
+
+        name = "threshold"
+        graph = helper.make_graph(
+            [helper.make_node("Identity", [name], ["result"])],
+            "scalar_input",
+            [helper.make_tensor_value_info(name, TensorProto.INT32, [])],
+            [helper.make_tensor_value_info("result", TensorProto.INT32, [])],
+        )
+        path = tmp_path / "scalar.onnx"
+        onnx.save(helper.make_model(graph), str(path))
+        value = np.arange(4, dtype=np.int64).sum()
+        sample = {"python": int(value), "numpy": np.asarray(value), "torch": torch.tensor(value)}
+        with patch(
+            "winml.modelkit.datasets.universal_calib_dataset", return_value=[{name: sample[source]}]
+        ):
+            reader = DatasetCalibrationReader(model_name="test", task="random", model_path=path)
+        feed = reader.get_next()
+        assert feed is not None
+        assert feed[name].shape == np.shape(sample[source])
+        assert feed[name].dtype == np.int32
+        assert feed[name].item() == value
+
     def test_calibration_reader_with_unknown_task(self, simple_onnx_model: Path) -> None:
         """DatasetCalibrationReader should handle unknown tasks via fallback."""
         from winml.modelkit.datasets import DatasetCalibrationReader

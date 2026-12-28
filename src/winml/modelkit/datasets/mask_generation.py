@@ -68,8 +68,8 @@ class MaskGenerationDataset(BaseTaskDataset):
     Each sample is a ``dict`` with keys:
 
     - ``image``: ``PIL.Image.Image`` in RGB, at original resolution.
-    - ``gt_mask``: ``np.ndarray`` of shape ``(H, W)`` and dtype ``bool``,
-      same size as ``image``.
+    - ``gt_mask``: ``np.ndarray`` of shape ``(H, W)``, the same size as ``image``.
+      Contains booleans by default or integer IDs when ``binarize=False``.
     - ``prompt``: ``dict`` whose key depends on ``prompt_mode``:
         - bbox: ``{"bbox": [x1, y1, x2, y2]}`` (xyxy, in original pixels).
         - point: ``{"point": [x, y], "label": 1}`` (foreground point).
@@ -323,7 +323,7 @@ class MaskGenerationDataset(BaseTaskDataset):
         image = image.convert("RGB")
 
         gt = self._to_binary_mask(mask, target_size=(image.height, image.width))
-        coverage = float(gt.mean())
+        coverage = float(np.count_nonzero(gt) / gt.size)
         if not self._min_coverage <= coverage <= self._max_coverage:
             return None
 

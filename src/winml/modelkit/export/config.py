@@ -340,7 +340,7 @@ class WinMLExportConfig:
         Returns default (1, 3, 224, 224) if no input tensors specified.
         """
         shape = self.get_input_shape()
-        return shape if shape else (self.batch_size, 3, 224, 224)
+        return shape if shape is not None else (self.batch_size, 3, 224, 224)
 
     def generate_dummy_inputs(self) -> Any:
         """Generate dummy input tensors from input_tensors specs.
@@ -354,7 +354,9 @@ class WinMLExportConfig:
         """
         if not self.input_tensors:
             raise ValueError("input_tensors must be populated to generate dummy inputs.")
-        inputs = {t.name: t.to_tensor() for t in self.input_tensors if t.name and t.shape}
+        inputs = {
+            t.name: t.to_tensor() for t in self.input_tensors if t.name and t.shape is not None
+        }
         if not inputs:
             raise ValueError("No valid InputTensorSpec found (need name + shape).")
         return inputs
