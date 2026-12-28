@@ -351,7 +351,7 @@ class WinMLDecoderOnlyModel(WinMLCompositeModel, GenerationMixin):
                 cache.step,
                 width,
             )
-            attn_mask = cache.build_decoder_mask(
+            attn_mask = cache.build_prefill_mask(
                 self._max_cache_len, chunk_len, right_padding=width - chunk_len - pad_len
             )
 

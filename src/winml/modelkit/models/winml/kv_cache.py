@@ -149,17 +149,20 @@ class WinMLCache(StaticCache, ABC):
         available = max_len - self.step
         return min(num_new_tokens, available) if available >= width else 0
 
-    @abstractmethod
-    def build_decoder_mask(
-        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
+    def build_prefill_mask(
+        self, max_len: int, num_new_tokens: int, *, right_padding: int
     ) -> torch.Tensor:
+        """Use the existing decoder mask unless padding shifts the cache layout."""
+        return self.build_decoder_mask(max_len, num_new_tokens)
+
+    @abstractmethod
+    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
         """Build the decoder attention mask for the current step.
 
         Args:
             max_len: Total cache buffer length.
             num_new_tokens: Number of new tokens being added (1 for gen,
                 chunk_len for prefill).
-            right_padding: Trailing padding slots in the fixed-width write.
         """
 
     @abstractmethod
@@ -304,9 +307,7 @@ class WinMLStaticCache(WinMLCache):
 
         return k_out, v_out
 
-    def build_decoder_mask(
-        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
-    ) -> torch.Tensor:
+    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
         """Left-aligned: first ``step + num_new_tokens`` positions are 1."""
         import torch
 
@@ -394,16 +395,24 @@ class WinMLSlidingWindowCache(WinMLCache):
 
         return new_k, new_v
 
-    def build_decoder_mask(
-        self, max_len: int, num_new_tokens: int = 1, *, right_padding: int = 0
-    ) -> torch.Tensor:
-        """Align history and real tokens immediately before any trailing padding."""
+    def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+        """Right-align the history and the new tokens."""
         import torch
 
-        end = max_len - right_padding
         mask = torch.zeros(1, max_len, dtype=torch.int64)
-        mask[0, max(0, end - self.step - num_new_tokens) : end] = 1
+        mask[0, max(0, max_len - self.step - num_new_tokens) :] = 1
         return mask
+
+    def build_prefill_mask(
+        self, max_len: int, num_new_tokens: int, *, right_padding: int
+    ) -> torch.Tensor:
+        """Shift the decoder mask left by the trailing slots in the FIFO write."""
+        import torch
+
+        mask = self.build_decoder_mask(max_len, num_new_tokens)
+        if not right_padding:
+            return mask
+        return torch.nn.functional.pad(mask[..., right_padding:], (0, right_padding))
 
     def get_query_cache_position(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
         """Query tokens sit at the rightmost ``num_new_tokens`` buffer slots.

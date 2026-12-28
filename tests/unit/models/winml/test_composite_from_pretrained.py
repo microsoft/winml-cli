@@ -580,6 +580,7 @@ def test_decoder_only_accepts_resolved_device() -> None:
     assert model._device == "gpu"
 
 
+@pytest.mark.parametrize("legacy_mask", [False, True], ids=["default", "legacy_mask"])
 @pytest.mark.parametrize(
     ("cache_name", "prefill_width", "prefix_len", "prompt_len", "expected_calls"),
     [
@@ -600,12 +601,23 @@ def test_decoder_only_partial_prefill_matches_token_generation(
     prefix_len: int,
     prompt_len: int,
     expected_calls: tuple[int, int],
+    legacy_mask: bool,
 ) -> None:
     from transformers import PretrainedConfig
 
     import winml.modelkit.models.winml as winml_models
 
     cache_cls = getattr(winml_models, cache_name)
+    mask_lengths: list[int] = []
+    if legacy_mask:
+
+        class _LegacyCache(cache_cls):
+            def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+                mask_lengths.append(num_new_tokens)
+                return super().build_decoder_mask(max_len, num_new_tokens)
+
+        cache_cls = _LegacyCache
+
     config = PretrainedConfig(num_hidden_layers=1)
     shape = [1, 1, 2 * prefill_width, 1]
 
@@ -653,9 +665,12 @@ def test_decoder_only_partial_prefill_matches_token_generation(
     if prefix_len:
         model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
     prefill.calls = gen.calls = 0
+    mask_lengths.clear()
     result = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
 
     assert (prefill.calls, gen.calls) == expected_calls
+    if legacy_mask:
+        assert sum(mask_lengths) == prompt_len
     torch.testing.assert_close(result.logits, expected[:, prefix_len:])
     assert cache.step == reference.step
     torch.testing.assert_close(cache.layers[0].keys, reference.layers[0].keys)
