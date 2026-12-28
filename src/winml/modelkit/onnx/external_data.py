@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -225,6 +226,11 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
     return hash_obj.hexdigest()[:16]
 
 
+def _external_data_dir(src: Path) -> Path:
+    """Match ONNX's lexical normalization of .. without following symlinks."""
+    return Path(os.path.abspath(src)).parent  # noqa: PTH100
+
+
 def copy_onnx_model(
     src: str | Path,
     dst: str | Path,
@@ -243,7 +249,7 @@ def copy_onnx_model(
     Raises:
         ONNXSaveError: A destination overlaps a source file or the copy fails.
     """
-    # ONNX looks up weights relative to the supplied graph path, even for a symlink.
+    # Keep the original traversal for opening the graph. ONNX normalizes only the weights path.
     src = Path(src).absolute()
     dst = Path(dst).resolve()
 
@@ -256,7 +262,8 @@ def copy_onnx_model(
     # Check before entering the cleanup handler. A failed self-copy must not
     # cause an original model or external weight to be treated as a partial save.
     dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
-    inputs = [src, *(src.parent / name for name in external_files)]
+    data_dir = _external_data_dir(src)
+    inputs = [src, *(data_dir / name for name in external_files)]
     for path in inputs:
         if not path.is_file():
             raise ONNXSaveError(f"Copy input is not a file: {path}", path=path)
@@ -311,7 +318,7 @@ def _copy_single_external(
     Copies the .data file directly (no memory load of weights),
     then patches the .onnx protobuf to point to the new data filename.
     """
-    src_data = src.parent / data_filename
+    src_data = _external_data_dir(src) / data_filename
     dst_data_name = f"{dst.name}.data"
     dst_data = dst.parent / dst_data_name
 

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import errno
+import os
 import shutil
 from typing import TYPE_CHECKING
 
@@ -104,7 +105,6 @@ def test_strict_model_hash_detects_content_change_with_preserved_metadata(tmp_pa
     onnx.save(replacement, path)
     assert path.stat().st_size == original_stat.st_size
     path.touch()
-    import os
 
     os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
 
@@ -208,6 +208,54 @@ class TestCopyOnnxModel:
             copy_onnx_model(src, dst)
 
         assert onnx.load(src) == original
+
+    @pytest.mark.parametrize("overlap", [True, False])
+    def test_copy_uses_onnx_weights_after_symlink_parent_traversal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool
+    ) -> None:
+        graphs = tmp_path / "graphs"
+        inner = graphs / "inner"
+        inner.mkdir(parents=True)
+        graph = graphs / "model.onnx"
+        weights = tmp_path / "out.onnx.data"
+        for path, value in ((graph, 1.0), (tmp_path / "other.onnx", 2.0)):
+            onnx.save_model(
+                _make_filled_model(value, (4, 4)),
+                path,
+                save_as_external_data=True,
+                location=weights.name,
+                size_threshold=0,
+            )
+
+        if os.name == "nt":
+            # Windows collapses .. before opening files. Simulate the POSIX split
+            # between the graph opened by the OS and the path ONNX normalizes.
+            src = graph
+            abspath = os.path.abspath
+
+            def graph_abspath(path):
+                if os.fspath(path) == str(graph):
+                    return str(tmp_path / graph.name)
+                return abspath(path)
+
+            monkeypatch.setattr(os.path, "abspath", graph_abspath)
+        else:
+            link = tmp_path / "link"
+            link.symlink_to(inner, target_is_directory=True)
+            src = link / ".." / graph.name
+
+        original = onnx.load(src)
+        original_weights = weights.read_bytes()
+        if overlap:
+            dst = tmp_path / "out.onnx"
+            with pytest.raises(ONNXSaveError, match="overlaps"):
+                copy_onnx_model(src, dst)
+            assert not dst.exists()
+        else:
+            dst = tmp_path / "copy.onnx"
+            copy_onnx_model(src, dst)
+            assert onnx.load(dst) == original
+        assert weights.read_bytes() == original_weights
 
     @pytest.mark.parametrize("directory", ["out.onnx", "out.onnx.data"])
     def test_copy_rejects_directory_targets(self, tmp_path: Path, directory: str) -> None:
