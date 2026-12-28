@@ -826,6 +826,39 @@ def test_run_releases_static_output_references(host_runtime):
     assert clock.reads == []
 
 
+@pytest.mark.parametrize("failure", ["bind", "release", "run_and_release"])
+def test_failed_run_drops_released_outputs_without_gc(host_runtime, monkeypatch, failure):
+    session, _clock, _calls, _durations, buffers = host_runtime
+    stage = session._stage
+    bind = stage.bind_buffers
+    release = stage.request_output
+    values = np.random.default_rng(42).normal(size=(2, 3)).astype(np.float32)
+
+    def fail_bind(inputs, outputs):
+        bind(inputs, outputs)
+        raise RuntimeError("bind")
+
+    def fail_release(index):
+        release(index)
+        if index == 1:
+            raise RuntimeError("release")
+
+    def fail_run():
+        raise RuntimeError("run_and_release")
+
+    with monkeypatch.context() as patch:
+        if failure == "bind":
+            patch.setattr(stage, "bind_buffers", fail_bind)
+        else:
+            patch.setattr(stage, "request_output", fail_release)
+        if failure == "run_and_release":
+            patch.setattr(session._pipeline, "run", fail_run)
+        with pytest.raises(RuntimeError, match=failure):
+            session.run({"x": values, "bias": values.sum()})
+    assert all(output is None for output in buffers["outputs"])
+    assert all(ref is None or ref() is None for ref in buffers["output_refs"])
+
+
 @pytest.mark.parametrize("run_fails", [False, True])
 def test_output_release_failure_is_reported(host_runtime, monkeypatch, run_fails):
     session, _clock, _calls, _durations, buffers = host_runtime
