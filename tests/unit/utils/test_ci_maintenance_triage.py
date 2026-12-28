@@ -109,6 +109,47 @@ def test_cleanup_preserves_nested_output(tmp_path: Path) -> None:
     assert marker.is_file()
 
 
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("fresh_child", [False, True])
+def test_cleanup_checks_nested_activity(tmp_path: Path, apply: bool, fresh_child: bool) -> None:
+    directory = tmp_path / "temp" / "workspace"
+    nested = directory / "nested"
+    nested.mkdir(parents=True)
+    log = nested / "running.log"
+    log.write_text("still active", encoding="utf-8")
+    now = time.time()
+    old = now - 10 * 86400
+    for path in (log, nested, directory):
+        os.utime(path, (old, old))
+    if fresh_child:
+        os.utime(log, (now, now))
+    cleanup = MODULE["run_bounded_temp_cleanup"](
+        tmp_path, apply=apply, now_epoch=now, max_age_days=7
+    )
+    expected = [] if fresh_child else ["temp/workspace"]
+    assert cleanup["staleCandidates"] == expected
+    assert cleanup["removed"] == (expected if apply else [])
+    assert log.exists() is (fresh_child or not apply)
+
+
+def test_cleanup_preserves_unreadable_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    directory = tmp_path / "temp" / "workspace"
+    directory.mkdir(parents=True)
+    old = time.time() - 10 * 86400
+    os.utime(directory, (old, old))
+    original = Path.iterdir
+
+    def iterdir(path):
+        if path == directory:
+            raise PermissionError("Cannot inspect workspace")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    cleanup = MODULE["run_bounded_temp_cleanup"](tmp_path, apply=True)
+    assert cleanup["staleCandidates"] == cleanup["removed"] == []
+    assert directory.is_dir()
+
+
 def test_maintenance_triage_aggregates_receipts_and_is_idempotent(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     receipts = tmp_path / "receipts"

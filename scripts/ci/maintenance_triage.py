@@ -213,6 +213,18 @@ def aggregate_ci_receipts(
     return summary
 
 
+def _tree_is_stale(entry: Path, cutoff: float) -> bool:
+    """Require every descendant to be old; never follow links during inspection."""
+    pending = [entry]
+    while pending:
+        path = pending.pop()
+        if path.is_symlink() or path.is_junction() or path.stat().st_mtime > cutoff:
+            return False
+        if path.is_dir():
+            pending.extend(path.iterdir())
+    return True
+
+
 def run_bounded_temp_cleanup(
     repo_root: Path,
     *,
@@ -235,10 +247,10 @@ def run_bounded_temp_cleanup(
                     continue
                 if output_dir is not None and output_dir.resolve().is_relative_to(entry.resolve()):
                     continue
-                mtime = entry.stat().st_mtime
+                stale = _tree_is_stale(entry, cutoff)
             except OSError:
                 continue
-            if mtime <= cutoff:
+            if stale:
                 rel = entry.relative_to(repo_root).as_posix()
                 stale_paths.append(rel)
                 if apply:
