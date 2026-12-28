@@ -188,6 +188,23 @@ class TestCompute:
 
 
 class TestStepNLL:
+    @pytest.mark.parametrize("offset", [-1e20, 1e20])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_uniform_logits_are_invariant_to_common_offset(self, offset, dtype):
+        logits = np.zeros(20, dtype=dtype)
+        assert _step_nll(logits + dtype(offset), 3) == pytest.approx(_step_nll(logits, 3))
+
+    @pytest.mark.parametrize("offset", [-1e20, 1e20])
+    def test_shifted_uniform_model_retains_vocab_perplexity(self, offset):
+        vocab = 20
+
+        def forward(block):
+            for _ in range(len(block) - 1):
+                yield np.full(vocab, offset, dtype=np.float64)
+
+        evaluator = _make_evaluator(corpus_tokens=list(range(4)), vocab=vocab, forward=forward)
+        assert evaluator.compute()["perplexity"] == pytest.approx(vocab)
+
     def test_uniform_logits_give_log_vocab(self) -> None:
         vocab = 20
         logits = np.zeros(vocab, dtype=np.float32)
