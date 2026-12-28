@@ -116,6 +116,35 @@ class TestCompileMultipleNaming:
         assert (out / later_input) not in outputs
         assert len(outputs) == len(models)
 
+    @pytest.mark.parametrize("alias", ["archive.onnx", "b_ctx.onnx"])
+    @patch("winml.modelkit.compiler.compiler.Compiler")
+    def test_existing_hardlinked_output_is_reused_only_once(
+        self,
+        mock_compiler_cls: MagicMock,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        alias: str,
+    ) -> None:
+        """An old context can be overwritten, but two outputs cannot share its file."""
+        out = tmp_path / "out"
+        out.mkdir()
+        models = [tmp_path / name for name in ("a.onnx", "b.onnx")]
+        previous = out / "a_ctx.onnx"
+        for path in [*models, previous]:
+            graph = onnx.helper.make_graph([], path.stem, [], [])
+            onnx.save_model(onnx.helper.make_model(graph), path)
+        (out / alias).hardlink_to(previous)
+        collides = (out / "b_ctx.onnx").exists()
+
+        with caplog.at_level(logging.WARNING):
+            compile_multiple_onnx(models, out, config=MagicMock())
+
+        assert _output_names(mock_compiler_cls) == [
+            previous.name,
+            "b_1_ctx.onnx" if collides else "b_ctx.onnx",
+        ]
+        assert caplog.text.count("repeats") == int(collides)
+
     @patch("winml.modelkit.compiler.compiler.Compiler")
     def test_unique_names_no_suffix_no_warning(
         self, mock_compiler_cls: MagicMock, tmp_path: Path, caplog: pytest.LogCaptureFixture

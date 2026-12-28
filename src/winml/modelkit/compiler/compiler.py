@@ -237,6 +237,15 @@ def compile_onnx(
     return compiler.compile(model_path=model_path, output_path=output_path, config=config)
 
 
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Return the device and inode shared by hard links to an existing file."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
 def compile_multiple_onnx(
     model_paths: Sequence[str | Path],
     output_path: str | Path | None = None,
@@ -295,9 +304,11 @@ def compile_multiple_onnx(
                 for location in get_external_data_files(path):
                     next_suffix[(path.parent / location).resolve()] = 1
 
-    def occupied(candidate: Path) -> bool:
-        # Resolving symlinks does not reveal another name for a hard-linked file.
-        return candidate in next_suffix or (candidate.is_file() and candidate.stat().st_nlink > 1)
+    # Resolved paths cover symlinks and missing files. File identities also
+    # protect hard links to batch inputs without excluding unrelated old outputs.
+    reserved_ids = {
+        identity for path in next_suffix if (identity := _file_identity(path)) is not None
+    }
 
     for p in paths:
         resolved = out
@@ -305,12 +316,14 @@ def compile_multiple_onnx(
             resolved = output_dir / f"{p.stem}_ctx.onnx"
             base = resolved.resolve()
             candidate = base
-            if occupied(base):
-                suffix = next_suffix.get(base, 1)
-                while occupied(candidate):
-                    resolved = output_dir / f"{p.stem}_{suffix}_ctx.onnx"
-                    candidate = resolved.resolve()
-                    suffix += 1
+            candidate_id = _file_identity(candidate)
+            suffix = next_suffix.get(base, 1)
+            while candidate in next_suffix or candidate_id in reserved_ids:
+                resolved = output_dir / f"{p.stem}_{suffix}_ctx.onnx"
+                candidate = resolved.resolve()
+                candidate_id = _file_identity(candidate)
+                suffix += 1
+            if candidate != base:
                 next_suffix[base] = suffix
                 logger.warning(
                     "Output name %r repeats an input or earlier output. Writing %r as %r.",
@@ -319,5 +332,7 @@ def compile_multiple_onnx(
                     resolved.name,
                 )
             next_suffix[candidate] = 1
+            if candidate_id is not None:
+                reserved_ids.add(candidate_id)
         results.append(compiler.compile(model_path=p, output_path=resolved, config=config))
     return results
