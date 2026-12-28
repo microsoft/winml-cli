@@ -432,15 +432,18 @@ class InferenceEngine:
 
         if path.is_dir():
             # Build dir: read manifest for task + model_id (no ORT session)
+            self._model_id = None
             try:
                 _, manifest = _find_build_artifacts(path, task=task)
             except FileNotFoundError:
                 # A different task can still use the HF identity that load() would rebuild from.
                 self._model_id = self._resolve_model_id_from_dir(path)
-                self._task = task
+                manifest = None
+            if manifest is not None:
+                self._model_id = manifest.get("model_id")
+                self._task = task or manifest.get("task")
             else:
-                self._model_id = manifest.get("model_id") if manifest else None
-                self._task = task or (manifest.get("task") if manifest else None)
+                self._task = task
         elif path.suffix == ".onnx" and path.exists():
             self._model_id = str(model_path)
             self._task = task
@@ -517,7 +520,7 @@ class InferenceEngine:
         effective_task = self._task
         effective_schema = self._user_input_schema
         effective_mapping = self._pipeline_mapping
-        if task and task != self._task:
+        if self._pipeline is not None and task and task != self._task:
             spec = TASK_REGISTRY.get(task)
             if spec:
                 effective_task = task

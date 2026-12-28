@@ -490,14 +490,17 @@ class TestBuildOnnxReuse:
 class TestBuildOnnxManifest:
     """Test build_manifest.json for ONNX builds."""
 
-    @pytest.mark.parametrize("cache_key", [None, "variant"])
+    @pytest.mark.parametrize(
+        ("cache_key", "filename"),
+        [(None, "input.onnx"), ("variant", "model.onnx"), ("variant", "other_model.onnx")],
+    )
     def test_onnx_manifest_retains_task_for_directory_lookup(
-        self, tmp_path, fake_onnx, sample_onnx_config, mock_onnx_pipeline, cache_key
+        self, tmp_path, fake_onnx, sample_onnx_config, mock_onnx_pipeline, cache_key, filename
     ) -> None:
         from winml.modelkit.inference.engine import _find_build_artifacts
         from winml.modelkit.utils import WinMLManifest
 
-        source = fake_onnx.rename(tmp_path / "input.onnx")
+        source = fake_onnx.rename(tmp_path / filename)
         result = build_onnx_model(
             source, config=sample_onnx_config, output_dir=tmp_path / "out", cache_key=cache_key
         )
@@ -505,6 +508,9 @@ class TestBuildOnnxManifest:
         assert WinMLManifest.load(result.manifest_path).task == task
         selected, _ = _find_build_artifacts(result.output_dir, task=task)
         assert selected == result.final_onnx_path
+        assert _find_build_artifacts(result.output_dir)[0] == result.final_onnx_path
+        if cache_key:
+            assert not (result.output_dir / source.name).exists()
 
     def test_manifest_omits_unspecified_task(
         self, tmp_path, fake_onnx, sample_onnx_config_minimal, mock_onnx_pipeline

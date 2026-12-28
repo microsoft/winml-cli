@@ -1582,6 +1582,8 @@ class TestWinMLSessionInference:
             assert prediction.predictions == {
                 name: value.tolist() for name, value in expected.items()
             }
+            overridden = engine.predict(inputs=sample_input, task="text-classification")
+            assert overridden.predictions == prediction.predictions
         assert engine.task == task
         assert engine.user_input_schema is None
         assert engine.pipeline_mapping is None
