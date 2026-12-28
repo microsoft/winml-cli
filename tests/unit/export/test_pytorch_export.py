@@ -10,6 +10,7 @@ HTPExporter correctly uses WinMLExportConfig for I/O specs.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import onnx
@@ -509,6 +510,7 @@ class TestStaleExternalDataCleanup:
         real_convert = HTPExporter._convert_model_to_onnx
 
         def convert(exporter, model, output_path, *args, **kwargs):
+            assert Path(output_path).parent != other.parent
             real_convert(exporter, model, output_path, *args, **kwargs)
             self._externalize_tensors(output_path)
 
