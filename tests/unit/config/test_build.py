@@ -3657,11 +3657,28 @@ class TestConfigOnnxAutoDetect:
             )
         assert data["compile"] == saved.to_dict()
 
-    def test_sparse_onnx_explicit_flags_win_over_conflicting_json(self, tmp_path):
+    @pytest.mark.parametrize("target", [{}, {"precision": "auto"}])
+    @pytest.mark.parametrize(
+        "saved", [{"execution_provider": "cuda"}, {"ep_device": {"ep": "cuda", "device": "gpu"}}]
+    )
+    def test_sparse_onnx_saved_target_without_compiler(self, tmp_path, target, saved):
+        quant, compiler = resolve_quant_compile_config(device="gpu", ep="cuda")
+        with patch(
+            "winml.modelkit.config.build._resolve_policy_target", return_value=("npu", "qnn")
+        ):
+            data, initial_quant, initial_compiler = self._run_sparse_onnx(
+                tmp_path, {"compile": saved}, target=target
+            )
+        assert initial_quant is not None and initial_compiler is not None
+        assert data["compile"] is compiler is None
+        assert data["quant"] is quant is None
+
+    @pytest.mark.parametrize("saved_ep", ["openvino", "cuda"])
+    def test_sparse_onnx_explicit_flags_win_over_conflicting_json(self, tmp_path, saved_ep):
         override = {
             "quant": {"samples": 3, "activation_type": "uint8"},
             "compile": {
-                "execution_provider": "openvino",
+                "execution_provider": saved_ep,
                 "device": "gpu",
                 "provider_options": {"device_type": "GPU", "old_option": "value"},
                 "provider_option_file_keys": ["old_option"],

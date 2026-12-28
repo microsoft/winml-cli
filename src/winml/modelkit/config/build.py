@@ -753,13 +753,19 @@ def generate_onnx_build_config(
                 override.pop("compile", None)
             if "compile" in override:
                 original_target = _compile_target(config.compile)
+                compile_override = override.pop("compile")
                 config = _merge_compile_override(
                     config,
-                    override.pop("compile"),
+                    compile_override,
                     preserve_target=preserve_target,
                     bind_auto_device=True,
                 )
                 provider, target_device = _compile_target(config.compile)
+                # A provider without an offline compiler still determines automatic precision.
+                if config.compile is None and compile_override is not None and not preserve_target:
+                    fields = _compile_override_fields(compile_override)
+                    provider = normalize_ep_name(fields.get("execution_provider"))
+                    target_device = fields.get("device", "auto")
                 binding = config.compile.ep_device if config.compile else None
                 update_quant = (
                     not compiled
@@ -1003,7 +1009,10 @@ def _merge_compile_override(
             override.get("execution_provider", provider),
             device=None if new_device == "auto" else new_device,
         )
-        merged = winner.to_dict() if winner is not None else {}
+        if winner is None:
+            config.compile = None
+            return config
+        merged = winner.to_dict()
     elif target_changed:
         # Drop options, file-backed keys and resolved bindings from the losing target.
         stale = override if preserve_target else merged
