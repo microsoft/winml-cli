@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from onnx import ModelProto, TensorProto, helper, numpy_helper, save_model
 
-from winml.modelkit.export import WinMLExportConfig
+from winml.modelkit.export import InputTensorSpec, WinMLExportConfig
 from winml.modelkit.export.cgc import (
     CGCExporter,
     CGCExportResult,
@@ -215,6 +215,61 @@ def test_pytorch_export_preserves_required_patcher_arguments(tmp_path, monkeypat
     export_onnx.assert_called_once()
     assert export_onnx.call_args.kwargs["model"] is model
     convert.assert_called_once()
+
+
+def test_direct_export_freezes_dimensions_without_filling_missing_shapes(tmp_path, monkeypatch):
+    import torch
+
+    class Scale(torch.nn.Module):
+        def forward(self, values, scale, bias=None):
+            return values * scale if bias is None else values * scale + bias
+
+    examples = {"values": torch.rand(2, 3), "scale": torch.rand(())}
+    batch, width = examples["values"].shape
+    config = WinMLExportConfig(
+        batch_size=batch,
+        input_tensors=[
+            InputTensorSpec(name="values", shape=("batch", width)),
+            InputTensorSpec(name="scale", shape=tuple(examples["scale"].shape)),
+            InputTensorSpec(name="bias"),
+        ],
+    )
+
+    def compile_torch(module, *, example_kwargs, options, weights_path, serialization_format):
+        assert {k: v.shape for k, v in example_kwargs.items()} == {
+            k: v.shape for k, v in examples.items()
+        }
+        return b"module { cgc.test }"
+
+    monkeypatch.setitem(sys.modules, "_foundry.fx", SimpleNamespace(compile_torch=compile_torch))
+    exporter = CGCExporter(CGCOptions(freeze_dims=f"batch={batch}"))
+    with patch("winml.modelkit.export.cgc.foundry.find_foundry_toolbox"):
+        result = exporter.export_pytorch(
+            model=Scale(),
+            output_path=tmp_path / "model.mlir",
+            export_config=config,
+            model_id="local",
+            task=None,
+            verbose=False,
+            enable_reporting=False,
+        )
+    assert result.input_names == tuple(examples)
+
+
+def test_direct_export_rejects_axis_for_missing_shape(tmp_path):
+    import torch
+
+    config = WinMLExportConfig(
+        input_tensors=[InputTensorSpec(name="input")], dynamic_axes={"input": {0: "batch_size"}}
+    )
+    with pytest.raises(ValueError, match="Invalid axis"):
+        CGCExporter(CGCOptions())._try_export_pytorch_direct(
+            model=torch.nn.Identity(),
+            output_path=tmp_path / "model.mlir",
+            export_config=config,
+            task=None,
+            enable_reporting=False,
+        )
 
 
 @pytest.mark.parametrize("external", [False, True])

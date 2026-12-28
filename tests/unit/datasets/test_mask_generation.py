@@ -19,13 +19,12 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from datasets.features import Features, Value
+from datasets.features import ClassLabel, Features, Value
 from datasets.features import Image as HFImage
 from PIL import Image as PILImage
 
-from winml.modelkit.datasets import DatasetCalibrationReader
+from winml.modelkit.datasets import DatasetCalibrationReader, MaskGenerationDataset
 from winml.modelkit.datasets.mask_generation import (
-    MaskGenerationDataset,
     _bbox_from_mask,
     _foreground_point,
 )
@@ -229,6 +228,17 @@ class TestTextPromptMode:
 
 
 class TestCoverageFilter:
+    @pytest.mark.parametrize("instance_id", [2, 255])
+    def test_instance_ids_do_not_change_foreground_coverage(self, monkeypatch, instance_id):
+        fake = _build_fake_ds(n_rows=1)
+        mask = np.asarray(fake[0]["mask"]) * instance_id
+        fake[0]["mask"] = _make_pil(mask)
+        binary = _make_ds(monkeypatch, fake)[0]
+        instance = _make_ds(monkeypatch, fake, binarize=False)[0]
+        assert binary is not None and instance is not None
+        assert instance["coverage"] == binary["coverage"]
+        np.testing.assert_array_equal(instance["gt_mask"], mask)
+
     def test_below_min_returns_none(self, monkeypatch):
         # Build a dataset with a 1-pixel mask -> coverage ~0.08%
         feats = Features({"image": HFImage(), "mask": HFImage()})
@@ -352,6 +362,45 @@ class TestFilteredCalibration:
 
 
 class TestValidation:
+    @pytest.mark.parametrize("role", ["image_col", "mask_col"])
+    @pytest.mark.parametrize("feature", [Value("string"), HFImage(decode=False)])
+    def test_explicit_columns_must_decode_to_images(self, monkeypatch, role, feature):
+        source = _build_fake_ds(n_rows=1)
+        source.features["invalid"] = feature
+        with pytest.raises(ValueError, match="invalid"):
+            _make_ds(monkeypatch, source, **{role: "invalid"})
+
+    def test_scalar_mask_allows_calibration_fallback_on_first_read(self):
+        from datasets import Dataset
+
+        row = _build_fake_ds(n_rows=1)[0]
+        image = row["image"]
+        labels = ClassLabel(names=[image.mode])
+        # Keep an inferable mask so only the scalar override triggers the fallback.
+        source = Dataset.from_dict(
+            {"image": [image], "mask": [row["mask"]], "label": [labels.str2int(image.mode)]},
+            features=Features({"image": HFImage(), "mask": HFImage(), "label": labels}),
+        )
+        io_config = {
+            "input_names": ["image"],
+            "input_shapes": [list(np.asarray(image).shape)],
+            "input_types": [np.dtype("float32")],
+        }
+        with (
+            patch("winml.modelkit.datasets.mask_generation.load_dataset", return_value=source),
+            patch("winml.modelkit.onnx.get_io_config", return_value=io_config),
+        ):
+            reader = DatasetCalibrationReader(
+                "offline",
+                "mask-generation",
+                model_path="model.onnx",
+                max_samples=1,
+                mask_col="label",
+            )
+            feed = reader.get_next()
+        assert feed is not None
+        assert feed["image"].shape == np.asarray(image).shape
+
     def test_bad_prompt_mode(self, monkeypatch):
         fake = _build_fake_ds(n_rows=1)
         with pytest.raises(ValueError, match="prompt_mode"):
@@ -388,6 +437,37 @@ class TestValidation:
 
         assert ds.image_col == "truth"
         assert ds.mask_col == "rgb"
+
+    def test_explicit_columns_resolve_ambiguous_image_features(self, monkeypatch):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        fake.features["preview"] = HFImage()
+        fake[0]["preview"] = fake[0]["rgb"].copy()
+
+        with pytest.raises(ValueError, match="auto-detect"):
+            _make_ds(monkeypatch, fake)
+        ds = _make_ds(monkeypatch, fake, image_col="rgb", mask_col="truth")
+
+        sample = ds[0]
+        assert sample is not None
+        np.testing.assert_array_equal(sample["gt_mask"], np.asarray(fake[0]["truth"]) > 0)
+
+    @pytest.mark.parametrize("override", [{"image_col": "rgb"}, {"mask_col": "truth"}])
+    def test_single_override_reserves_its_column_before_order_fallback(self, monkeypatch, override):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        fake.features = Features(dict(reversed(fake.features.items())))
+
+        ds = _make_ds(monkeypatch, fake, **override)
+
+        assert ds.image_col == "rgb"
+        assert ds.mask_col == "truth"
+
+    @pytest.mark.parametrize(
+        "mask_col,reason", [("absent", "not found"), ("rgb", "different columns")]
+    )
+    def test_explicit_columns_must_exist_and_be_distinct(self, monkeypatch, mask_col, reason):
+        fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="truth")
+        with pytest.raises(ValueError, match=reason):
+            _make_ds(monkeypatch, fake, image_col="rgb", mask_col=mask_col)
 
     def test_explicit_single_column_override_keeps_other_column_auto_detected(self, monkeypatch):
         fake = _build_fake_ds(n_rows=1, image_col="rgb", mask_col="mask")

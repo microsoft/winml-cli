@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .base_evaluator import WinMLEvaluator
+from .base_evaluator import WinMLEvaluator, _load_local_split
 
 
 if TYPE_CHECKING:
@@ -67,6 +67,8 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         needs a first token to condition on and at least one token to score).
         """
         num_tokens = self._int_param("num_tokens")
+        if num_tokens < 2:
+            raise ValueError(f"num_tokens must be at least 2; got {num_tokens}.")
         seqlen = self._int_param("seqlen")
         if seqlen < 2:
             raise ValueError(f"seqlen must be at least 2; got {seqlen}.")
@@ -151,7 +153,7 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         """
         from pathlib import Path
 
-        from datasets import load_dataset, load_from_disk
+        from datasets import load_dataset
 
         from ..utils.eval_utils import get_default
 
@@ -162,7 +164,7 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         )
         ds_path = Path(ds_config.path).expanduser() if ds_config.path else None
         if ds_path and ds_path.is_dir():
-            dataset = load_from_disk(str(ds_path))
+            dataset = _load_local_split(str(ds_path), ds_config.split)
         else:
             dataset = load_dataset(
                 ds_config.path,
@@ -212,6 +214,5 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
 def _step_nll(logits: np.ndarray, target: int) -> float:
     """``-log P(target)`` at one position, from raw (unnormalized) logits."""
     x = logits.astype(np.float64)
-    m = x.max()
-    logsumexp = m + np.log(np.exp(x - m).sum())
-    return float(logsumexp - x[target])
+    shifted = x - x.max()
+    return float(np.log(np.exp(shifted).sum()) - shifted[target])

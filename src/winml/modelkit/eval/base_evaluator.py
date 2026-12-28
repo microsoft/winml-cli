@@ -22,6 +22,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _load_local_split(path: str, split: str) -> Dataset:
+    """Load a saved dataset, selecting the requested split from a DatasetDict."""
+    from datasets import DatasetDict, load_from_disk
+
+    dataset = load_from_disk(path)
+    if isinstance(dataset, DatasetDict):
+        if split not in dataset:
+            raise DatasetValidationError(
+                f"Local dataset has no split {split!r}; available splits: {sorted(dataset)}."
+            )
+        dataset = dataset[split]
+    return cast("Dataset", dataset)
+
+
 def _ensure_evaluate_transformers_compat() -> None:
     """Restore the TensorFlow model marker expected by ``evaluate``."""
     import transformers
@@ -41,6 +55,9 @@ def _ensure_evaluate_transformers_compat() -> None:
 
 class WinMLEvaluator:
     """Base evaluator. Loads dataset, creates pipeline, runs HF evaluator."""
+
+    # Custom scoring loops can skip rows or consume token blocks instead of samples.
+    _evaluated_samples: int | None = None
 
     def __init__(
         self,
@@ -84,13 +101,15 @@ class WinMLEvaluator:
                     )
                 kwargs.pop(key)
 
-        return cast("dict[str, Any]", task_evaluator.compute(**kwargs))
+        metrics = task_evaluator.compute(**kwargs)
+        self._evaluated_samples = len(self.data)
+        return cast("dict[str, Any]", metrics)
 
     def prepare_data(self) -> Dataset:
         """Load dataset, shuffle, sample, and align labels."""
         from pathlib import Path
 
-        from datasets import Dataset, load_dataset, load_from_disk
+        from datasets import Dataset, load_dataset
 
         ds = self.config.dataset
         logger.info(
@@ -103,7 +122,7 @@ class WinMLEvaluator:
         try:
             ds_path = Path(ds.path).expanduser() if ds.path else None
             if ds_path and ds_path.is_dir():
-                dataset = load_from_disk(str(ds_path))
+                dataset = _load_local_split(str(ds_path), ds.split)
             else:
                 dataset = load_dataset(
                     ds.path,
@@ -117,13 +136,12 @@ class WinMLEvaluator:
                 f"Failed to load dataset '{ds.path}' (name={ds.name!r}, split='{ds.split}'): {e}",
             ) from e
 
-        if ds.streaming:
-            if ds.shuffle:
-                dataset = dataset.shuffle(seed=ds.seed)
+        if ds.shuffle:
+            dataset = dataset.shuffle(seed=ds.seed)
+        # Saved splits are indexable even when streaming is requested. Their take() can overrun.
+        if ds.streaming and not isinstance(dataset, Dataset):
             dataset = Dataset.from_list(list(dataset.take(ds.samples)), features=dataset.features)
         else:
-            if ds.shuffle:
-                dataset = dataset.shuffle(seed=ds.seed)
             actual_samples = min(ds.samples, len(dataset))
             if actual_samples < ds.samples:
                 logger.warning(
@@ -160,14 +178,15 @@ class WinMLEvaluator:
     def _fixed_seq_length(self) -> int | None:
         """Return the model's fixed sequence length, or ``None`` if dynamic.
 
-        Reads ``io_config["input_shapes"]`` and treats an integer second
-        dimension as a static sequence length. Subclasses use this to decide
-        whether tokenized inputs need to be padded/truncated to a fixed size.
+        Scan for a 2-D input with an integer sequence dimension, matching
+        the shared pipeline factory. Ignore image tensors and other ranks
+        so an unrelated input axis cannot become the tokenizer length.
         """
         io_config = getattr(self.model, "io_config", None) or {}
         shapes = io_config.get("input_shapes") or [[]]
-        if len(shapes[0]) > 1 and isinstance(shapes[0][1], int):
-            return shapes[0][1]
+        for shape in shapes:
+            if len(shape) == 2 and isinstance(shape[1], int):
+                return shape[1]
         return None
 
     def _pad_or_truncate(self, encoding: Any, tokenizer: Any) -> Any:

@@ -308,17 +308,22 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
         ),
     ) -> PredictionResult:
         mgr = _get_mgr()
-        data = await file.read()
-        if len(data) > 20 * 1024 * 1024:
+        max_upload_bytes = 20 * 1024 * 1024
+        data = await file.read(max_upload_bytes + 1)
+        if len(data) > max_upload_bytes:
             raise HTTPException(status_code=413, detail="File too large (max 20 MB)")
         try:
             extra_inputs = json.loads(inputs)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=422, detail=f"Invalid inputs JSON: {exc}") from exc
+        if not isinstance(extra_inputs, dict):
+            raise HTTPException(status_code=422, detail="inputs must be a JSON object")
         try:
             pipe_params = json.loads(params)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=422, detail=f"Invalid params JSON: {exc}") from exc
+        if not isinstance(pipe_params, dict):
+            raise HTTPException(status_code=422, detail="params must be a JSON object")
         try:
             async with mgr.borrow(
                 model_id,

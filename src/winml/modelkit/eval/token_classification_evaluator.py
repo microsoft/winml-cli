@@ -27,11 +27,8 @@ class WinMLTokenClassificationEvaluator(WinMLEvaluator):
         pipe = super().prepare_pipeline()
 
         if pipe.tokenizer is not None:
-            io_config = getattr(self.model, "io_config", None) or {}
-            shapes = io_config.get("input_shapes", [[]])
-            if shapes and len(shapes[0]) > 1 and isinstance(shapes[0][1], int):
-                max_length = shapes[0][1]
-
+            max_length = self._fixed_seq_length()
+            if max_length is not None:
                 pipe._preprocess_params.setdefault("tokenizer_params", {})
                 tok_params = pipe._preprocess_params["tokenizer_params"]
                 tok_params.setdefault("padding", "max_length")

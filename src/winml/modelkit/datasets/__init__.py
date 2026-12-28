@@ -241,7 +241,6 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         self.model_name = model_name
         self.task = task
         self.max_samples = max_samples
-        self.exclude_keys = frozenset(exclude_keys) if exclude_keys else self.DEFAULT_EXCLUDE_KEYS
         self._index = 0
         # Keep the source row separate from the valid sample count so configs can
         # copy a reader mid-calibration without copying a live generator.
@@ -268,6 +267,13 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
             data_split=data_split,
             **dataset_kwargs,
         )
+        if exclude_keys:
+            self.exclude_keys = frozenset(exclude_keys)
+        elif isinstance(self._dataset, RandomDataset):
+            # RandomDataset synthesizes every graph input and adds only the row index.
+            self.exclude_keys = frozenset({self._dataset.label_col})
+        else:
+            self.exclude_keys = self.DEFAULT_EXCLUDE_KEYS
 
         logger.info(
             "Created DatasetCalibrationReader: task=%s, samples=%d",

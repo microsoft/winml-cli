@@ -17,7 +17,10 @@ modality-agnostic, so it also covers image/video and any future modality.
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
+from datasets import ClassLabel, Dataset, DatasetDict, Features, Value
 
 import winml.modelkit.datasets as ds_mod
 from winml.modelkit.datasets import _dataset_produces_any_input, universal_calib_dataset
@@ -50,6 +53,39 @@ def test_dataset_produces_any_input_empty_inputs_is_noop() -> None:
     """An empty model-input set means we cannot judge -> no fallback."""
     ds = _FakeDataset({"input_ids": 1})
     assert _dataset_produces_any_input(ds, set()) is True
+
+
+@pytest.mark.parametrize("split", [None, "validation"])
+def test_custom_text_calibration_uses_requested_or_training_split(split: str | None) -> None:
+    features = Features({"text": Value("string"), "label": ClassLabel(num_classes=2)})
+    splits = DatasetDict(
+        {
+            name: Dataset.from_dict({"text": [name], "label": [index]}, features=features)
+            for index, name in enumerate(("train", "validation"))
+        }
+    )
+
+    def load(name, *, split):
+        return splits if split is None else splits[split]
+
+    with (
+        patch("winml.modelkit.datasets.text.load_dataset", side_effect=load) as loader,
+        patch("transformers.AutoTokenizer.from_pretrained") as tokenizer,
+        patch.object(ds_mod, "RandomDataset") as fallback,
+    ):
+        tokenizer.return_value = lambda text, **kwargs: {"input_ids": list(text.encode())}
+        result = universal_calib_dataset(
+            "model",
+            "text-classification",
+            dataset_name="custom",
+            data_split=split,
+            model_path="model.onnx",
+        )
+
+    fallback.assert_not_called()
+    expected = split or "train"
+    loader.assert_called_once_with("custom", split=expected)
+    assert result[0]["input_ids"].tolist() == list(splits[expected][0]["text"].encode())
 
 
 def test_modality_mismatch_falls_back_to_random(monkeypatch: pytest.MonkeyPatch) -> None:
