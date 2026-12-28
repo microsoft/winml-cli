@@ -1707,7 +1707,7 @@ class TestEvalFormatJson:
 
         output_file = tmp_path / "eval_overflow.json"
 
-        def _fake_evaluate(cfg):
+        def _fake_evaluate(cfg, *, progress_console=None):
             return EvalResult(config=cfg, metrics=computed, num_samples=1)
 
         with (
