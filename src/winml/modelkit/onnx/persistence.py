@@ -264,13 +264,31 @@ def save_onnx(
             Set to ``0`` to always use external data.  Defaults to 100 MiB.
         location: Custom filename for the external data sidecar.
             Defaults to ``{filename}.data``.
+
+    Raises:
+        ONNXSaveError: The graph destination overlaps external weights or a write fails.
     """
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
 
     ext_location = location or f"{path.name}.data"
     ext_path = path.parent / ext_location
     loaded, locations, inline_edits = _prepare_external_data(model)
+    # Reject aliases before modifying any sidecar or entering partial-save cleanup.
+    weights = {path.parent / loc for loc in locations}
+    weights.update(
+        path.parent / entry.value
+        for tensor in (*loaded, *inline_edits)
+        for entry in tensor.external_data
+        if entry.key == "location"
+    )
+    destination = path.resolve()
+    for weight in weights:
+        if destination == weight.resolve() or (
+            path.exists() and weight.exists() and path.samefile(weight)
+        ):
+            raise ONNXSaveError(f"Graph destination overlaps external weights: {path}", path=path)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
     mixed = bool(locations or inline_edits)
     if mixed:
         missing = sorted(loc for loc in locations if not (path.parent / loc).is_file())
@@ -285,21 +303,16 @@ def save_onnx(
         save_external = (
             use_external_data
             and not ext_path.exists(follow_symlinks=False)
-            and target != path.resolve()
+            and target != destination
             and get_model_size(model) >= max(1, threshold_size)
             and all(target != (path.parent / loc).resolve() for loc in locations)
         )
     elif loaded:
         # An existing marked sidecar may still belong to another saved graph.
         target = ext_path.resolve()
-        save_external = target != path.resolve() and (
+        save_external = target != destination and (
             not ext_path.exists(follow_symlinks=False)
-            or all(
-                target != (path.parent / entry.value).resolve()
-                for tensor in loaded
-                for entry in tensor.external_data
-                if entry.key == "location"
-            )
+            or all(target != weight.resolve() for weight in weights)
         )
     else:
         save_external = use_external_data and (

@@ -591,6 +591,39 @@ class TestSaveOnnx:
         )
         np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[0]), second)
 
+    @pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+    @pytest.mark.parametrize("edit", ["unloaded", "raw", "typed"])
+    def test_graph_destination_cannot_overwrite_external_weights(
+        self, tmp_path: Path, alias: str, edit: str
+    ) -> None:
+        source = tmp_path / "source.onnx"
+        weights = tmp_path / "weights.onnx"
+        save_onnx(_make_model_with_initializer(), source, threshold_size=0, location=weights.name)
+        original = load_onnx(source)
+        graph = load_onnx(source, load_weights=False)
+        if edit != "unloaded":
+            updated = numpy_helper.to_array(original.graph.initializer[0]) * 2
+            if edit == "raw":
+                graph.graph.initializer[0].raw_data = updated.tobytes()
+            else:
+                graph.graph.initializer[0].float_data.extend(updated.tolist())
+
+        destination = weights if alias == "direct" else tmp_path / "alias.onnx"
+        if alias == "hardlink":
+            destination.hardlink_to(weights)
+        elif alias == "symlink":
+            destination.symlink_to(weights)
+        destination.with_suffix(".onnx.data").write_bytes(source.read_bytes())
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+        with pytest.raises(ONNXSaveError, match="overlaps") as exc:
+            save_onnx(graph, destination, threshold_size=0)
+
+        assert exc.value.path == destination
+        assert destination.samefile(weights)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        assert load_onnx(source) == original
+
     @pytest.mark.parametrize("location", [None, "weights.bin"])
     def test_graph_only_resave_preserves_sidecar(
         self, tmp_path: Path, location: str | None
