@@ -52,10 +52,19 @@ class SpearmanCorrelationMetric:
         """
         from scipy.stats import spearmanr
 
+        if len(predictions) != len(references):
+            raise ValueError(
+                f"predictions and references must have the same length, "
+                f"got {len(predictions)} vs {len(references)}."
+            )
         if len(predictions) < 3:
             raise ValueError(
                 f"At least 3 samples required for Spearman correlation, got {len(predictions)}."
             )
+        if not all(math.isfinite(x) for x in predictions):
+            raise ValueError("predictions must contain only finite values.")
+        if not all(math.isfinite(x) for x in references):
+            raise ValueError("references must contain only finite values.")
 
         corr, _ = spearmanr(predictions, references)
 
