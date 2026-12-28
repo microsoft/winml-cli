@@ -23,9 +23,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 from google.protobuf.message import DecodeError, Message
-from onnx import NodeProto, TensorProto, external_data_helper
+from onnx import NodeProto, SparseTensorProto, TensorProto, external_data_helper
 
 from ..analyze import analyze_onnx
 from ..compiler import compile_onnx
@@ -41,7 +41,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_PUBLICATION_TIMEOUT = 60  # seconds
+_STAGE_MARKER = ".winml-private-workspace"
+
+
+@contextmanager
+def _publication_lock(path: Path) -> Iterator[None]:
+    """Give a waiting writer a diagnostic without imposing a compile deadline."""
+    lock = FileLock(path)
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        logger.info("Waiting for the active build in %s to finish", path.parent)
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
@@ -55,6 +70,12 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
             if external_data_helper.uses_external_data(item):
                 weights.add(external_data_helper.ExternalDataInfo(item).location)
             continue
+        if isinstance(item, SparseTensorProto):
+            # ONNX's dense copy helper leaves sparse locations unchanged. Stage
+            # both components beside the resulting graphs just like EP contexts.
+            for component in (item.values, item.indices):
+                if external_data_helper.uses_external_data(component):
+                    contexts.add(external_data_helper.ExternalDataInfo(component).location)
         if isinstance(item, NodeProto):
             attrs = {attr.name: attr for attr in item.attribute}
             ref = attrs.get("ep_cache_context")
@@ -72,34 +93,54 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
     """Copy the graph and its loader-visible dependencies without consolidating weights."""
     inputs = stage.parent / "input"
     inputs.mkdir()
-    shutil.copyfile(source, inputs / source.name)
     base = Path(os.path.abspath(source)).parent  # noqa: PTH100
-    weights, contexts = _rebuild_dependencies(source)
+    # Other directories may be read-only. Check file identities before and
+    # after copying so a concurrent source publication cannot mix generations.
+    for attempt in range(2):
+        try:
+            versions = {source: source.stat()}
+            shutil.copyfile(source, inputs / source.name)
+            weights, contexts = _rebuild_dependencies(inputs / source.name)
+            for name in weights | contexts:
+                relative = Path(name)
+                if relative.anchor or ".." in relative.parts or relative == Path(source.name):
+                    raise ValueError(f"Invalid staged input dependency: {name}")
+                versions[base / relative] = (base / relative).stat()
+            for path in versions:
+                if path == source:
+                    continue
+                target = inputs / path.relative_to(base)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+            if all(
+                os.path.samestat(before, after := path.stat())
+                and before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns
+                for path, before in versions.items()
+            ):
+                break
+        except FileNotFoundError:
+            if attempt:
+                raise
+    else:
+        raise ValueError(f"Input changed while taking a build snapshot: {source}. Retry the build.")
+
     in_place: set[Path] = set()
-    for name in weights | contexts:
+    for name in contexts:
         relative = Path(name)
-        if relative.anchor or ".." in relative.parts or relative == Path(source.name):
-            raise ValueError(f"Invalid staged input dependency: {name}")
-        if name in contexts and (
-            output_dir / relative in reserved
-            or any(parent in reserved for parent in (output_dir / relative).parents)
-        ):
+        destination = output_dir / relative
+        if destination in reserved or any(parent in reserved for parent in destination.parents):
             raise ValueError(f"External context conflicts with a build destination: {name}")
         target = inputs / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(base / relative, target)
-        # The optimized graph can still reference the original context binary.
-        if name in contexts:
-            destination = output_dir / relative
-            if destination.exists():
-                if not destination.samefile(base / relative) and not filecmp.cmp(
-                    destination, target, shallow=False
-                ):
-                    raise ValueError(f"Rebuild would replace a different context: {destination}")
-                in_place.add(relative)
-            sibling = stage / relative
-            sibling.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(target, sibling)
+        if destination.exists():
+            if not destination.samefile(base / relative) and not filecmp.cmp(
+                destination, target, shallow=False
+            ):
+                raise ValueError(f"Rebuild would replace a different context: {destination}")
+            in_place.add(relative)
+        sibling = stage / relative
+        sibling.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(target, sibling)
     return in_place
 
 
@@ -109,7 +150,11 @@ def _surviving_dependencies(
     """Protect surviving graphs, including nested aliases, relative to their own directory."""
     dependencies: dict[Path, set[Path]] = {}
     for root, dirs, files in output_dir.walk():
-        dirs[:] = [d for d in dirs if not d.startswith(".winml-rebuild-")]
+        dirs[:] = [
+            d
+            for d in dirs
+            if not (d.startswith(".winml-rebuild-") and (root / d / _STAGE_MARKER).is_file())
+        ]
         for name in files:
             graph = root / name
             if graph.suffix.lower() != ".onnx" or graph in excluded or not graph.is_file():
@@ -198,7 +243,7 @@ def _build_workspace(
             siblings = _surviving_dependencies(output_dir, set(), preflight=True)
             if any(lock.resolve() in retained for retained in siblings.values()):
                 raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
-        with FileLock(lock).acquire(timeout=_PUBLICATION_TIMEOUT):
+        with _publication_lock(lock):
             if final.exists():
                 # A cache hit may still convert the final graph to a different format.
                 if config.convert is not None:
@@ -212,14 +257,7 @@ def _build_workspace(
                 yield output_dir
                 return
             # Only simple first builds can write directly into an empty directory.
-            if (
-                not compiling
-                and not contexts
-                and not any(
-                    p != lock and not p.name.startswith(".winml-rebuild-")
-                    for p in output_dir.iterdir()
-                )
-            ):
+            if not compiling and not contexts and not any(p != lock for p in output_dir.iterdir()):
                 yield output_dir
                 return
 
@@ -340,6 +378,8 @@ class _StagedRebuild:
                     continue
                 relative = path.relative_to(stage)
                 if relative in self.skip:
+                    if not filecmp.cmp(path, stage.parent / "input" / relative, shallow=False):
+                        raise ValueError(f"Provider replaced a shared input dependency: {relative}")
                     continue
                 if not path.is_file():
                     raise ValueError(f"Build artifact is not a regular file: {path}")
@@ -374,7 +414,7 @@ class _StagedRebuild:
             yield
             return
         self._check_target(self.lock)
-        with FileLock(self.lock).acquire(timeout=_PUBLICATION_TIMEOUT):
+        with _publication_lock(self.lock):
             yield
 
     @contextmanager
@@ -383,6 +423,7 @@ class _StagedRebuild:
         with tempfile.TemporaryDirectory(
             dir=self.output_dir, prefix=".winml-rebuild-"
         ) as temporary:
+            (Path(temporary) / _STAGE_MARKER).touch()
             stage = Path(temporary) / "artifacts"
             stage.mkdir()
             if self.source is not None:
@@ -421,6 +462,7 @@ class _StagedRebuild:
         # Staging is removed on every exit. Keep originals outside it until
         # publication or rollback completes, with paths intact for recovery.
         backup_dir: Path | None = None
+        errors: list[str] = []
         undo: dict[Path, Path | None] = {}
         created: list[Path] = []
         try:
@@ -444,7 +486,6 @@ class _StagedRebuild:
                 files[target].replace(target)
                 undo.setdefault(target, None)
         except BaseException as failure:
-            errors = []
             for target, original in reversed(undo.items()):
                 try:
                     if original is None:
@@ -461,11 +502,15 @@ class _StagedRebuild:
                     errors.append(f"remove {directory}: {error}")
             if errors:
                 raise OSError(f"{failure}, rollback incomplete: {', '.join(errors)}") from failure
-            if backup_dir is not None:
-                shutil.rmtree(backup_dir)
             raise
-        if backup_dir is not None:
-            shutil.rmtree(backup_dir)
+        finally:
+            # Preserve originals when rollback is incomplete. A cleanup failure
+            # after a successful swap or restoration must not change its result.
+            if backup_dir is not None and not errors:
+                try:
+                    shutil.rmtree(backup_dir)
+                except OSError:
+                    logger.warning("Could not clean build backups in %s", backup_dir, exc_info=True)
 
 
 @dataclass

@@ -736,15 +736,16 @@ class TestBuildOnnxReuse:
         assert onnx.load(result.final_onnx_path) == onnx.load(source) == expected
         assert onnx.load(previous) == original
 
+    @pytest.mark.parametrize("folder", ["nested", ".winml-rebuild-user"])
     def test_nested_neighbor_keeps_skipped_stage_and_weights(
-        self, tmp_path, sample_onnx_config_minimal
+        self, tmp_path, sample_onnx_config_minimal, folder
     ):
         import onnx
 
         source = tmp_path / "source.onnx"
         self._save_input(source)
         stage = tmp_path / "quantized.onnx"
-        neighbor = tmp_path / "nested" / "neighbor.onnx"
+        neighbor = tmp_path / folder / "neighbor.onnx"
         neighbor.parent.mkdir()
         self._save_input(stage, stage.name + ".data")
         neighbor.symlink_to(stage)
@@ -848,8 +849,56 @@ class TestBuildOnnxReuse:
         else:
             assert source.is_symlink()
 
-    @pytest.mark.parametrize("replace", [False, True])
-    def test_input_context_must_still_match_at_publication(self, tmp_path, replace):
+    def test_compiler_can_read_sparse_input_sidecars(self, tmp_path, sample_onnx_config):
+        import numpy as np
+        import onnx
+        from onnx import external_data_helper, helper, numpy_helper
+
+        from winml.modelkit.compiler import CompileResult
+
+        source = tmp_path / "source.onnx"
+        data = np.arange(16, dtype=np.float32)
+        indices = np.flatnonzero(data).astype(np.int64)
+        sparse = helper.make_sparse_tensor(
+            numpy_helper.from_array(data[indices], name="weights"),
+            numpy_helper.from_array(indices),
+            data.shape,
+        )
+        for field in ("values", "indices"):
+            tensor = getattr(sparse, field)
+            external_data_helper.set_external_data(tensor, location=f"{field}.bin")
+            external_data_helper.save_external_data(tensor, str(tmp_path))
+            tensor.ClearField("raw_data")
+        graph = helper.make_graph([], "fixture", [], [], sparse_initializer=[sparse])
+        onnx.save_model(helper.make_model(graph), source)
+
+        def check_weights(path):
+            weight = onnx.load(path, load_external_data=False).graph.sparse_initializer[0]
+            for tensor, expected in ((weight.values, data[indices]), (weight.indices, indices)):
+                actual = numpy_helper.to_array(tensor, base_dir=str(path.parent))
+                np.testing.assert_array_equal(actual, expected)
+                location = external_data_helper.ExternalDataInfo(tensor).location
+                assert (path.parent / location).read_bytes() == expected.tobytes()
+
+        def compile_model(*, model_path, output_path, **kwargs):
+            check_weights(model_path)
+            output_path.write_bytes(model_path.read_bytes())
+            return CompileResult(success=True, output_path=output_path)
+
+        sample_onnx_config.quant = None
+        with patch("winml.modelkit.build.common.compile_onnx", side_effect=compile_model):
+            result = build_onnx_model(
+                source,
+                config=sample_onnx_config,
+                output_dir=tmp_path,
+                rebuild=True,
+                skip_optimize=True,
+            )
+        assert "compile" in result.stages_completed
+        check_weights(result.final_onnx_path)
+
+    @pytest.mark.parametrize("change", ["deleted", "replaced", "regenerated"])
+    def test_input_context_must_still_match_at_publication(self, tmp_path, change):
         import onnx
 
         from winml.modelkit.build.common import _StagedRebuild
@@ -876,14 +925,35 @@ class TestBuildOnnxReuse:
         target.write_bytes(context.read_bytes())
         final = output / "model.onnx"
         plan = _StagedRebuild(output, set(), {final}, set(), output / ".winml-rebuild.lock", source)
-        with pytest.raises(ValueError, match="context changed"), plan.stage() as stage:
+        with (
+            pytest.raises(ValueError, match=r"context changed|shared input dependency"),
+            plan.stage() as stage,
+        ):
             onnx.save_model(model, stage / final.name)
-            if replace:
+            if change == "regenerated":
+                (stage / context.name).write_bytes(source.read_bytes())
+            elif change == "replaced":
                 target.write_bytes(source.read_bytes())
             else:
                 target.unlink()
         assert not final.exists()
-        assert target.exists() == replace
+        assert target.exists() == (change != "deleted")
+
+    def test_keyed_first_build_does_not_publish_raw_model(
+        self, tmp_path, sample_onnx_config_minimal
+    ):
+        source = tmp_path / "model.onnx"
+        self._save_input(source)
+        output = tmp_path / "out"
+        result = build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=output,
+            cache_key="first",
+            skip_optimize=True,
+        )
+        assert result.final_onnx_path.is_file()
+        assert not (output / source.name).exists()
 
     @pytest.mark.parametrize("external", [False, True])
     def test_rebuild_reuses_matching_copy(self, tmp_path, sample_onnx_config_minimal, external):

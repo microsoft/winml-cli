@@ -187,7 +187,7 @@ def _run_onnx_build(
 
     # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
     current_path = onnx_path
-    if onnx_path == original_input:
+    if not cache_key and onnx_path == original_input:
         current_path = output_dir / onnx_path.name
         if current_path.resolve() != onnx_path.resolve():
             copy_onnx_model(onnx_path, current_path)

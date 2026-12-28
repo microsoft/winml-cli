@@ -523,3 +523,63 @@ def test_incomplete_rollback_keeps_recovery_files_and_restores_other_targets(
     saved = recovery / previous.relative_to(tmp_path)
     assert saved.read_bytes() == original
     assert str(saved) in str(error.value)
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_backup_cleanup_failure_preserves_publication_outcome(tmp_path, caplog, publish):
+    import shutil
+
+    from winml.modelkit.build.common import _StagedRebuild
+
+    final, candidate = tmp_path / "model.onnx", tmp_path / "new.onnx"
+    _save_graph(final)
+    if publish:
+        _save_graph(candidate)
+    expected = (candidate if publish else final).read_bytes()
+    rmtree = shutil.rmtree
+
+    def fail_cleanup(path, *args, **kwargs):
+        if Path(path).name.startswith(".winml-rebuild-backup-"):
+            raise PermissionError("backup busy")
+        return rmtree(path, *args, **kwargs)
+
+    plan = _StagedRebuild(tmp_path, set(), {final}, set())
+    with patch.object(shutil, "rmtree", side_effect=fail_cleanup):
+        if publish:
+            plan._publish({final: candidate}, {final})
+        else:
+            with pytest.raises(FileNotFoundError) as error:
+                plan._publish({final: candidate}, {final})
+            assert Path(error.value.filename) == candidate
+    assert final.read_bytes() == expected
+    (backup,) = tmp_path.glob(".winml-rebuild-backup-*")
+    assert any(r.levelname == "WARNING" and str(backup) in r.getMessage() for r in caplog.records)
+
+
+def test_input_replacement_during_snapshot_cannot_mix_graph_and_weights(tmp_path: Path) -> None:
+    import shutil
+
+    from winml.modelkit.build.common import _StagedRebuild
+
+    source, out = tmp_path / "source.onnx", tmp_path / "out"
+    out.mkdir()
+    final = out / "model.onnx"
+    replacement = tmp_path / "next" / "updated.onnx"
+    weights = replacement.with_suffix(".bin")
+    _save_graph(source, weights.name)
+    _save_graph(replacement, weights.name)
+    np.fromfile(weights, dtype=np.float32)[::-1].tofile(weights)
+    expected = onnx.load(replacement)
+    copyfile = shutil.copyfile
+
+    def replace_after_copy(src, dst):
+        result = copyfile(src, dst)
+        if src == source and replacement.exists():
+            replacement.replace(source)
+            weights.replace(source.parent / weights.name)
+        return result
+
+    plan = _StagedRebuild(out, set(), {final}, set(), out / ".winml-rebuild.lock", source)
+    with patch.object(shutil, "copyfile", side_effect=replace_after_copy), plan.stage() as stage:
+        onnx.save_model(onnx.load(stage.parent / "input" / source.name), stage / final.name)
+    assert onnx.load(final) == expected
