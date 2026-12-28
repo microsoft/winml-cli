@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from winml.modelkit.datasets.image import ImageDataset
+from winml.modelkit.datasets import DepthEstimationDataset, ImageDataset
 
 
 def _make_uninitialized(
@@ -54,6 +54,27 @@ class _FakeStreamingDataset:
 
 
 class TestDefaultDatasetStreaming:
+    @pytest.mark.parametrize("dataset_type", [ImageDataset, DepthEstimationDataset])
+    @pytest.mark.parametrize(
+        ("requested", "can_stream"),
+        [("train[:5%]", False), ("train[:2]+test", False), ("train+test", True), ("test", True)],
+    )
+    def test_default_dataset_respects_explicit_split(
+        self, dataset_type, requested, can_stream, monkeypatch
+    ):
+        class ReachedLoaderError(Exception):
+            pass
+
+        def capture_split(name, *, split, streaming, **kwargs):
+            assert split == requested
+            assert streaming is can_stream
+            raise ReachedLoaderError
+
+        monkeypatch.setattr("winml.modelkit.datasets.image.load_dataset", capture_split)
+        options = {"streaming": True} if dataset_type is DepthEstimationDataset else {}
+        with pytest.raises(ReachedLoaderError):
+            dataset_type(model_name="test", data_split=requested, max_samples=1, **options)
+
     def test_default_dataset_enables_streaming(self) -> None:
         ds = _make_uninitialized(dataset_name=None, max_samples=10)
         ds._get_default_dataset()

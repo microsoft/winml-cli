@@ -14,6 +14,8 @@ import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+import onnx
 import pytest
 
 from winml.modelkit.compiler import compile_multiple_onnx
@@ -64,6 +66,84 @@ class TestCompileMultipleNaming:
             "m_2_ctx.onnx",
         ]
         assert caplog.text.count("repeats") == 2
+
+    @pytest.mark.parametrize("stems", [("m", "m", "m_1"), ("m_1", "m", "m"), ("m", "m", "M_1")])
+    @patch("winml.modelkit.compiler.compiler.Compiler")
+    def test_generated_suffix_does_not_overwrite_another_output(
+        self, mock_compiler_cls: MagicMock, tmp_path: Path, stems: tuple[str, ...]
+    ) -> None:
+        models = [tmp_path / str(i) / f"{stem}.onnx" for i, stem in enumerate(stems)]
+
+        compile_multiple_onnx(models, tmp_path / "out")
+
+        assert len({Path(name) for name in _output_names(mock_compiler_cls)}) == len(models)
+
+    @pytest.mark.parametrize("external", [False, True])
+    @pytest.mark.parametrize("hardlink", [False, True])
+    @pytest.mark.parametrize("later_input", ["m_ctx.onnx", "m_2_ctx.onnx"])
+    @patch("winml.modelkit.compiler.compiler.Compiler")
+    def test_directory_outputs_preserve_later_inputs(
+        self,
+        mock_compiler_cls: MagicMock,
+        tmp_path: Path,
+        later_input: str,
+        external: bool,
+        hardlink: bool,
+    ) -> None:
+        out = tmp_path / "out"
+        models = [tmp_path / name for name in ("a/m_1.onnx", "b/m.onnx", "c/m.onnx")]
+        reserved = "reserved.onnx" if hardlink else later_input
+        models.append(out / ("later.onnx" if external else reserved))
+        weight = onnx.numpy_helper.from_array(np.arange(4), name="weight")
+        graph = onnx.helper.make_graph([], "model", [], [], [weight])
+        for model in models:
+            model.parent.mkdir(exist_ok=True)
+            onnx.save_model(
+                onnx.helper.make_model(graph),
+                model,
+                save_as_external_data=external and model == models[-1],
+                location=reserved,
+                size_threshold=0,
+            )
+
+        if hardlink:
+            (out / later_input).hardlink_to(out / reserved)
+        compile_multiple_onnx(models, tmp_path / "a" / ".." / "out", config=MagicMock())
+
+        calls = mock_compiler_cls.return_value.compile.call_args_list
+        outputs = {call.kwargs["output_path"].resolve() for call in calls}
+        assert outputs.isdisjoint(models)
+        assert (out / later_input) not in outputs
+        assert len(outputs) == len(models)
+
+    @pytest.mark.parametrize("alias", ["archive.onnx", "b_ctx.onnx"])
+    @patch("winml.modelkit.compiler.compiler.Compiler")
+    def test_existing_hardlinked_output_is_reused_only_once(
+        self,
+        mock_compiler_cls: MagicMock,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        alias: str,
+    ) -> None:
+        """An old context can be overwritten, but two outputs cannot share its file."""
+        out = tmp_path / "out"
+        out.mkdir()
+        models = [tmp_path / name for name in ("a.onnx", "b.onnx")]
+        previous = out / "a_ctx.onnx"
+        for path in [*models, previous]:
+            graph = onnx.helper.make_graph([], path.stem, [], [])
+            onnx.save_model(onnx.helper.make_model(graph), path)
+        (out / alias).hardlink_to(previous)
+        collides = (out / "b_ctx.onnx").exists()
+
+        with caplog.at_level(logging.WARNING):
+            compile_multiple_onnx(models, out, config=MagicMock())
+
+        assert _output_names(mock_compiler_cls) == [
+            previous.name,
+            "b_1_ctx.onnx" if collides else "b_ctx.onnx",
+        ]
+        assert caplog.text.count("repeats") == int(collides)
 
     @patch("winml.modelkit.compiler.compiler.Compiler")
     def test_unique_names_no_suffix_no_warning(

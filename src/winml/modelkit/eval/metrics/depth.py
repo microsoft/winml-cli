@@ -12,6 +12,7 @@ positive, and within an optional ``[min_depth, max_depth]`` range.
 
 from __future__ import annotations
 
+import math
 from typing import Any, cast
 
 import numpy as np
@@ -70,8 +71,14 @@ class DepthMetric:
             raise ValueError(
                 f"depth_kind must be one of {self._VALID_DEPTH_KIND}, got {depth_kind!r}.",
             )
-        if delta_threshold <= 1.0:
-            raise ValueError(f"delta_threshold must be > 1, got {delta_threshold}.")
+        if not math.isfinite(delta_threshold) or delta_threshold <= 1.0:
+            raise ValueError(f"delta_threshold must be finite and > 1, got {delta_threshold}.")
+        if not math.isfinite(min_depth) or min_depth < 0.0:
+            raise ValueError(f"min_depth must be finite and >= 0, got {min_depth}.")
+        if max_depth is not None and (not math.isfinite(max_depth) or max_depth <= min_depth):
+            raise ValueError(
+                f"max_depth must be finite and > min_depth ({min_depth}), got {max_depth}.",
+            )
 
         self._align = align
         self._depth_kind = depth_kind

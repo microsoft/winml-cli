@@ -83,10 +83,17 @@ class TensorSimilarityMetric:
     on the pair and appends them to internal per-metric lists. ``compute``
     aggregates each list to ``mean`` / ``std`` / ``min`` / ``max`` and
     returns a flat ``{f"{metric}_{stat}": float}`` dict ready for direct
-    consumption by the generic eval report renderer. ``mean`` and ``std``
-    are computed over only the finite values so a single bit-identical
-    sample (``sqnr_db = +inf``, ``psnr_db = +inf``) does not poison
-    the aggregate.
+    consumption by the generic eval report renderer.
+
+    For each metric and output, ``mean`` and ``std`` summarize the finite
+    samples only, excluding both NaN and infinities such as the infinite
+    decibel scores of exact matches. With no finite samples, equal signed
+    infinities give that infinity and zero standard deviation. Any other
+    combination gives NaN for both statistics.
+
+    The extrema include infinities and propagate any NaN regardless of
+    sample order. Check them before interpreting a finite mean as evidence
+    that every sample produced a valid score.
     """
 
     def __init__(self) -> None:
@@ -136,8 +143,8 @@ class TensorSimilarityMetric:
                 mean_val, std_val = math.nan, math.nan
             result[f"{metric}_mean"] = mean_val
             result[f"{metric}_std"] = std_val
-            result[f"{metric}_min"] = float(min(values))
-            result[f"{metric}_max"] = float(max(values))
+            result[f"{metric}_min"] = float(np.min(values))
+            result[f"{metric}_max"] = float(np.max(values))
         return result
 
     def reset(self) -> None:

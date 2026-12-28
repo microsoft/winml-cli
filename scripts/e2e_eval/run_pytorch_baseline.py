@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -386,6 +387,8 @@ def main() -> None:
                 _emit_latency(latency)
 
         value = float(metrics[winml_metric_key])
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite metric value for '{winml_metric_key}': {value}")
         # Emit result as last stdout line (parsed by run_eval.py accuracy phase)
         _emit_result(winml_metric_key, value, num_samples)
     except Exception as exc:

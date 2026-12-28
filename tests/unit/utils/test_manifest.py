@@ -7,11 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -217,3 +213,47 @@ class TestWinMLManifestIO:
         assert raw["schema_version"] == 1
         assert raw["source"] == "export"
         assert raw["export_stats"]["tagged_nodes"] == 10
+
+    def test_save_and_load_use_explicit_utf8_encoding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Manifest I/O passes explicit UTF-8 encoding and round-trips non-ASCII text."""
+        seen_encodings: list[str | None] = []
+        orig_write = Path.write_text
+        orig_read = Path.read_text
+
+        def tracked_write(
+            self: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            if self.name == MANIFEST_FILENAME:
+                seen_encodings.append(encoding)
+            return orig_write(self, data, encoding=encoding, errors=errors, newline=newline)
+
+        def tracked_read(
+            self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+        ) -> str:
+            if self.name == MANIFEST_FILENAME:
+                seen_encodings.append(encoding)
+            return orig_read(self, encoding=encoding, errors=errors)
+
+        monkeypatch.setattr(Path, "write_text", tracked_write)
+        monkeypatch.setattr(Path, "read_text", tracked_read)
+
+        m = WinMLManifest(
+            source="export",
+            model_id="org/模型-测试",
+            task="text-generation",
+            final_artifact="模型.onnx",
+        )
+        path = tmp_path / MANIFEST_FILENAME
+        m.save(path)
+        loaded = WinMLManifest.load(path)
+        assert loaded.model_id == "org/模型-测试"
+        assert loaded.final_artifact == "模型.onnx"
+        assert seen_encodings == ["utf-8", "utf-8"]

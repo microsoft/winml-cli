@@ -117,7 +117,9 @@ def load_export_compatibility_rules() -> tuple[ExportCompatibilityRule, ...]:
 
 @cache
 def _load_export_compatibility_rules() -> tuple[ExportCompatibilityRule, ...]:
-    data = json.loads(resources.files(__package__).joinpath(_RULES_RESOURCE).read_text())
+    data = json.loads(
+        resources.files(__package__).joinpath(_RULES_RESOURCE).read_text(encoding="utf-8")
+    )
     if data.get("schema_version") != 1:
         raise ValueError(
             f"{_RULES_RESOURCE} schema_version must be 1, got {data.get('schema_version')!r}"

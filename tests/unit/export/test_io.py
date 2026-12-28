@@ -1174,6 +1174,36 @@ class TestStaticCacheBuildDecoderMask:
 class TestSlidingWindowCacheBuildDecoderMask:
     """WinMLSlidingWindowCache.build_decoder_mask — right-aligned mask."""
 
+    def test_prefill_fits_exactly_one_padded_write(self) -> None:
+        from winml.modelkit.models.winml import WinMLSlidingWindowCache
+
+        capacity, width = 16, 4
+        cache = _make_cache(WinMLSlidingWindowCache, max_cache_len=capacity)
+        cache.step = capacity - width
+        request = width - 1
+        assert cache.get_prefill_length(capacity, request, width) == request
+
+    @pytest.mark.parametrize("overflow", [0, 3])
+    def test_prefill_stops_when_the_window_is_full(self, overflow: int) -> None:
+        from winml.modelkit.models.winml import WinMLSlidingWindowCache
+
+        capacity, width = 16, 4
+        cache = _make_cache(WinMLSlidingWindowCache, max_cache_len=capacity)
+        cache.step = capacity + overflow
+        assert cache.get_prefill_length(capacity, num_new_tokens=width, width=width) == 0
+
+    def test_prefill_mask_matches_fifo_with_trailing_padding(self) -> None:
+        from winml.modelkit.models.winml import WinMLSlidingWindowCache
+
+        capacity, width, count = 16, 6, 3
+        cache = _make_cache(WinMLSlidingWindowCache, max_cache_len=capacity)
+        cache.step = 5
+        history = torch.arange(capacity) >= capacity - cache.step
+        incoming = torch.arange(width) < count
+        expected = torch.cat((history[width:], incoming)).long().unsqueeze(0)
+        actual = cache.build_prefill_mask(capacity, count, right_padding=width - count)
+        torch.testing.assert_close(actual, expected)
+
     def test_default_single_token(self) -> None:
         from winml.modelkit.models.winml.kv_cache import WinMLSlidingWindowCache
 
