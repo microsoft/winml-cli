@@ -116,7 +116,7 @@ def _load_config(
 
     config_path = Path(config_file)
     try:
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         if not content.strip():
             raise click.UsageError(f"Config file is empty: {config_path}")
         data = json.loads(content)
@@ -2226,7 +2226,7 @@ def _build_hf_pipeline(
     )
 
     # Persist config after autoconf
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
 
     # ── Quantize stage ───────────────────────────────────────────
     # A model-type-specific quant policy (e.g. the qwen3_transformer_only w8a16
@@ -2341,7 +2341,7 @@ def _build_onnx_pipeline(
         skip_optimize=skip_optimize or config.skip_optimize,
     )
 
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
 
     # ── Quantize stage ──────
     current_path = _run_quantize_stage(
