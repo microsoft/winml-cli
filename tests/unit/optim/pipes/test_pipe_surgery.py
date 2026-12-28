@@ -489,6 +489,21 @@ class TestRemoveIsNaNInAttentionMask:
                 rewritten.run(None, feeds)[0], original.run(None, feeds)[0]
             )
 
+    def test_overridable_zero_fill_keeps_guard(self):
+        fill = np.zeros((4,), dtype=np.float32)
+        model = self._model(fill)
+        model.graph.input.append(
+            onnx.helper.make_tensor_value_info("fill", onnx.TensorProto.FLOAT, fill.shape)
+        )
+        before = model.graph.SerializeToString()
+        original = self._session(model)
+        result = self._rewrite(model)
+        assert result.graph.SerializeToString() == before
+        feeds = {"logits": np.full((1, 4), np.nan, dtype=np.float32), "fill": np.ones_like(fill)}
+        np.testing.assert_array_equal(
+            self._session(result).run(None, feeds)[0], original.run(None, feeds)[0]
+        )
+
     def test_unrelated_overridable_initializer_keeps_safe_rewrite(self):
         model = self._model(np.zeros((4,), dtype=np.float32))
         default = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
