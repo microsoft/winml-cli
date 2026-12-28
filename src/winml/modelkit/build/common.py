@@ -11,7 +11,6 @@ Provides the optimize-analyze loop and the stage runner
 
 from __future__ import annotations
 
-import filecmp
 import json
 import logging
 import os
@@ -89,6 +88,17 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
     return weights, contexts
 
 
+def _same_contents(left: Path, right: Path) -> bool:
+    """Compare live bytes without caching a result by size and timestamp."""
+    if not left.is_file() or left.stat().st_size != right.stat().st_size:
+        return False
+    with left.open("rb") as current, right.open("rb") as staged:
+        while chunk := current.read(1024 * 1024):
+            if chunk != staged.read(len(chunk)):
+                return False
+        return not staged.read(1)
+
+
 def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path]) -> set[Path]:
     """Copy the graph and its loader-visible dependencies without consolidating weights."""
     inputs = stage.parent / "input"
@@ -133,8 +143,8 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
             raise ValueError(f"External context conflicts with a build destination: {name}")
         target = inputs / relative
         if destination.exists():
-            if not destination.samefile(base / relative) and not filecmp.cmp(
-                destination, target, shallow=False
+            if not destination.samefile(base / relative) and not _same_contents(
+                destination, target
             ):
                 raise ValueError(f"Rebuild would replace a different context: {destination}")
             in_place.add(relative)
@@ -297,9 +307,11 @@ def _build_workspace(
             raise ValueError(f"Cannot overwrite a linked build destination: {target}")
 
     excluded = stages if rebuild else active
-    for graph, retained in _surviving_dependencies(output_dir, excluded, preflight=True).items():
+    for graph, retained in _surviving_dependencies(output_dir, set(), preflight=True).items():
         if lock.resolve() in retained:
             raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
+        if graph in excluded:
+            continue
         if retained & writes:
             raise ValueError(
                 f"Rebuild would overwrite files used by {graph}. Choose another output directory."
@@ -378,7 +390,7 @@ class _StagedRebuild:
                     continue
                 relative = path.relative_to(stage)
                 if relative in self.skip:
-                    if not filecmp.cmp(path, stage.parent / "input" / relative, shallow=False):
+                    if not _same_contents(path, stage.parent / "input" / relative):
                         raise ValueError(f"Provider replaced a shared input dependency: {relative}")
                     continue
                 if not path.is_file():
@@ -448,12 +460,27 @@ class _StagedRebuild:
                 for name in self.skip:
                     target = self.output_dir / name
                     snapshot = stage.parent / "input" / name
-                    if not target.is_file() or not filecmp.cmp(target, snapshot, shallow=False):
+                    if not _same_contents(target, snapshot):
                         raise ValueError(f"Input context changed during build: {target}")
                 # A competing build may have published a graph since preflight.
                 excluded = {p for p in self.stale & targets if p.suffix.lower() == ".onnx"}
-                for dependencies in _surviving_dependencies(self.output_dir, excluded).values():
-                    self.protected.update(dependencies)
+                owned = set(reserved or ())
+                for graph, dependencies in _surviving_dependencies(self.output_dir, set()).items():
+                    if graph in excluded:
+                        owned.update(dependencies)
+                    else:
+                        self.protected.update(dependencies)
+                # Only a declared output or a dependency of the previous stage can
+                # be replaced. Identical provider files need no write at all.
+                if reserved is not None:
+                    for target in list(files):
+                        if target in owned or target.resolve() in owned or not target.exists():
+                            continue
+                        self._check_target(target)
+                        if not _same_contents(target, files[target]):
+                            raise ValueError(f"Build would overwrite an unrelated file: {target}")
+                        del files[target]
+                        targets.discard(target)
                 self._publish(files, targets)
 
     def _publish(self, files: dict[Path, Path], targets: set[Path]) -> None:

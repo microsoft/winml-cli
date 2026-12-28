@@ -276,13 +276,44 @@ def test_staged_rebuild_rechecks_disappearing_neighbors(tmp_path: Path) -> None:
     assert not (tmp_path / "model.onnx").exists()
 
 
+def test_rebuild_preserves_unowned_provider_destination(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    _save_graph(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    other = out / _PROVIDER_FILES[-1]
+    other.write_bytes(source.read_bytes()[::-1])
+    before = other.read_bytes()
+    with (
+        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
+        pytest.raises(ValueError, match="unrelated file"),
+    ):
+        build_onnx_model(source, config=_config(), output_dir=out, rebuild=True, skip_optimize=True)
+    assert other.read_bytes() == before
+    assert not (out / "model.onnx").exists()
+
+
+def test_prior_model_cannot_lose_lock_named_weights(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    _save_graph(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    weight = out / ".winml-rebuild.lock"
+    _save_graph(out / "model.onnx", weight.name)
+    before = weight.read_bytes()
+    with (
+        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
+        pytest.raises(ValueError, match="lock conflicts"),
+    ):
+        build_onnx_model(source, config=_config(), output_dir=out, rebuild=True, skip_optimize=True)
+    assert weight.read_bytes() == before
+
+
 def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source, "original.weights")
     original = source.read_bytes()
-    old_binary = tmp_path / _PROVIDER_FILES[0]
-    old_binary.parent.mkdir()
-    old_binary.touch()
+    _save_graph(tmp_path / "compiled.onnx", _PROVIDER_FILES[0])
     stale = tmp_path / "quantized.onnx"
     _save_graph(stale)
 

@@ -1696,6 +1696,7 @@ def _run_single_build(
                     preloaded_hf_config=preloaded_hf_config,
                 )
 
+            reused = stage_timings is None
             stage_timings = stage_timings or []
             if converter is not None:
                 _run_convert_stage(
@@ -1704,6 +1705,7 @@ def _run_single_build(
                     output_path=work / conversion_path.name,
                     publish_dir=publish_dir,
                     stage_timings=stage_timings,
+                    reused=reused,
                 )
                 final_path = conversion_path
         elapsed = time.monotonic() - start_time
@@ -2125,6 +2127,7 @@ def _run_convert_stage(
     output_path: Path,
     stage_timings: list[tuple[str, float | None]],
     publish_dir: Path | None = None,
+    reused: bool = False,
 ) -> Path:
     """Convert the final ONNX artifact to MLIR when configured."""
     from ..utils.console import StageLive
@@ -2132,7 +2135,21 @@ def _run_convert_stage(
     with StageLive("convert", console) as sl:
         sl.set_status("Converting ONNX to MLIR...")
         started = time.monotonic()
-        converter.export_onnx(model=current_path, output_path=output_path)
+        if reused:
+            from ..build.common import _StagedRebuild
+
+            # The workspace already holds the publication lock for the cached graph.
+            # Stage only the converted bundle so failed rollback retains its backups.
+            plan = _StagedRebuild(
+                output_path.parent,
+                protected={current_path.resolve()},
+                stale=set(converter.output_artifacts(output_path)),
+                skip=set(),
+            )
+            with plan.stage() as stage:
+                converter.export_onnx(model=current_path, output_path=stage / output_path.name)
+        else:
+            converter.export_onnx(model=current_path, output_path=output_path)
         elapsed = time.monotonic() - started
         sl.set_done(elapsed)
         _show_artifact(sl, output_path, publish_dir)

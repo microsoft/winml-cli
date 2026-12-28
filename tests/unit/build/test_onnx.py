@@ -852,32 +852,31 @@ class TestBuildOnnxReuse:
     def test_compiler_can_read_sparse_input_sidecars(self, tmp_path, sample_onnx_config):
         import numpy as np
         import onnx
-        from onnx import external_data_helper, helper, numpy_helper
 
         from winml.modelkit.compiler import CompileResult
 
         source = tmp_path / "source.onnx"
         data = np.arange(16, dtype=np.float32)
         indices = np.flatnonzero(data).astype(np.int64)
-        sparse = helper.make_sparse_tensor(
-            numpy_helper.from_array(data[indices], name="weights"),
-            numpy_helper.from_array(indices),
+        sparse = onnx.helper.make_sparse_tensor(
+            onnx.numpy_helper.from_array(data[indices], name="weights"),
+            onnx.numpy_helper.from_array(indices),
             data.shape,
         )
         for field in ("values", "indices"):
             tensor = getattr(sparse, field)
-            external_data_helper.set_external_data(tensor, location=f"{field}.bin")
-            external_data_helper.save_external_data(tensor, str(tmp_path))
+            onnx.external_data_helper.set_external_data(tensor, location=f"{field}.bin")
+            onnx.external_data_helper.save_external_data(tensor, str(tmp_path))
             tensor.ClearField("raw_data")
-        graph = helper.make_graph([], "fixture", [], [], sparse_initializer=[sparse])
-        onnx.save_model(helper.make_model(graph), source)
+        graph = onnx.helper.make_graph([], "fixture", [], [], sparse_initializer=[sparse])
+        onnx.save_model(onnx.helper.make_model(graph), source)
 
         def check_weights(path):
             weight = onnx.load(path, load_external_data=False).graph.sparse_initializer[0]
             for tensor, expected in ((weight.values, data[indices]), (weight.indices, indices)):
-                actual = numpy_helper.to_array(tensor, base_dir=str(path.parent))
+                actual = onnx.numpy_helper.to_array(tensor, base_dir=str(path.parent))
                 np.testing.assert_array_equal(actual, expected)
-                location = external_data_helper.ExternalDataInfo(tensor).location
+                location = onnx.external_data_helper.ExternalDataInfo(tensor).location
                 assert (path.parent / location).read_bytes() == expected.tobytes()
 
         def compile_model(*, model_path, output_path, **kwargs):
@@ -897,8 +896,10 @@ class TestBuildOnnxReuse:
         assert "compile" in result.stages_completed
         check_weights(result.final_onnx_path)
 
-    @pytest.mark.parametrize("change", ["deleted", "replaced", "regenerated"])
+    @pytest.mark.parametrize("change", ["deleted", "replaced", "regenerated", "same_metadata"])
     def test_input_context_must_still_match_at_publication(self, tmp_path, change):
+        import os
+
         import onnx
 
         from winml.modelkit.build.common import _StagedRebuild
@@ -932,6 +933,10 @@ class TestBuildOnnxReuse:
             onnx.save_model(model, stage / final.name)
             if change == "regenerated":
                 (stage / context.name).write_bytes(source.read_bytes())
+            elif change == "same_metadata":
+                before = target.stat()
+                target.write_bytes(target.read_bytes()[::-1])
+                os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
             elif change == "replaced":
                 target.write_bytes(source.read_bytes())
             else:

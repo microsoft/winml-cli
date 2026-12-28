@@ -64,12 +64,14 @@ def test_cli_convert_stage(tmp_path, is_onnx, reused, convert_enabled):
     if convert_enabled:
         convert.assert_called_once()
         workspace = selected.call_args.kwargs["output_dir"]
+        destination = convert.call_args.kwargs["output_path"]
+        assert convert.call_args.kwargs["model"] == workspace / "model.onnx"
+        assert destination.name == "model.mlir"
         if reused:
             assert workspace == tmp_path
-        assert convert.call_args.kwargs == {
-            "model": workspace / "model.onnx",
-            "output_path": workspace / "model.mlir",
-        }
+            assert destination.parent != workspace
+        else:
+            assert destination.parent == workspace
         assert convert.call_args.args[0].options == CGCOptions(**config.convert.options)
     else:
         convert.assert_not_called()
@@ -2223,7 +2225,86 @@ class TestBuildPipelineStageControls:
                 extra_kwargs={},
             )
 
-    def test_conversion_rechecks_dependencies_before_publishing(self, tmp_path, payloads):
+    @pytest.mark.parametrize("fail_publish", [False, True])
+    def test_cached_conversion_publishes_only_converted_files(
+        self, tmp_path, payloads, fail_publish
+    ):
+        from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.config import WinMLBuildConfig
+        from winml.modelkit.export import WinMLExportConfig
+        from winml.modelkit.export.cgc import CGCExporter
+
+        config = WinMLBuildConfig.from_dict({"export": None})
+        config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
+        source, cached = tmp_path / "source.onnx", tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        self._write_model(cached, "qdq")
+        original, current = source.read_bytes(), cached.read_bytes()
+        mlir = cached.with_suffix(".mlir")
+        weights = mlir.with_suffix(".mlir.data")
+        metadata = tmp_path / "model_metadata.json"
+        for path in (mlir, weights, metadata):
+            path.write_bytes(original)
+
+        def convert(model, *, output_data_file):
+            assert model == cached
+            assert (tmp_path / ".winml-rebuild.lock").exists()
+            output_data_file.write_bytes(current)
+            return current.hex()
+
+        replace = Path.replace
+
+        def publish(path, target):
+            if fail_publish and target == mlir:
+                # Block both publication and restoration of the previous MLIR.
+                raise PermissionError("MLIR locked")
+            return replace(path, target)
+
+        with (
+            patch.object(CGCExporter, "_convert_to_cgir", side_effect=convert) as conversion,
+            patch.object(Path, "replace", publish),
+            patch("winml.modelkit.commands.build.print_final") as summary,
+        ):
+
+            def build():
+                _run_single_build(
+                    config=config,
+                    config_file=None,
+                    model_id=str(source),
+                    is_onnx=True,
+                    resolved_dir=tmp_path,
+                    rebuild=False,
+                    cache_key=None,
+                    ep=None,
+                    device=None,
+                    extra_kwargs={},
+                )
+
+            if fail_publish:
+                with pytest.raises(OSError, match="rollback incomplete") as error:
+                    build()
+                (backup,) = tmp_path.glob(".winml-rebuild-backup-*/model.mlir")
+                assert str(backup) in str(error.value)
+                assert (
+                    backup.read_bytes() == weights.read_bytes() == metadata.read_bytes() == original
+                )
+                summary.assert_not_called()
+            else:
+                build()
+                assert mlir.read_text(encoding="utf-8") == current.hex()
+                assert weights.read_bytes() == current
+                assert json.loads(metadata.read_text(encoding="utf-8"))["inputs"]
+                payloads["progress"].artifact.assert_called_once_with(
+                    str(mlir), mlir.stat().st_size
+                )
+                assert summary.call_args.args[2] == str(mlir)
+        conversion.assert_called_once()
+        assert cached.read_bytes() == current
+        for stage in ("optimize", "analyze", "quantize", "compile"):
+            payloads[stage].assert_not_called()
+
+    @pytest.mark.parametrize("rebuild", [False, True])
+    def test_conversion_rechecks_dependencies_before_publishing(self, tmp_path, payloads, rebuild):
         import numpy as np
         from onnx import helper, numpy_helper, save_model
 
@@ -2245,7 +2326,8 @@ class TestBuildPipelineStageControls:
         values = np.arange(16, dtype=np.float32)
 
         def convert(*, model, output_path):
-            assert model.parent == output_path.parent != output
+            assert output_path.parent != output
+            assert model == (output_path.parent / previous.name if rebuild else previous)
             tensor = numpy_helper.from_array(values, name="weights")
             graph = helper.make_graph([], "neighbor", [], [], initializer=[tensor])
             save_model(
@@ -2269,7 +2351,7 @@ class TestBuildPipelineStageControls:
                 model_id=str(source),
                 is_onnx=True,
                 resolved_dir=output,
-                rebuild=True,
+                rebuild=rebuild,
                 cache_key=None,
                 ep=None,
                 device=None,
