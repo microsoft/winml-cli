@@ -2087,7 +2087,7 @@ class TestBuildPipelineStageControls:
     @pytest.mark.parametrize("owner", ["input", "link", "neighbor"])
     def test_cli_rebuild_protects_input_at_conversion_outputs(self, tmp_path, filename, owner):
         import numpy as np
-        import onnx
+        from onnx import helper, numpy_helper, save_model
 
         from winml.modelkit.commands.build import _run_single_build
         from winml.modelkit.config import WinMLBuildConfig
@@ -2115,10 +2115,10 @@ class TestBuildPipelineStageControls:
                 error = "reference.onnx"
             else:
                 error = "Input weights"
-            tensor = onnx.numpy_helper.from_array(np.arange(16, dtype=np.float32), name="weights")
-            graph = onnx.helper.make_graph([], "fixture", [], [], initializer=[tensor])
-            onnx.save_model(
-                onnx.helper.make_model(graph),
+            tensor = numpy_helper.from_array(np.arange(16, dtype=np.float32), name="weights")
+            graph = helper.make_graph([], "fixture", [], [], initializer=[tensor])
+            save_model(
+                helper.make_model(graph),
                 graph_path,
                 save_as_external_data=True,
                 all_tensors_to_one_file=True,
