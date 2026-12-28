@@ -56,10 +56,11 @@ class TextSimilarityMetric:
         """Record one (prediction, reference(s)) pair."""
         if isinstance(references, str):
             references = [references]
-        if not references:
+        valid_refs = [r for r in references if r]
+        if not valid_refs:
             return
         self._predictions.append((prediction or "").strip())
-        self._references.append([r for r in references if r])
+        self._references.append(valid_refs)
 
     def compute(self) -> dict[str, Any]:
         """Return aggregated metrics."""

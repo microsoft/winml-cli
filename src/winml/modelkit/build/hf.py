@@ -247,7 +247,7 @@ def build_hf_model(
     skip_optimize: bool = kwargs.pop("skip_optimize", False)
     if skip_build:
         copy_onnx_model(export_path, final_path)
-        config_path.write_text(json.dumps(config.to_dict(), indent=2))
+        config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
         stages = StagesResult(
             current_path=final_path,
             is_pre_quantized=False,

@@ -73,7 +73,7 @@ def format_data(
         if io_config and key in io_config:
             expected_dtype = io_config[key].get("dtype")
             if expected_dtype is not None and arr.dtype != expected_dtype:
-                arr = np.ascontiguousarray(arr, dtype=expected_dtype)
+                arr = np.asarray(arr, dtype=expected_dtype, order="C")
 
         result[key] = arr
 

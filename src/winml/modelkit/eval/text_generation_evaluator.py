@@ -67,6 +67,8 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
         needs a first token to condition on and at least one token to score).
         """
         num_tokens = self._int_param("num_tokens")
+        if num_tokens < 2:
+            raise ValueError(f"num_tokens must be at least 2; got {num_tokens}.")
         seqlen = self._int_param("seqlen")
         if seqlen < 2:
             raise ValueError(f"seqlen must be at least 2; got {seqlen}.")
@@ -212,6 +214,5 @@ class WinMLTextGenerationEvaluator(WinMLEvaluator):
 def _step_nll(logits: np.ndarray, target: int) -> float:
     """``-log P(target)`` at one position, from raw (unnormalized) logits."""
     x = logits.astype(np.float64)
-    m = x.max()
-    logsumexp = m + np.log(np.exp(x - m).sum())
-    return float(logsumexp - x[target])
+    shifted = x - x.max()
+    return float(np.log(np.exp(shifted).sum()) - shifted[target])

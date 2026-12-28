@@ -226,6 +226,17 @@ class TestTextPromptMode:
 
 
 class TestCoverageFilter:
+    @pytest.mark.parametrize("instance_id", [2, 255])
+    def test_instance_ids_do_not_change_foreground_coverage(self, monkeypatch, instance_id):
+        fake = _build_fake_ds(n_rows=1)
+        mask = np.asarray(fake[0]["mask"]) * instance_id
+        fake[0]["mask"] = _make_pil(mask)
+        binary = _make_ds(monkeypatch, fake)[0]
+        instance = _make_ds(monkeypatch, fake, binarize=False)[0]
+        assert binary is not None and instance is not None
+        assert instance["coverage"] == binary["coverage"]
+        np.testing.assert_array_equal(instance["gt_mask"], mask)
+
     def test_below_min_returns_none(self, monkeypatch):
         # Build a dataset with a 1-pixel mask -> coverage ~0.08%
         feats = Features({"image": HFImage(), "mask": HFImage()})

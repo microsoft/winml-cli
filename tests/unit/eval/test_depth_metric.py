@@ -31,6 +31,18 @@ class TestConstruction:
     def test_invalid_delta_threshold_raises(self):
         with pytest.raises(ValueError, match="delta_threshold"):
             DepthMetric(delta_threshold=1.0)
+        with pytest.raises(ValueError, match="delta_threshold"):
+            DepthMetric(delta_threshold=float("nan"))
+
+    @pytest.mark.parametrize("min_depth", [-1.0, float("nan"), float("inf")])
+    def test_invalid_min_depth_raises(self, min_depth):
+        with pytest.raises(ValueError, match="min_depth"):
+            DepthMetric(min_depth=min_depth)
+
+    @pytest.mark.parametrize("max_depth", [0.0, 1.0, float("nan"), float("inf")])
+    def test_invalid_max_depth_raises(self, max_depth):
+        with pytest.raises(ValueError, match="max_depth"):
+            DepthMetric(min_depth=1.0, max_depth=max_depth)
 
 
 # ---------------------------------------------------------------------------
