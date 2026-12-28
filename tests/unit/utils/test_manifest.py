@@ -7,11 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -222,14 +218,12 @@ class TestWinMLManifestIO:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Manifest I/O passes explicit UTF-8 encoding and round-trips non-ASCII text."""
-        import pathlib
-
         seen_encodings: list[str | None] = []
-        orig_write = pathlib.Path.write_text
-        orig_read = pathlib.Path.read_text
+        orig_write = Path.write_text
+        orig_read = Path.read_text
 
         def tracked_write(
-            self: pathlib.Path,
+            self: Path,
             data: str,
             encoding: str | None = None,
             errors: str | None = None,
@@ -240,7 +234,7 @@ class TestWinMLManifestIO:
             return orig_write(self, data, encoding=encoding, errors=errors, newline=newline)
 
         def tracked_read(
-            self: pathlib.Path,
+            self: Path,
             encoding: str | None = None,
             errors: str | None = None,
         ) -> str:
@@ -248,8 +242,8 @@ class TestWinMLManifestIO:
                 seen_encodings.append(encoding)
             return orig_read(self, encoding=encoding, errors=errors)
 
-        monkeypatch.setattr(pathlib.Path, "write_text", tracked_write)
-        monkeypatch.setattr(pathlib.Path, "read_text", tracked_read)
+        monkeypatch.setattr(Path, "write_text", tracked_write)
+        monkeypatch.setattr(Path, "read_text", tracked_read)
 
         m = WinMLManifest(
             source="export",
