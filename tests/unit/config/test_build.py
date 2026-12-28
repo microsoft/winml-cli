@@ -3524,6 +3524,27 @@ class TestConfigOnnxAutoDetect:
         assert data["compile"]["execution_provider"] == override["compile"]["execution_provider"]
         assert data["compile"]["device"] == override["compile"]["device"]
 
+    @pytest.mark.parametrize("precision", [None, "auto"])
+    def test_sparse_onnx_policy_distinguishes_omitted_and_auto_precision(self, tmp_path, precision):
+        target = {"device": "npu", "ep": "qnn"}
+        if precision is not None:
+            target["precision"] = precision
+        override = {"quant": {"mode": "fp16", "samples": 3}}
+        data, quant, _ = self._run_sparse_onnx(tmp_path, override, target=target)
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+        ):
+            model = tmp_path / "model.onnx"
+            policy = generate_onnx_build_config(
+                model, override=override, policy_overrides_config=True, **target
+            )
+            direct = generate_onnx_build_config(model, override=override, **target)
+        assert data["quant"] == policy.to_dict()["quant"]
+        assert direct.quant.mode == override["quant"]["mode"]
+        expected = direct.quant if precision is None else quant
+        assert data["quant"] == expected.to_dict() | {"samples": 3}
+
     @pytest.mark.parametrize("target", [{"ep": "qnn"}, {"device": "npu"}])
     def test_sparse_onnx_explicit_target_preserves_json_precision(self, tmp_path, target):
         override = {

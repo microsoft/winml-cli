@@ -626,13 +626,13 @@ def generate_onnx_build_config(
     onnx_path: str | Path,
     *,
     task: str | None = None,
-    device: str = "auto",
-    precision: str = "auto",
+    device: str | None = None,
+    precision: str | None = None,
     ep: str | None = None,
     override: BuildConfigOverride | None = None,
     no_compile: bool = False,
     backend: RuntimeBackend | None = None,
-    explicit_targets: frozenset[str] | None = None,
+    policy_overrides_config: bool = False,
 ) -> WinMLBuildConfig:
     """Generate build config for a pre-exported ONNX model (Scenario D).
 
@@ -648,8 +648,10 @@ def generate_onnx_build_config(
             "int16", or "w{x}a{y}" e.g. "w8a16").
         ep: Explicit execution provider override.
         override: Partial WinMLBuildConfig to merge on top of auto-detected.
-        explicit_targets: Target flags explicitly passed by the CLI. These take
-            precedence over conflicting JSON fields. Omit for override-last API behavior.
+        policy_overrides_config: Give supplied target values precedence over
+            conflicting fields in a sparse override. None leaves a choice unset,
+            while "auto" explicitly requests automatic selection. By default
+            the override takes precedence.
         no_compile: If True, drop the compile stage (compile=None) regardless
             of device/precision policy or override. Applied last so it always wins.
 
@@ -657,6 +659,10 @@ def generate_onnx_build_config(
         WinMLBuildConfig with export=None and device/precision applied.
     """
     from ..onnx import is_compiled_onnx, is_quantized_onnx
+
+    precision_supplied = precision is not None
+    if precision is None:
+        precision = "auto"
 
     onnx_path_resolved = Path(onnx_path)
     if not onnx_path_resolved.is_file():
@@ -689,7 +695,7 @@ def generate_onnx_build_config(
         available_devices = get_available_devices()
         resolved_quant, resolved_compile = _resolve_quant_compile_config(
             available_devices=available_devices,
-            device=device,
+            device=device if device is not None else "auto",
             precision=precision,
             ep=ep,
             task=task,
@@ -708,8 +714,7 @@ def generate_onnx_build_config(
             config.quant = resolved_quant
             config.compile = resolved_compile
 
-    # Keep sparse tuning options and explicit null stages. Only explicit CLI
-    # targets outrank JSON, and the CLI cannot re-enable a completed stage.
+    # Preserve sparse tuning options and explicit null stages.
     if override:
         quant_override = override.get("quant") if isinstance(override, dict) else None
         if isinstance(override, dict):
@@ -717,14 +722,9 @@ def generate_onnx_build_config(
             override.pop("export", None)
             preserve_target = False
             fallback_device = None
-            if explicit_targets is not None:
-                preserve_target = compiled or bool(explicit_targets & {"device", "ep"})
-                if (
-                    config.compile is None
-                    and not compiled
-                    and "device" in explicit_targets
-                    and "ep" not in explicit_targets
-                ):
+            if policy_overrides_config:
+                preserve_target = compiled or device is not None or ep is not None
+                if config.compile is None and not compiled and device is not None and ep is None:
                     fallback_device = device.lower()
             if "compile" in override:
                 original_target = _compile_target(config.compile)
@@ -776,7 +776,7 @@ def generate_onnx_build_config(
                             **settings.provider_options,
                             "device_type": target_device.upper(),
                         }
-            if explicit_targets is not None:
+            if policy_overrides_config:
                 if quantized:
                     override.pop("skip_optimize", None)
                 precision_fields = {"mode", "weight_type", "activation_type", "rtn_bits"}
@@ -787,10 +787,10 @@ def generate_onnx_build_config(
                 if (
                     compiled
                     or quantized
-                    or (config.quant is None and ("precision" in explicit_targets or tuning_only))
+                    or (config.quant is None and (precision_supplied or tuning_only))
                 ):
                     override.pop("quant", None)
-                elif "precision" in explicit_targets and isinstance(override.get("quant"), dict):
+                elif precision_supplied and isinstance(override.get("quant"), dict):
                     for key in precision_fields:
                         override["quant"].pop(key, None)
         config = merge_config(config, override)
@@ -798,7 +798,7 @@ def generate_onnx_build_config(
             # QAIRT only targets QNN HTP, including when the device was auto-detected.
             provider, target_device = _compile_target(config.compile)
             settings = config.compile.ep_config
-            if explicit_targets is not None and not provider:
+            if policy_overrides_config and not provider:
                 # Tuning cannot create a compiler on a target without one.
                 config.compile = None
             elif provider != "QNNExecutionProvider" or target_device != "npu":
