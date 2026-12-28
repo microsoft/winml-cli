@@ -1684,6 +1684,61 @@ class TestEvalFormatJson:
         file_data = json.loads(output_file.read_text())
         assert file_data["model_id"] == "test/model"
 
+    def test_format_json_and_output_map_non_finite_metrics_to_null(
+        self, runner: CliRunner, tmp_path
+    ):
+        """Non-finite metrics serialize as strict JSON null in stdout and --output."""
+        import math
+
+        import torch
+
+        from winml.modelkit.commands.eval import eval as eval_cmd
+        from winml.modelkit.eval.evaluate import EvalResult
+        from winml.modelkit.eval.metrics import PseudoPerplexityMetric
+
+        metric = PseudoPerplexityMetric()
+        metric.update(token_log_probs=torch.tensor([-710.0], dtype=torch.float32))
+        computed = metric.compute()
+        assert math.isinf(computed["pseudo_perplexity"])
+        assert computed["nll"] == 710.0
+
+        def _reject_constant(token: str) -> None:
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        output_file = tmp_path / "eval_overflow.json"
+
+        def _fake_evaluate(cfg):
+            return EvalResult(config=cfg, metrics=computed, num_samples=1)
+
+        with (
+            patch("winml.modelkit.eval.evaluate", side_effect=_fake_evaluate),
+            patch("winml.modelkit.commands.eval._resolve_device", return_value=None),
+        ):
+            cli_res = runner.invoke(
+                eval_cmd,
+                [
+                    "-m",
+                    "bert-base-uncased",
+                    "--task",
+                    "fill-mask",
+                    "--format",
+                    "json",
+                    "--output",
+                    str(output_file),
+                ],
+                obj={"debug": False},
+            )
+
+        assert cli_res.exit_code == 0, cli_res.output
+        stdout_data = json.loads(cli_res.stdout, parse_constant=_reject_constant)
+        file_data = json.loads(
+            output_file.read_text(encoding="utf-8"), parse_constant=_reject_constant
+        )
+
+        for payload in (stdout_data, file_data):
+            assert payload["metrics"]["pseudo_perplexity"] is None
+            assert payload["metrics"]["nll"] == 710.0
+
     def test_format_text_shows_report(self):
         """json_mode=False should call display_eval_report (default behavior)."""
         from unittest.mock import MagicMock
