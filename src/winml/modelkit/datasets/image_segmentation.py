@@ -168,16 +168,18 @@ class ImageSegmentationDataset(BaseTaskDataset):
         self._mask_col = ""
 
         image_features = [col for col, feat in features.items() if isinstance(feat, Image)]
-        # A generic target prefix may describe the photo as well as its mask.
-        # Prefer mask-specific cues before considering that prefix.
+        # A bare target is never a photo, but a target prefix can describe either role.
+        targets = [col for col in image_features if col.lower() == "target"]
         mask_names = ("annotation", "mask", "label", "segmentation", "gt")
         mask_candidates = [
             col for col in image_features if any(key in col.lower() for key in mask_names)
         ]
         if not mask_candidates:
-            mask_candidates = [col for col in image_features if "target" in col.lower()]
+            mask_candidates = targets or [col for col in image_features if "target" in col.lower()]
 
-        image_candidates = [col for col in image_features if col not in mask_candidates]
+        image_candidates = [
+            col for col in image_features if col not in mask_candidates and col not in targets
+        ]
         if image_candidates:
             self._image_col = next(
                 (col for col in image_candidates if col.lower() == "image"), image_candidates[0]
