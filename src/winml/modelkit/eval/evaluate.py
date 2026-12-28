@@ -42,6 +42,10 @@ class _ModelLoaderKind(Enum):
     PRETRAINED = auto()
 
 
+class _UnsupportedAdapterSelectionError(ValueError):
+    """The selected loader cannot honor an explicit adapter LUID."""
+
+
 def _select_model_loader(config: WinMLEvaluationConfig) -> _ModelLoaderKind:
     """Select the model-loading path shared by loading and CLI diagnostics."""
     if config.runtime == "pytorch":
@@ -358,6 +362,20 @@ def load_model(
     from ..utils import cli as cli_utils
 
     loader = _select_model_loader(config)
+    # These loaders create their own sessions and bypass registry.auto_device.
+    if config.device_luid is not None and loader in (
+        _ModelLoaderKind.GENAI,
+        _ModelLoaderKind.EVALUATOR_MANAGED,
+    ):
+        source = (
+            "GenAI bundles"
+            if loader is _ModelLoaderKind.GENAI
+            else "evaluator-managed composite inputs"
+        )
+        raise _UnsupportedAdapterSelectionError(
+            f"--device-luid (eval.device_luid) is not supported for {source}."
+        )
+
     if loader is _ModelLoaderKind.PYTORCH:
         if config.model_id is None:
             raise ValueError("model_id is required for native Hugging Face evaluation.")
@@ -593,6 +611,8 @@ def _load_genai_causal_lm(config: WinMLEvaluationConfig) -> WinMLGenaiCausalLM:
 def _resolve_task(
     config: WinMLEvaluationConfig,
     pytorch_model: nn.Module | None = None,
+    *,
+    console: Console | None = None,
 ) -> str:
     """Resolve the eval task and validate it is supported.
 
@@ -602,7 +622,7 @@ def _resolve_task(
     (not the lossy ``feature-extraction``), so the evaluator-registry lookup picks
     the image evaluator without any reverse io_config reconstruction.
     """
-    console = Console()
+    console = console or Console()
     console.print("[bold]Resolving task...[/bold]")
 
     task = config.task if config.task is not None else _infer_task(config, pytorch_model)
@@ -749,6 +769,7 @@ def evaluate(
     *,
     pytorch_model: nn.Module | None = None,
     overwrite: bool = False,
+    progress_console: Console | None = None,
 ) -> EvalResult:
     """Run model evaluation.
 
@@ -757,6 +778,7 @@ def evaluate(
     A supplied ``pytorch_model`` is passed directly to the selected evaluator.
     ``config.model_id`` remains an explicit processor/tokenizer override; when
     omitted, it is inferred from ``pytorch_model.config._name_or_path``.
+    ``progress_console`` receives task, configuration and loading messages for this call.
 
     This function does not mutate the caller's config. It creates internal
     copies via ``dataclasses.replace`` and ``deepcopy`` so the original
@@ -785,10 +807,11 @@ def evaluate(
     # Two-ONNX compare does not require HF task resolution or model metadata.
     # With no explicit task, WinMLAutoModel selects its generic raw-output model.
     onnx_compare = mode == "compare" and config.reference_path is not None
+    console = progress_console or Console()
     config = replace(
         config,
         mode=mode,
-        task=(None if onnx_compare else _resolve_task(config, pytorch_model)),
+        task=(None if onnx_compare else _resolve_task(config, pytorch_model, console=console)),
         dataset=deepcopy(config.dataset),
     )
     _validate_pytorch_runtime_config(config)
@@ -816,8 +839,7 @@ def evaluate(
             config.task,
         )
 
-    print_config(config)
-    console = Console()
+    print_config(config, console)
 
     model: Any
     if pytorch_model is not None:
@@ -827,6 +849,8 @@ def evaluate(
         console.print("\n[bold]Loading model...[/bold]")
         try:
             model = load_model(config)
+        except _UnsupportedAdapterSelectionError:
+            raise
         except Exception as error:
             raise ValueError(
                 f"Failed to load model '{config.model_id}'. "
@@ -872,11 +896,11 @@ def evaluate(
     )
 
 
-def print_config(config: WinMLEvaluationConfig) -> None:
+def print_config(config: WinMLEvaluationConfig, output_console: Console | None = None) -> None:
     """Print effective evaluation config to the console (quantize.py style)."""
     ds = config.dataset
     backend = resolve_runtime_api_backend(config.runtime, config.model_path, config.backend)
-    output_console = Console()
+    output_console = output_console or Console()
     if config.mode != "compare" and config.model_id is not None:
         output_console.print(f"[bold blue]Model:[/bold blue] {config.model_id}")
     if config.mode != "compare" and config.model_path is not None:

@@ -52,7 +52,8 @@ class ImageDataset(BaseTaskDataset):
         """
         if self._dataset_name is None:
             self._dataset_name = "timm/mini-imagenet"
-            self._data_split = "train"
+            if self._data_split is None:
+                self._data_split = "train"
             self._config.setdefault("streaming", True)
 
     def _load_and_sample(self, revision: str | None = None) -> Any:
@@ -72,7 +73,12 @@ class ImageDataset(BaseTaskDataset):
         # Streaming only helps when capped by max_samples; otherwise we'd
         # iterate the full remote stream into memory, which is worse than a
         # bulk download.
-        streaming = self._config.get("streaming", False) and self._max_samples is not None
+        # Streaming supports named splits and their unions, but not slices.
+        streaming = (
+            self._config.get("streaming", False)
+            and self._max_samples is not None
+            and "[" not in (self._data_split or "")
+        )
         logger.info(f"Loading dataset: {self._dataset_name} with split: {self._data_split}")
         try:
             dataset = load_dataset(

@@ -36,4 +36,4 @@ def write_module_summary(
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(summary, indent=2))
+    output_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")

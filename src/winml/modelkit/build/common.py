@@ -148,7 +148,7 @@ def run_build_stages(
         logger.info("Optimize done (%.1fs) -> %s", opt_elapsed, optimized_path)
 
     # Persist config AFTER autoconf — includes discovered optimization flags
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
     logger.debug("Config persisted: %s", config_path)
 
     # =========================================================================

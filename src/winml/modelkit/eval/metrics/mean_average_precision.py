@@ -85,6 +85,11 @@ class MAPMetric:
         """Convert one image's ground truth to torchmetrics format."""
         raw_boxes = ref.get("boxes", [])
         raw_labels = ref.get("labels", [])
+        if len(raw_boxes) != len(raw_labels):
+            raise ValueError(
+                "Reference boxes and labels must have the same number of entries, "
+                f"got {len(raw_boxes)} boxes and {len(raw_labels)} labels."
+            )
 
         if not raw_boxes:
             return {
@@ -93,9 +98,7 @@ class MAPMetric:
             }
 
         # Filter out unmapped labels (-1)
-        filtered = [
-            (box, lbl) for box, lbl in zip(raw_boxes, raw_labels, strict=False) if lbl != -1
-        ]
+        filtered = [(box, lbl) for box, lbl in zip(raw_boxes, raw_labels, strict=True) if lbl != -1]
 
         if not filtered:
             return {
@@ -112,9 +115,10 @@ class MAPMetric:
 
         if box_coords == "normalized":
             image_size = ref.get("image_size")
-            if image_size is not None:
-                w, h = image_size
-                boxes = _denormalize_boxes(boxes, w, h)
+            if image_size is None:
+                raise ValueError("image_size is required for normalized reference boxes.")
+            w, h = image_size
+            boxes = _denormalize_boxes(boxes, w, h)
 
         return {"boxes": boxes, "labels": labels}
 

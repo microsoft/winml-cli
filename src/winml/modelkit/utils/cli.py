@@ -1298,7 +1298,7 @@ def load_build_config(config_path: Path) -> tuple[WinMLBuildConfig, dict]:
     from ..config import WinMLBuildConfig
 
     try:
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         if not content.strip():
             raise click.UsageError(f"Config file is empty: {config_path}")
         data = json.loads(content)

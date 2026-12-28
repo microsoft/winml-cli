@@ -50,9 +50,13 @@ class KNNAccuracyMetric:
             as percentages in [0, 100].
 
         Raises:
-            ValueError: If fewer than 2 samples or k < 1.
+            ValueError: If input shapes do not match, fewer than 2 samples, or k < 1.
         """
+        if embeddings.ndim != 2 or embeddings.shape[1] == 0:
+            raise ValueError("embeddings must have shape (N, D) with at least one feature.")
         n = len(embeddings)
+        if labels.ndim != 1 or len(labels) != n:
+            raise ValueError(f"labels must have shape ({n},), got {labels.shape}.")
         if n < 2:
             raise ValueError(f"At least 2 samples required for kNN, got {n}.")
         if self.k < 1:
@@ -86,7 +90,11 @@ class KNNAccuracyMetric:
                 - top5_predictions: list of N lists, each containing up to 5
                   class labels ranked by vote weight (descending).
         """
-        # L2-normalize (no-op if already normalized, safe either way)
+        # Scale before squaring to avoid overflow/underflow on finite embeddings.
+        # Keep at least float32 precision so float16 zero-vector guards are representable.
+        embeddings = np.asarray(embeddings, dtype=np.result_type(embeddings.dtype, np.float32))
+        scale = np.max(np.abs(embeddings), axis=1, keepdims=True)
+        embeddings = embeddings / np.where(scale > 0, scale, 1)
         norms = np.linalg.norm(embeddings, axis=1, keepdims=True)
         norms = np.maximum(norms, 1e-9)
         embeddings = embeddings / norms

@@ -157,7 +157,7 @@ class CGCExporter:
                             f"Provide --cgc-options freeze-dims={name}=<size>."
                         )
                     shape[axis] = sizes[name]
-                specs.append(replace(spec, shape=tuple(shape)))
+                specs.append(spec if spec.shape is None else replace(spec, shape=tuple(shape)))
             export_config = replace(export_config, input_tensors=specs, dynamic_axes=None)
 
         inputs = export_config.generate_dummy_inputs()
