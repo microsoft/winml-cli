@@ -774,7 +774,7 @@ class TestBuildOnnxReuse:
         assert (tmp_path / "model.onnx").is_dir()
         assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
 
-    @pytest.mark.parametrize("dependency", ["symlink", "context", "external_context"])
+    @pytest.mark.parametrize("dependency", ["symlink", "context", "external_context", "reserved"])
     def test_compiler_receives_input_dependencies(self, tmp_path, sample_onnx_config, dependency):
         import numpy as np
         import onnx
@@ -783,7 +783,9 @@ class TestBuildOnnxReuse:
 
         output = tmp_path / "out"
         output.mkdir()
-        source = (tmp_path if dependency == "external_context" else output) / "source.onnx"
+        source = (
+            tmp_path if dependency in {"external_context", "reserved"} else output
+        ) / "source.onnx"
         if dependency == "symlink":
             weights = output / "weights.bin"
             self._save_input(source, weights.name)
@@ -791,8 +793,8 @@ class TestBuildOnnxReuse:
             np.fromfile(weights, dtype=np.float32)[::-1].tofile(tmp_path / weights.name)
         else:
             self._save_input(source)
-            context = Path("nested/runtime.ctx")
-            (source.parent / context).parent.mkdir()
+            context = Path("model.onnx" if dependency == "reserved" else "nested/runtime.ctx")
+            (source.parent / context).parent.mkdir(exist_ok=True)
             binary = source.read_bytes()
             (source.parent / context).write_bytes(binary)
             model = onnx.load(source)
@@ -808,6 +810,12 @@ class TestBuildOnnxReuse:
             )
             onnx.save_model(model, source)
 
+        if dependency == "reserved":
+            with pytest.raises(ValueError, match="External context conflicts"):
+                build_onnx_model(source, config=sample_onnx_config, output_dir=output, rebuild=True)
+            assert not (output / context).exists()
+            return
+
         original = onnx.load(source)
 
         def compile_model(*, model_path, output_path, **kwargs):
@@ -820,13 +828,15 @@ class TestBuildOnnxReuse:
 
         sample_onnx_config.quant = None
         with patch("winml.modelkit.build.common.compile_onnx", side_effect=compile_model):
-            result = build_onnx_model(
-                source,
-                config=sample_onnx_config,
-                output_dir=output,
-                rebuild=True,
-                skip_optimize=True,
-            )
+            for _ in range(2):
+                result = build_onnx_model(
+                    source,
+                    config=sample_onnx_config,
+                    output_dir=output,
+                    rebuild=True,
+                    _original_input=tmp_path / "ignored.onnx",
+                    skip_optimize=True,
+                )
         assert "compile" in result.stages_completed
         assert json.loads(result.manifest_path.read_text(encoding="utf-8"))["input_onnx"] == str(
             source
@@ -1220,6 +1230,7 @@ class TestBuildOnnxCacheKey:
         output_dir.mkdir()
         other = output_dir / "other_model.onnx"
         other.write_text("other-model")
+        TestBuildOnnxReuse._save_input(fake_onnx)
 
         build_onnx_model(
             fake_onnx,

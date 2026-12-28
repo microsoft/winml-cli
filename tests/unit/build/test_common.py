@@ -178,6 +178,75 @@ def test_provider_outputs_preserve_weights_before_cleanup(
     assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
 
 
+def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    _save_graph(source)
+    output = tmp_path / "output"
+    output.mkdir()
+    dependency = output / ".winml-rebuild.lock"
+    _save_graph(output / "neighbor.onnx", dependency.name)
+    before = dependency.read_bytes()
+    with pytest.raises(ValueError, match="lock conflicts"):
+        build_onnx_model(source, config=_config(), output_dir=output)
+    assert dependency.read_bytes() == before
+
+
+@pytest.mark.parametrize("use_skipped_input", [False, True])
+def test_first_build_can_retry_without_deleting_skipped_graphs(
+    tmp_path: Path, use_skipped_input: bool
+) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    output = tmp_path / "output"
+    output.mkdir()
+    _save_graph(output / "optimized.onnx")
+    skipped = output / "quantized.onnx"
+    _save_graph(skipped, "quantized.onnx.data")
+    original = {p: p.read_bytes() for p in output.glob("quantized.onnx*")}
+    config = _config()
+    config.compile = None
+    result = build_onnx_model(
+        skipped if use_skipped_input else source,
+        config=config,
+        output_dir=output,
+        skip_optimize=True,
+    )
+    assert result.final_onnx_path.is_file()
+    assert {p: p.read_bytes() for p in original} == original
+
+
+def test_staged_rebuild_rechecks_disappearing_neighbors(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _rebuild_dependencies
+
+    source = tmp_path / "source.onnx"
+    _save_graph(source)
+    neighbor = tmp_path / "neighbor.onnx"
+    _save_graph(neighbor, _PROVIDER_FILES[0])
+    shared = tmp_path / _PROVIDER_FILES[0]
+    original = shared.read_bytes()
+    scans = 0
+
+    def scan(path: Path) -> tuple[set[str], set[str]]:
+        nonlocal scans
+        if path == neighbor:
+            scans += 1
+            if scans == 1:
+                raise FileNotFoundError(path)
+        return _rebuild_dependencies(path)
+
+    with (
+        patch("winml.modelkit.build.common._rebuild_dependencies", side_effect=scan),
+        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
+        pytest.raises(ValueError, match="protected file"),
+    ):
+        build_onnx_model(
+            source, config=_config(), output_dir=tmp_path, rebuild=True, skip_optimize=True
+        )
+    assert scans == 2
+    assert shared.read_bytes() == original
+    assert not (tmp_path / "model.onnx").exists()
+
+
 def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source, "original.weights")
@@ -241,7 +310,10 @@ def test_repeated_builds_keep_compiler_intermediates_private(tmp_path: Path) -> 
     assert all((out / name).is_file() for name in _PROVIDER_FILES)
 
 
-def test_rebuild_rechecks_other_cache_keys_under_publication_lock(tmp_path: Path) -> None:
+@pytest.mark.parametrize("other_rebuild", [False, True])
+def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
+    tmp_path: Path, other_rebuild: bool
+) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source)
     out = tmp_path / "out"
@@ -266,7 +338,7 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(tmp_path: Path
                     output_dir=out,
                     cache_key="second",
                     skip_optimize=True,
-                    rebuild=True,
+                    rebuild=other_rebuild,
                 )
         return FileLock(path)
 
@@ -284,7 +356,7 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(tmp_path: Path
             rebuild=True,
         )
 
-    assert len(locks) == 2 and locks[0] == locks[1]
+    assert len(locks) >= 2 and len(set(locks)) == 1
     assert previous.is_file()
     assert shared.read_bytes() == (out / "second_model.onnx.data").read_bytes()
     assert not (out / "first_model.onnx").exists()
