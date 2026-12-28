@@ -288,11 +288,13 @@ class TestValidation:
     def test_scalar_mask_allows_calibration_fallback_on_first_read(self):
         from datasets import Dataset
 
-        image = _build_fake_ds(n_rows=1)[0]["image"]
+        row = _build_fake_ds(n_rows=1)[0]
+        image = row["image"]
         labels = ClassLabel(names=[image.mode])
+        # Keep an inferable mask so only the scalar override triggers the fallback.
         source = Dataset.from_dict(
-            {"image": [image], "label": [labels.str2int(image.mode)]},
-            features=Features({"image": HFImage(), "label": labels}),
+            {"image": [image], "mask": [row["mask"]], "label": [labels.str2int(image.mode)]},
+            features=Features({"image": HFImage(), "mask": HFImage(), "label": labels}),
         )
         io_config = {
             "input_names": ["image"],
