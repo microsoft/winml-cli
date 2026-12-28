@@ -1669,7 +1669,24 @@ def _run_single_build(
             max_iterations=extra_kwargs.get("hack_max_optim_iterations", 3),
         ) as work:
             publish_dir = resolved_dir if work != resolved_dir else None
-            if source_path is not None:
+            if work == resolved_dir:
+                # The workspace selected a cache hit. A concurrent swap must
+                # never turn this read into a build in the live directory.
+                if source_path is not None and not source_path.is_file():
+                    raise FileNotFoundError(f"ONNX file not found: {source_path}")
+                try:
+                    config.validate()
+                except ValueError as e:
+                    raise ValueError(f"Config validation failed: {e}") from e
+                if not final_path.is_file():
+                    raise FileNotFoundError(
+                        f"Cached artifact unavailable: {final_path}. Retry the build."
+                    )
+                _print_reused(final_path)
+                if converter is None:
+                    return
+                stage_timings = None
+            elif source_path is not None:
                 stage_timings = _build_onnx_pipeline(
                     config=config,
                     onnx_path=(

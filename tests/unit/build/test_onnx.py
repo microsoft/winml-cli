@@ -148,10 +148,6 @@ def mock_onnx_pipeline():
             return_value=False,
         ) as m_has_qdq,
         patch(
-            "winml.modelkit.build.onnx.copy_onnx_model",
-            side_effect=lambda src, dst: Path(dst).write_text("mock"),
-        ) as m_copy,
-        patch(
             "winml.modelkit.build.common.copy_onnx_model",
             side_effect=lambda src, dst: Path(dst).write_text("mock"),
         ) as m_copy_common,
@@ -162,7 +158,6 @@ def mock_onnx_pipeline():
             "quantize": m_quantize,
             "compile": m_compile,
             "is_quantized_onnx": m_has_qdq,
-            "copy": m_copy,
             "copy_common": m_copy_common,
             "quant_result": quant_result,
             "compile_result": compile_result,
@@ -526,7 +521,7 @@ class TestBuildOnnxReuse:
         self._save_input(previous)
         with pytest.raises(ValueError, match="Input weights"):
             build_onnx_model(source, config=sample_onnx_config, output_dir=output, rebuild=True)
-        mock_onnx_pipeline["copy"].assert_not_called()
+        mock_onnx_pipeline["copy_common"].assert_not_called()
         assert weights.read_bytes() == original
         assert previous.is_file()
 
@@ -1255,11 +1250,15 @@ class TestOnnxAnalyzeJsonOutput:
         self, tmp_path: Path, fake_onnx: Path, sample_onnx_config_minimal, mock_onnx_pipeline
     ) -> None:
         """analyze_onnx is called with output_path = output_dir/analyze_result.json."""
+        mock_onnx_pipeline["analyze"].side_effect = _create_file_side_effect(
+            "output_path", _default_analyze_result()
+        )
         output_dir = tmp_path / "output"
         build_onnx_model(fake_onnx, config=sample_onnx_config_minimal, output_dir=output_dir)
 
         for call in mock_onnx_pipeline["analyze"].call_args_list:
-            assert call.kwargs["output_path"] == output_dir / "analyze_result.json"
+            assert call.kwargs["output_path"].name == "analyze_result.json"
+        assert (output_dir / "analyze_result.json").is_file()
 
     def test_no_output_path_for_prequantized(
         self, tmp_path: Path, fake_onnx: Path, sample_onnx_config, mock_onnx_pipeline
@@ -1352,3 +1351,35 @@ class TestBuildOnnxCacheKey:
             rebuild=True,
         )
         assert other.exists(), "unrelated artifacts should not be removed"
+
+
+def test_rebuild_protects_new_input_weights_after_preflight(tmp_path, sample_onnx_config_minimal):
+    from winml.modelkit.build.common import _stage_input
+
+    source = tmp_path / "source.onnx"
+    replacement = tmp_path / "replacement.onnx"
+    output = tmp_path / "out"
+    output.mkdir()
+    weights = output / "winml_build_config.json"
+    TestBuildOnnxReuse._save_input(source)
+    TestBuildOnnxReuse._save_input(replacement, weights.relative_to(tmp_path).as_posix())
+    expected = replacement.read_bytes(), weights.read_bytes()
+
+    def replace_before_snapshot(*args, **kwargs):
+        replacement.replace(source)
+        return _stage_input(*args, **kwargs)
+
+    with (
+        patch("winml.modelkit.build.common._stage_input", side_effect=replace_before_snapshot),
+        pytest.raises(ValueError),
+    ):
+        build_onnx_model(
+            source,
+            config=sample_onnx_config_minimal,
+            output_dir=output,
+            rebuild=True,
+            skip_optimize=True,
+        )
+
+    assert (source.read_bytes(), weights.read_bytes()) == expected
+    assert not (output / "model.onnx").exists()

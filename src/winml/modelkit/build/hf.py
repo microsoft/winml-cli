@@ -197,7 +197,11 @@ def build_hf_model(
         max_iterations=hack_max_optim_iterations,
         skip_build=skip_build,
     ) as staging:
-        if staging == output_dir and final_path.exists() and not rebuild:
+        if staging == output_dir:
+            if not final_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached model changed during reuse: {final_path}. Retry the build."
+                )
             return BuildResult(
                 output_dir=output_dir,
                 final_onnx_path=final_path,

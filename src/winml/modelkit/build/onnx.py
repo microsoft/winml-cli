@@ -19,7 +19,6 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
 from .common import _build_workspace, run_build_stages
 from .hf import BuildResult
@@ -126,7 +125,11 @@ def build_onnx_model(
         skip_optimize=skip_optimize or config.skip_optimize,
         max_iterations=hack_max_optim_iterations,
     ) as staging:
-        if staging == output_dir and final_path.exists() and not rebuild:
+        if staging == output_dir:
+            if not final_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached model changed during reuse: {final_path}. Retry the build."
+                )
             return BuildResult(
                 output_dir=output_dir,
                 final_onnx_path=final_path,
@@ -135,7 +138,7 @@ def build_onnx_model(
                 elapsed=time.monotonic() - start_time,
             )
         result = _run_onnx_build(
-            onnx_path if staging == output_dir else staging.parent / "input" / onnx_path.name,
+            staging.parent / "input" / onnx_path.name,
             original_input=onnx_path,
             config=config,
             output_dir=staging,
@@ -185,19 +188,12 @@ def _run_onnx_build(
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
-    current_path = onnx_path
-    if not cache_key and onnx_path == original_input:
-        current_path = output_dir / onnx_path.name
-        if current_path.resolve() != onnx_path.resolve():
-            copy_onnx_model(onnx_path, current_path)
-
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
     # Shared with build_hf_model via ``common.run_build_stages``.
     # =========================================================================
     stages = run_build_stages(
-        current_path=current_path,
+        current_path=onnx_path,
         optimized_path=optimized_path,
         quantized_path=quantized_path,
         compiled_path=compiled_path,

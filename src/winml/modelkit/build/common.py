@@ -50,7 +50,7 @@ def _publication_lock(path: Path) -> Iterator[None]:
     try:
         lock.acquire(timeout=0)
     except Timeout:
-        logger.info("Waiting for the active build in %s to finish", path.parent)
+        logger.warning("Waiting for the active build in %s to finish", path.parent)
         lock.acquire()
     try:
         yield
@@ -233,7 +233,6 @@ def _build_workspace(
     if lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_nlink > 1)):
         raise ValueError(f"Cannot use a linked or non-file publication lock: {lock}")
     protected: set[Path] = set()
-    contexts: set[str] = set()
     if source is not None:
         resolved = source.resolve()
         if rebuild and any(resolved == stage.resolve() for stage in stages):
@@ -248,7 +247,7 @@ def _build_workspace(
 
     if lock.resolve() in protected:
         raise ValueError(f"Publication lock conflicts with input: {lock}")
-    if not rebuild and (final.exists() or (not compiling and not contexts)):
+    if not rebuild and final.exists():
         if lock.exists():
             siblings = _surviving_dependencies(output_dir, set(), preflight=True)
             if any(lock.resolve() in retained for retained in siblings.values()):
@@ -264,10 +263,6 @@ def _build_workspace(
                             raise ValueError(f"Cannot overwrite a linked build destination: {path}")
                         if path.resolve() in protected:
                             raise ValueError(f"Conversion would overwrite a protected file: {path}")
-                yield output_dir
-                return
-            # Only simple first builds can write directly into an empty directory.
-            if not compiling and not contexts and not any(p != lock for p in output_dir.iterdir()):
                 yield output_dir
                 return
 
@@ -311,6 +306,8 @@ def _build_workspace(
         if lock.resolve() in retained:
             raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
         if graph in excluded:
+            if not rebuild:
+                raise ValueError(f"First build would overwrite an unrelated graph: {graph}")
             continue
         if retained & writes:
             raise ValueError(
@@ -350,8 +347,7 @@ class _StagedRebuild:
     skip: set[Path]
     lock: Path | None = None
     source: Path | None = None
-    # On a first attempt, replace only the newly produced stages. A concurrent
-    # writer may have completed the same build while we were running.
+    # A first build cannot claim a pre-existing stage by its name alone.
     new_final: Path | None = None
 
     def _check_target(self, target: Path) -> None:
@@ -372,7 +368,7 @@ class _StagedRebuild:
             if not target.is_file() or target.stat().st_nlink > 1:
                 raise ValueError(f"Cannot replace a linked or non-file destination: {target}")
             if target.suffix.lower() == ".onnx" and (
-                target == self.new_final or target not in self.stale
+                self.new_final is not None or target not in self.stale
             ):
                 raise ValueError(f"Rebuild would overwrite an unrelated graph: {target}")
 
@@ -444,6 +440,11 @@ class _StagedRebuild:
                     self.skip.update(
                         _stage_input(self.source, stage, self.output_dir, reserved or self.stale)
                     )
+                    # A retry may have accepted a newer source than preflight saw.
+                    snapshot = stage.parent / "input" / self.source.name
+                    weights, contexts = _rebuild_dependencies(snapshot)
+                    parent = Path(os.path.abspath(self.source)).parent  # noqa: PTH100
+                    self.protected.update((parent / name).resolve() for name in weights | contexts)
             yield stage
 
             files = self._artifacts(stage)

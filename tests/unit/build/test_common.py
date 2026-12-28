@@ -179,32 +179,46 @@ def test_provider_outputs_preserve_weights_before_cleanup(
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_direct_writer_holds_lock_until_exit(tmp_path: Path, failure: bool) -> None:
-    from filelock import Timeout
-
+def test_first_build_only_publishes_complete_stages(tmp_path: Path, failure: bool) -> None:
     from winml.modelkit.build.common import _build_workspace
 
     config = _config()
     config.compile = None
-    lock = FileLock(tmp_path / ".winml-rebuild.lock")
+    final = tmp_path / "model.onnx"
 
     def write() -> None:
         with _build_workspace(
             tmp_path, prefix="", stage_prefix="", config=config, rebuild=False
         ) as work:
-            assert work == tmp_path
-            with pytest.raises(Timeout), lock.acquire(timeout=0):
-                pytest.fail("competing writer entered a direct build")
+            assert work != tmp_path
+            _save_graph(work / final.name)
+            assert not final.exists()
             if failure:
                 raise RuntimeError("stage failed")
 
     if failure:
         with pytest.raises(RuntimeError, match="stage failed"):
             write()
+        assert not final.exists()
     else:
         write()
-    with lock.acquire(timeout=0):
-        assert lock.is_locked
+        assert final.is_file()
+
+
+def test_first_build_rejects_an_existing_unowned_stage(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    output = tmp_path / "out"
+    output.mkdir()
+    neighbor = output / "optimized.onnx"
+    _save_graph(neighbor, "unrelated.bin")
+    before = neighbor.read_bytes()
+    config = _config()
+    config.compile = None
+    with pytest.raises(ValueError, match="unrelated graph"):
+        build_onnx_model(source, config=config, output_dir=output, skip_optimize=True)
+    assert neighbor.read_bytes() == before
+    assert not (output / "model.onnx").exists()
 
 
 def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
@@ -221,14 +235,11 @@ def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("use_skipped_input", [False, True])
-def test_first_build_can_retry_without_deleting_skipped_graphs(
-    tmp_path: Path, use_skipped_input: bool
-) -> None:
+def test_first_build_preserves_skipped_graphs(tmp_path: Path, use_skipped_input: bool) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source)
     output = tmp_path / "output"
     output.mkdir()
-    _save_graph(output / "optimized.onnx")
     skipped = output / "quantized.onnx"
     _save_graph(skipped, "quantized.onnx.data")
     original = {p: p.read_bytes() for p in output.glob("quantized.onnx*")}

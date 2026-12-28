@@ -30,12 +30,14 @@ def test_cli_convert_stage(tmp_path, is_onnx, reused, convert_enabled):
     from winml.modelkit.export import WinMLExportConfig
     from winml.modelkit.export.cgc import CGCExporter, CGCOptions
 
-    config = WinMLBuildConfig()
+    config = WinMLBuildConfig.from_dict(
+        TestBuildPipelineStageControls._config("onnx" if is_onnx else "hf", "static")
+    )
     if convert_enabled:
         config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
     config = WinMLBuildConfig.from_dict(config.to_dict())
     compile_config = config.compile
-    timings = None if reused else [("Optimize", 0.0)]
+    timings = [("Optimize", 0.0)]
     if is_onnx:
         TestBuildPipelineStageControls._write_model(tmp_path / "source.onnx", "raw")
     if reused:
@@ -58,17 +60,20 @@ def test_cli_convert_stage(tmp_path, is_onnx, reused, convert_enabled):
             extra_kwargs={},
         )
     selected, unused = (onnx, hf) if is_onnx else (hf, onnx)
-    selected.assert_called_once()
+    if reused:
+        selected.assert_not_called()
+    else:
+        selected.assert_called_once()
+        assert selected.call_args.kwargs["output_dir"] != tmp_path
     unused.assert_not_called()
     assert config.compile is compile_config
     if convert_enabled:
         convert.assert_called_once()
-        workspace = selected.call_args.kwargs["output_dir"]
+        workspace = tmp_path if reused else selected.call_args.kwargs["output_dir"]
         destination = convert.call_args.kwargs["output_path"]
         assert convert.call_args.kwargs["model"] == workspace / "model.onnx"
         assert destination.name == "model.mlir"
         if reused:
-            assert workspace == tmp_path
             assert destination.parent != workspace
         else:
             assert destination.parent == workspace
@@ -2203,27 +2208,60 @@ class TestBuildPipelineStageControls:
         convert.assert_not_called()
         assert target.read_bytes() == before
 
-    def test_reuse_without_conversion_never_takes_a_writer_lock(self, tmp_path):
+    @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
+    @pytest.mark.parametrize("disappears", [False, True])
+    def test_reuse_without_conversion_stays_read_only(self, tmp_path, input_kind, disappears):
+        from contextlib import contextmanager, nullcontext
+
+        from winml.modelkit.build.common import _build_workspace
         from winml.modelkit.commands.build import _run_single_build
         from winml.modelkit.config import WinMLBuildConfig
 
         source = tmp_path / "source.onnx"
-        self._write_model(source, "raw")
-        self._write_model(tmp_path / "model.onnx", "raw")
-        config = WinMLBuildConfig.from_dict({"export": None})
-        with patch("winml.modelkit.build.common.FileLock", side_effect=AssertionError):
+        if input_kind == "onnx":
+            self._write_model(source, "raw")
+        key = "cached" if input_kind == "hf" else None
+        cached = tmp_path / (f"{key}_model.onnx" if key else "model.onnx")
+        self._write_model(cached, "raw")
+        config = WinMLBuildConfig.from_dict(self._config(input_kind, "static"))
+
+        @contextmanager
+        def cache_hit(*args, **kwargs):
+            with _build_workspace(*args, **kwargs) as work:
+                assert work == tmp_path
+                if disappears:
+                    cached.replace(tmp_path / "backup.onnx")
+                yield work
+
+        with (
+            patch("winml.modelkit.build.common._build_workspace", cache_hit),
+            patch("winml.modelkit.build.common.FileLock", side_effect=AssertionError),
+            patch("winml.modelkit.commands.build._build_hf_pipeline", side_effect=AssertionError),
+            patch("winml.modelkit.commands.build._build_onnx_pipeline", side_effect=AssertionError),
+            patch.object(config, "validate", wraps=config.validate) as validate,
+            patch("winml.modelkit.commands.build._print_reused") as report,
+            pytest.raises(FileNotFoundError, match="Retry the build")
+            if disappears
+            else nullcontext(),
+        ):
             _run_single_build(
                 config=config,
                 config_file=None,
-                model_id=str(source),
-                is_onnx=True,
+                model_id=str(source) if input_kind == "onnx" else "test-model",
+                is_onnx=input_kind == "onnx",
                 resolved_dir=tmp_path,
                 rebuild=False,
-                cache_key=None,
+                cache_key=key,
                 ep=None,
                 device=None,
                 extra_kwargs={},
             )
+        validate.assert_called_once()
+        if disappears:
+            report.assert_not_called()
+            assert not cached.exists()
+        else:
+            report.assert_called_once_with(cached)
 
     @pytest.mark.parametrize("fail_publish", [False, True])
     def test_cached_conversion_publishes_only_converted_files(
