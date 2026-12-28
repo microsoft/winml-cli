@@ -115,6 +115,7 @@ register_specialization(
 
 
 __all__ = [
+    "ARCHITECTURE_LOADER_DEFAULTS",
     "EMOTION_REGRESSION_MODEL_TYPE",
     "MODEL_CLASS_MAPPING",
     "EmotionModel",
