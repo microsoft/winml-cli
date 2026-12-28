@@ -83,6 +83,7 @@ def build_onnx_model(
     }
 
     onnx_path = Path(onnx_path)
+    original_input: Path | None = kwargs.pop("_original_input", None)
     output_dir = Path(output_dir)
 
     # =========================================================================
@@ -146,7 +147,8 @@ def build_onnx_model(
         if plan is not None:
             with plan.stage() as staging:
                 result = build_onnx_model(
-                    onnx_path,
+                    onnx_path=staging.parent / "input" / onnx_path.name,
+                    _original_input=onnx_path,
                     config=config,
                     output_dir=staging,
                     rebuild=False,
@@ -161,10 +163,12 @@ def build_onnx_model(
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Copy input ONNX to output dir as starting point
-    current_path = output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
+    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
+    current_path = onnx_path
+    if not rebuild and original_input is None:
+        current_path = output_dir / onnx_path.name
+        if current_path.resolve() != onnx_path.resolve():
+            copy_onnx_model(onnx_path, current_path)
 
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
@@ -226,7 +230,7 @@ def build_onnx_model(
 
     manifest = WinMLManifest(
         source="onnx",
-        input_onnx=str(onnx_path),
+        input_onnx=str(original_input or onnx_path),
         timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         elapsed_seconds=round(elapsed, 3),
         final_artifact=final_path.name,

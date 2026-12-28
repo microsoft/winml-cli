@@ -241,9 +241,12 @@ the same model pattern more than once.
   weights and external context binaries referenced by other models, including
   shared files from skipped stages. A conflicting write stops the rebuild
   before it removes the previous stages.
+- Rebuilds use the current input or a private snapshot. A copy left by an
+  earlier build is not refreshed or used as the new input.
 - When compilation is enabled, the build first writes to a temporary directory.
-  It checks the actual provider-generated filenames before publishing the bundle.
-  Rebuilding in a shared directory therefore needs space for both versions.
+  It checks the actual provider-generated filenames and rescans neighboring
+  models under a shared publication lock before replacing the bundle. Private
+  compiler graphs are not published. Allow space for both versions.
 
 ---
 

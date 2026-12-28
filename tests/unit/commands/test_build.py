@@ -1932,7 +1932,7 @@ class TestBuildPipelineStageControls:
             patch("winml.modelkit.build.common.analyze_onnx", return_value=analysis) as analyze,
             patch("winml.modelkit.quant.quantize_onnx", side_effect=convert_payload) as quantize,
             patch("winml.modelkit.compiler.compile_onnx", side_effect=convert_payload) as compile_,
-            patch("winml.modelkit.utils.console.StageLive"),
+            patch("winml.modelkit.utils.console.StageLive") as live,
             patch(
                 "winml.modelkit.session.resolve_device",
                 return_value=EPDeviceTarget(ep="CPUExecutionProvider", device="cpu"),
@@ -1945,6 +1945,7 @@ class TestBuildPipelineStageControls:
                 "analyze": analyze,
                 "quantize": quantize,
                 "compile": compile_,
+                "progress": live.return_value.__enter__.return_value,
             }
 
     def _invoke_pipeline(
@@ -2148,6 +2149,28 @@ class TestBuildPipelineStageControls:
         convert.assert_not_called()
         assert target.read_bytes() == original
         assert previous.is_file()
+
+    @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
+    def test_staged_rebuild_reports_published_artifacts(self, tmp_path, payloads, input_kind):
+        output = self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
+        published = {
+            path: path.stat().st_size
+            for path in output.glob("*.onnx")
+            if path.name not in {"input.onnx", "model.onnx"}
+        }
+        reported = {
+            Path(call.args[0]): call.args[1]
+            for call in payloads["progress"].artifact.call_args_list
+        }
+        assert published
+        assert reported == published
+
+    @pytest.mark.parametrize("flags", [("--rebuild",), ("--rebuild", "--no-compile"), ()])
+    def test_only_first_build_copies_onnx_input(self, tmp_path, payloads, flags):
+        output = self._invoke_pipeline(tmp_path, payloads, "onnx", "fp16", flags)
+        source = tmp_path / "input.onnx"
+        assert (output / source.name).exists() == ("--rebuild" not in flags)
+        assert (output / "model.onnx").read_bytes() == source.read_bytes()
 
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
     def test_rebuild_keeps_other_models_in_output_directory(self, tmp_path, payloads, input_kind):

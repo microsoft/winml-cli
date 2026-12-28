@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 import pytest
+from filelock import FileLock
 
 from winml.modelkit.build import build_onnx_model
 from winml.modelkit.build.common import run_optimize_analyze_loop
@@ -205,7 +206,91 @@ def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path
     assert not (tmp_path / "nested" / "provider.lock").exists()
 
 
-@pytest.mark.parametrize("conflict", ["directory", "graph", "hardlink", "linked_parent"])
+def test_repeated_builds_keep_compiler_intermediates_private(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    neighbor = out / "private.onnx"
+    _save_graph(neighbor, "other.weights")
+    original = neighbor.read_bytes()
+
+    def compile_with_intermediates(
+        *, model_path: Path, output_path: Path, **kwargs: object
+    ) -> CompileResult:
+        for suffix in ("_ctx", "_ep_opt"):
+            intermediate = model_path.with_stem(model_path.stem + suffix)
+            _save_graph(intermediate, intermediate.name + ".data")
+            intermediate.with_suffix(".onnx.meta.json").touch()
+        _save_graph(model_path.parent / neighbor.name, "scratch/weights.bin")
+        result = _compile_bundle(model_path=model_path, output_path=output_path)
+        _save_graph(output_path, "weights.lock")
+        return result
+
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=compile_with_intermediates):
+        for _ in range(2):
+            build_onnx_model(
+                source, config=_config(), output_dir=out, skip_optimize=True, rebuild=True
+            )
+
+    assert neighbor.read_bytes() == original
+    assert not (out / "scratch" / "weights.bin").exists()
+    for suffix in ("_ctx", "_ep_opt"):
+        assert not list(out.glob(f"optimized{suffix}.onnx*"))
+    assert (out / "weights.lock").read_bytes() == (out / "model.onnx.data").read_bytes()
+    assert all((out / name).is_file() for name in _PROVIDER_FILES)
+
+
+def test_rebuild_rechecks_other_cache_keys_under_publication_lock(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    out = tmp_path / "out"
+    out.mkdir()
+    previous = out / "first_quantized.onnx"
+    _save_graph(previous)
+    shared = out / _PROVIDER_FILES[0]
+    locks: list[Path] = []
+
+    def competing_compile(*, output_path: Path, **kwargs: object) -> CompileResult:
+        _save_graph(output_path, _PROVIDER_FILES[0])
+        return CompileResult(success=True, output_path=output_path)
+
+    def publication_lock(path: Path) -> FileLock:
+        # Complete a different build after preflight but before acquiring the lock.
+        locks.append(path)
+        if len(locks) == 1:
+            with patch("winml.modelkit.build.common.compile_onnx", side_effect=competing_compile):
+                build_onnx_model(
+                    source,
+                    config=_config(),
+                    output_dir=out,
+                    cache_key="second",
+                    skip_optimize=True,
+                    rebuild=True,
+                )
+        return FileLock(path)
+
+    with (
+        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
+        patch("winml.modelkit.build.common.FileLock", side_effect=publication_lock),
+        pytest.raises(ValueError),
+    ):
+        build_onnx_model(
+            source,
+            config=_config(),
+            output_dir=out,
+            cache_key="first",
+            skip_optimize=True,
+            rebuild=True,
+        )
+
+    assert len(locks) == 2 and locks[0] == locks[1]
+    assert previous.is_file()
+    assert shared.read_bytes() == (out / "second_model.onnx.data").read_bytes()
+    assert not (out / "first_model.onnx").exists()
+
+
+@pytest.mark.parametrize("conflict", ["directory", "hardlink", "linked_parent"])
 def test_staged_rebuild_rejects_unsafe_destinations(tmp_path: Path, conflict: str) -> None:
     from winml.modelkit.build.common import _StagedRebuild
 
@@ -215,11 +300,9 @@ def test_staged_rebuild_rejects_unsafe_destinations(tmp_path: Path, conflict: st
     _save_graph(source)
     previous = out / "optimized.onnx"
     _save_graph(previous)
-    target = out / ("other.onnx" if conflict == "graph" else "provider.bin")
+    target = out / "provider.bin"
     if conflict == "directory":
         target.mkdir()
-    elif conflict == "graph":
-        _save_graph(target)
     elif conflict == "hardlink":
         target.hardlink_to(source)
     else:

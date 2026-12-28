@@ -11,10 +11,10 @@ Provides the optimize-analyze loop and the stage runner
 
 from __future__ import annotations
 
-import filecmp
 import json
 import logging
 import os
+import shutil
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
@@ -41,53 +41,78 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _rebuild_dependencies(path: Path) -> tuple[set[str], bool]:
+def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
     """Collect weight and context files without changing tensor-copy semantics."""
-    dependencies: set[str] = set()
-    has_weights = False
+    weights: set[str] = set()
+    contexts: set[str] = set()
     pending: list[Message] = [load_onnx(path, load_weights=False, validate=False)]
     while pending:
         item = pending.pop()
         if isinstance(item, TensorProto):
             if external_data_helper.uses_external_data(item):
-                dependencies.add(external_data_helper.ExternalDataInfo(item).location)
-                has_weights = True
+                weights.add(external_data_helper.ExternalDataInfo(item).location)
             continue
         if isinstance(item, NodeProto):
             attrs = {attr.name: attr for attr in item.attribute}
             ref = attrs.get("ep_cache_context")
             mode = attrs.get("embed_mode")
             if ref is not None and ref.s and mode is not None and mode.i == 0:
-                dependencies.add(ref.s.decode("utf-8"))
+                contexts.add(ref.s.decode("utf-8"))
         # Include sparse values and indices, subgraphs, attributes and local functions.
         for descriptor, value in item.ListFields():
             if descriptor.message_type is not None:
                 pending.extend(value if descriptor.is_repeated else (value,))
-    return dependencies, has_weights
+    return weights, contexts
 
 
-def _check_staged_copy(source: Path, copied: Path, has_weights: bool) -> None:
-    """Only reuse a prior staged input that still matches the requested source."""
-    data = copied.with_name(copied.name + ".data")
-    if not copied.exists():
-        if has_weights and data.exists():
-            raise ValueError(f"Rebuild would overwrite a different input sidecar: {data}")
-        return
-    if not has_weights and filecmp.cmp(source, copied, shallow=False):
-        return
-    if has_weights:
-        # The copy helper can rename or consolidate external files. Compare the
-        # actual staged representation, including weights, before accepting it.
-        with tempfile.TemporaryDirectory(dir=copied.parent) as tmp:
-            expected = Path(tmp) / copied.name
-            copy_onnx_model(source, expected)
-            if (
-                data.is_file()
-                and filecmp.cmp(expected, copied, shallow=False)
-                and filecmp.cmp(expected.parent / data.name, data, shallow=False)
-            ):
-                return
-    raise ValueError(f"Rebuild would overwrite a different input copy: {copied}")
+def _stage_input(source: Path, stage: Path, output_dir: Path) -> set[Path]:
+    """Copy the graph and its loader-visible dependencies without consolidating weights."""
+    inputs = stage.parent / "input"
+    inputs.mkdir()
+    shutil.copyfile(source, inputs / source.name)
+    base = Path(os.path.abspath(source)).parent  # noqa: PTH100
+    weights, contexts = _rebuild_dependencies(source)
+    in_place: set[Path] = set()
+    for name in weights | contexts:
+        relative = Path(name)
+        if relative.anchor or ".." in relative.parts or relative == Path(source.name):
+            raise ValueError(f"Invalid staged input dependency: {name}")
+        target = inputs / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(base / relative, target)
+        # The optimized graph can still reference the original context binary.
+        if name in contexts:
+            destination = output_dir / relative
+            if destination.exists():
+                if not destination.samefile(base / relative):
+                    raise ValueError(f"Rebuild would replace a different context: {destination}")
+                in_place.add(relative)
+            sibling = stage / relative
+            sibling.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(target, sibling)
+    return in_place
+
+
+def _surviving_dependencies(output_dir: Path, excluded: set[Path]) -> dict[Path, set[Path]]:
+    """Protect surviving graphs, including nested aliases, relative to their own directory."""
+    dependencies: dict[Path, set[Path]] = {}
+    for root, dirs, files in output_dir.walk():
+        dirs[:] = [d for d in dirs if not d.startswith(".winml-rebuild-")]
+        for name in files:
+            graph = root / name
+            if graph.suffix.lower() != ".onnx" or graph in excluded or not graph.is_file():
+                continue
+            resolved = graph.resolve()
+            retained = {resolved}
+            try:
+                weights, contexts = _rebuild_dependencies(graph)
+            except (DecodeError, ValueError):
+                pass  # A malformed sibling may still alias a stage path.
+            else:
+                for parent in {graph.parent, resolved.parent}:
+                    retained.update((parent / loc).resolve() for loc in weights | contexts)
+            dependencies[graph] = retained
+    return dependencies
 
 
 def _clean_rebuild_outputs(
@@ -120,23 +145,20 @@ def _clean_rebuild_outputs(
 
     sidecars = {stage: stage.with_suffix(".onnx.data") for stage in stages}
     cleanup = stages.copy()
-    copied = None
-    copy_targets: tuple[Path, ...] = ()
     if source is not None:
         cleanup.update(sidecars.values())
-        copied = output_dir / source.name
-        if copied.resolve() != source.resolve():
-            copy_targets = (copied, copied.with_name(f"{copied.name}.data"))
 
     compiling = not skip_build and config.compile is not None
-    candidates = (*stages, *sidecars.values(), *metadata, *copy_targets, analyze_result_path)
-    if not compiling and not any(
-        p is not None and p.exists(follow_symlinks=False) for p in candidates
+    private_input = source is not None and (source.is_symlink() or ".." in source.parts)
+    candidates = (*stages, *sidecars.values(), *metadata, analyze_result_path)
+    if (
+        not compiling
+        and not private_input
+        and not any(p is not None and p.exists(follow_symlinks=False) for p in candidates)
     ):
         return None
 
     protected: set[Path] = set()
-    skip: set[Path] = set()
     if source is not None:
         resolved = source.resolve()
         if any(resolved == stage.resolve() for stage in stages):
@@ -146,13 +168,8 @@ def _clean_rebuild_outputs(
         # through the supplied path. A symlink can make those directories differ.
         lexical_parent = Path(os.path.abspath(source)).parent  # noqa: PTH100
         roots = {source.parent, resolved.parent, lexical_parent}
-        if not copy_targets:
-            roots.add(output_dir)
-            skip.update((Path(source.name), Path(source.name + ".data")))
-        locations, has_weights = _rebuild_dependencies(source)
-        if not has_weights:
-            copy_targets = copy_targets[:1]
-        protected.update((root / name).resolve() for root in roots for name in locations)
+        weights, contexts = _rebuild_dependencies(source)
+        protected.update((root / name).resolve() for root in roots for name in weights | contexts)
 
     active = stages.copy()
     prequantized = source is not None and is_quantized_onnx(source)
@@ -160,11 +177,16 @@ def _clean_rebuild_outputs(
         active.remove(optimized)
     if skip_build or config.quant is None or prequantized:
         active.remove(quantized)
-    lock = compiled.with_name(f"{compiled.name}.publish.lock")
+    lock = output_dir / ".winml-rebuild.lock"
+    if compiling or private_input:
+        metadata += (lock,)
     if not compiling:
         active.remove(compiled)
     else:
-        metadata += (output_dir / "compile.log", lock)
+        metadata += (
+            output_dir / "compile.log",
+            compiled.with_name(f"{compiled.name}.publish.lock"),
+        )
         if config.compile is not None and not config.compile.ep_config.embed_context:
             metadata += (compiled.with_suffix(".bin"),)
     if (
@@ -178,39 +200,28 @@ def _clean_rebuild_outputs(
         metadata += (analyze_result_path,)
 
     active_sidecars = {sidecars[stage] for stage in active}
-    writes = {path.resolve() for path in (*active, *active_sidecars, *metadata, *copy_targets)}
+    writes = {path.resolve() for path in (*active, *active_sidecars, *metadata)}
     if source is not None and source.resolve() in writes:
         raise ValueError("Input model would be overwritten. Choose another output directory.")
     if protected & writes:
         raise ValueError("Input weights would be overwritten. Choose another output directory.")
-    for target in (*metadata, *copy_targets, *(active_sidecars - cleanup)):
+    for target in (*metadata, *(active_sidecars - cleanup)):
         if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
             raise ValueError(f"Cannot overwrite a linked build destination: {target}")
 
-    # Provider binaries can be published in nested directories.
-    for graph in output_dir.glob("**/*.onnx" if compiling else "*.onnx", case_sensitive=False):
-        if graph in stages or graph == copied or not graph.is_file():
-            continue
-        try:
-            locations, _ = _rebuild_dependencies(graph)
-        except (DecodeError, ValueError):
-            continue  # Unrelated, incomplete ONNX files are left alone.
-        roots = {graph.parent, graph.resolve().parent}
-        retained = {(root / name).resolve() for root in roots for name in locations}
-        retained.add(graph.resolve())
+    for graph, retained in _surviving_dependencies(output_dir, stages).items():
         if retained & writes:
             raise ValueError(
                 f"Rebuild would overwrite files used by {graph}. Choose another output directory."
             )
         protected.update(retained)
 
-    # An input named model.onnx can share its basename with the previous final
-    # graph, which is expected to differ after optimization or quantization.
-    if source is not None and copy_targets and copied not in stages:
-        _check_staged_copy(source, copy_targets[0], len(copy_targets) > 1)
     stale = {path for path in cleanup if path.resolve() not in protected}
-    if compiling:
-        return _StagedRebuild(output_dir, protected, stale | set(copy_targets), skip, lock)
+    if compiling or private_input:
+        return _StagedRebuild(output_dir, protected, stale, set(), lock, source)
+    for path in stale | set(metadata) | active_sidecars:
+        if path.exists(follow_symlinks=False) and not path.is_file():
+            raise ValueError(f"Build destination is not a regular file: {path}")
     for path in stale:
         path.unlink(missing_ok=True)
     return None
@@ -225,6 +236,7 @@ class _StagedRebuild:
     stale: set[Path]
     skip: set[Path]
     lock: Path | None = None
+    source: Path | None = None
 
     def _check_target(self, target: Path) -> None:
         relative = target.relative_to(self.output_dir)
@@ -259,19 +271,45 @@ class _StagedRebuild:
                     pending.append(path)
                     continue
                 relative = path.relative_to(stage)
-                if relative in self.skip or path.suffix.lower() == ".lock":
+                if relative in self.skip:
                     continue
                 if not path.is_file():
                     raise ValueError(f"Build artifact is not a regular file: {path}")
                 files[self.output_dir / relative] = path
-        return files
+        # Only the declared stage graphs belong to the build. Compiler work
+        # graphs and their private weights would look like neighbors next time.
+        private: set[Path] = set()
+        required: set[Path] = set()
+        for target, path in files.items():
+            if path.name.lower().endswith((".lock", ".onnx.meta.json")):
+                private.add(path.resolve())
+            if path.suffix.lower() != ".onnx":
+                continue
+            if target not in self.stale:
+                private.add(path.resolve())
+                private.add(path.with_name(path.name + ".data").resolve())
+            try:
+                weights, contexts = _rebuild_dependencies(path)
+            except (DecodeError, ValueError):
+                continue
+            if target in self.stale:
+                required.update((path.parent / name).resolve() for name in weights | contexts)
+            else:
+                # Context binaries can also be stable aliases of public generations.
+                private.update((path.parent / name).resolve() for name in weights)
+        private.difference_update(required)
+        return {target: path for target, path in files.items() if path.resolve() not in private}
 
     @contextmanager
     def stage(self) -> Iterator[Path]:
         """Build privately on the destination volume and restore previous files on failure."""
-        with tempfile.TemporaryDirectory(dir=self.output_dir) as temporary:
+        with tempfile.TemporaryDirectory(
+            dir=self.output_dir, prefix=".winml-rebuild-"
+        ) as temporary:
             stage = Path(temporary) / "artifacts"
             stage.mkdir()
+            if self.source is not None:
+                self.skip.update(_stage_input(self.source, stage, self.output_dir))
             yield stage
 
             files = self._artifacts(stage)
@@ -279,11 +317,16 @@ class _StagedRebuild:
             for target in targets:
                 self._check_target(target)
 
-            # The compiler's own lock lives inside the temporary directory.
-            # Serialize the final swap at the original publication path too.
+            # Different cache keys can publish the same provider-selected filename.
             if self.lock is not None:
+                if self.lock in targets:
+                    raise ValueError(f"Build artifact conflicts with publication lock: {self.lock}")
                 self._check_target(self.lock)
             with FileLock(self.lock) if self.lock is not None else nullcontext():
+                # A competing build may have published a graph since preflight.
+                excluded = {p for p in self.stale & targets if p.suffix.lower() == ".onnx"}
+                for dependencies in _surviving_dependencies(self.output_dir, excluded).values():
+                    self.protected.update(dependencies)
                 self._publish(files, targets, Path(temporary))
 
     def _publish(self, files: dict[Path, Path], targets: set[Path], temporary: Path) -> None:
