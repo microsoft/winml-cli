@@ -3355,6 +3355,49 @@ class TestDevicePrecisionCli:
         assert data["quant"]["weight_type"] == "uint8"
         assert data["quant"]["activation_type"] == "uint16"
 
+    @pytest.mark.parametrize("precision", ["int4", "w4a32", pytest.param(None, id="saved-rtn")])
+    def test_module_rtn_summary_matches_saved_precision(self, tmp_path, precision) -> None:
+        from winml.modelkit.config import extract_weight_bits
+
+        submodule = SubmoduleInfo(
+            class_name="Layer",
+            module_path="layer",
+            input_shapes=[[1, 8]],
+            output_shapes=[[1, 8]],
+            input_dtypes=["float32"],
+            output_dtypes=["float32"],
+        )
+        args = ["--module", submodule.class_name]
+        if precision is None:
+            override = WinMLQuantizationConfig(mode="rtn", rtn_bits=8)
+            path = tmp_path / "override.json"
+            path.write_text(json.dumps({"quant": override.to_dict()}), encoding="utf-8")
+            args.extend(["--config", str(path)])
+            expected_bits = override.rtn_bits
+        else:
+            args.extend(["--precision", precision])
+            expected_bits = extract_weight_bits(precision)
+        with (
+            patch(
+                "winml.modelkit.commands.config._resolve_composite_model_components",
+                return_value=None,
+            ),
+            patch(
+                "winml.modelkit.config.build._find_submodules_by_class", return_value=[submodule]
+            ),
+        ):
+            result, output = self._invoke(tmp_path, args)
+
+        assert result.exit_code == 0, result.output
+        [saved] = json.loads(output.read_text(encoding="utf-8"))
+        quant = saved["quant"]
+        assert quant["mode"] == "rtn"
+        assert quant["rtn_bits"] == expected_bits
+        summary = next(line for line in result.output.splitlines() if "Quant:" in line)
+        assert quant["mode"].upper() in summary
+        assert f"weight-only {quant['rtn_bits']}-bit" in summary
+        assert "(weight/activation)" not in summary
+
     def test_device_gpu_precision_fp16(self, tmp_path) -> None:
         """--device gpu --precision fp16 keeps the FP16 conversion policy."""
         self._patches["auto_detect"] = patch(
