@@ -11,6 +11,7 @@ Provides the optimize-analyze loop and the stage runner
 
 from __future__ import annotations
 
+import filecmp
 import json
 import logging
 import os
@@ -65,7 +66,7 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
     return weights, contexts
 
 
-def _stage_input(source: Path, stage: Path, output_dir: Path) -> set[Path]:
+def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path]) -> set[Path]:
     """Copy the graph and its loader-visible dependencies without consolidating weights."""
     inputs = stage.parent / "input"
     inputs.mkdir()
@@ -77,6 +78,11 @@ def _stage_input(source: Path, stage: Path, output_dir: Path) -> set[Path]:
         relative = Path(name)
         if relative.anchor or ".." in relative.parts or relative == Path(source.name):
             raise ValueError(f"Invalid staged input dependency: {name}")
+        if name in contexts and (
+            output_dir / relative in reserved
+            or any(parent in reserved for parent in (output_dir / relative).parents)
+        ):
+            raise ValueError(f"External context conflicts with a build destination: {name}")
         target = inputs / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(base / relative, target)
@@ -84,7 +90,9 @@ def _stage_input(source: Path, stage: Path, output_dir: Path) -> set[Path]:
         if name in contexts:
             destination = output_dir / relative
             if destination.exists():
-                if not destination.samefile(base / relative):
+                if not destination.samefile(base / relative) and not filecmp.cmp(
+                    destination, target, shallow=False
+                ):
                     raise ValueError(f"Rebuild would replace a different context: {destination}")
                 in_place.add(relative)
             sibling = stage / relative
@@ -93,7 +101,9 @@ def _stage_input(source: Path, stage: Path, output_dir: Path) -> set[Path]:
     return in_place
 
 
-def _surviving_dependencies(output_dir: Path, excluded: set[Path]) -> dict[Path, set[Path]]:
+def _surviving_dependencies(
+    output_dir: Path, excluded: set[Path], *, preflight: bool = False
+) -> dict[Path, set[Path]]:
     """Protect surviving graphs, including nested aliases, relative to their own directory."""
     dependencies: dict[Path, set[Path]] = {}
     for root, dirs, files in output_dir.walk():
@@ -106,6 +116,11 @@ def _surviving_dependencies(output_dir: Path, excluded: set[Path]) -> dict[Path,
             retained = {resolved}
             try:
                 weights, contexts = _rebuild_dependencies(graph)
+            except FileNotFoundError:
+                if not preflight:
+                    raise
+                # All staged writes are checked again under the publication lock.
+                continue
             except (DecodeError, ValueError):
                 pass  # A malformed sibling may still alias a stage path.
             else:
@@ -115,29 +130,33 @@ def _surviving_dependencies(output_dir: Path, excluded: set[Path]) -> dict[Path,
     return dependencies
 
 
-def _clean_rebuild_outputs(
+@contextmanager
+def _build_workspace(
     output_dir: Path,
-    optimized: Path,
-    quantized: Path,
-    compiled: Path,
-    final: Path,
     *,
+    prefix: str,
+    stage_prefix: str,
     config: WinMLBuildConfig,
+    rebuild: bool,
     source: Path | None = None,
-    export: Path | None = None,
     metadata: tuple[Path, ...] = (),
-    analyze_result_path: Path | None = None,
     skip_optimize: bool = False,
     max_iterations: int = 3,
     skip_build: bool = False,
-) -> _StagedRebuild | None:
+) -> Iterator[Path]:
     """Check all known writes and keep dependencies of the input and surviving graphs.
 
     Remove stale artifacts only for this build. Compilers can choose additional
     filenames at runtime, so defer all changes until their full bundle is known.
     """
+    optimized = output_dir / f"{stage_prefix}optimized.onnx"
+    quantized = output_dir / f"{stage_prefix}quantized.onnx"
+    compiled = output_dir / f"{stage_prefix}compiled.onnx"
+    final = output_dir / f"{prefix}model.onnx"
+    analyze_result_path = output_dir / f"{prefix}analyze_result.json"
     stages = {optimized, quantized, compiled, final}
-    if export is not None:
+    if source is None:
+        export = output_dir / f"{prefix}export.onnx"
         stages.add(export)
         metadata += (export.with_name(f"{export.stem}_htp_metadata.json"),)
     if any(stage.parent != output_dir for stage in stages):
@@ -149,19 +168,38 @@ def _clean_rebuild_outputs(
         cleanup.update(sidecars.values())
 
     compiling = not skip_build and config.compile is not None
-    private_input = source is not None and (source.is_symlink() or ".." in source.parts)
-    candidates = (*stages, *sidecars.values(), *metadata, analyze_result_path)
-    if (
-        not compiling
-        and not private_input
-        and not any(p is not None and p.exists(follow_symlinks=False) for p in candidates)
-    ):
-        return None
+    lock = output_dir / ".winml-rebuild.lock"
+    if lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_nlink > 1)):
+        raise ValueError(f"Cannot use a linked or non-file publication lock: {lock}")
+    if not rebuild:
+        # A first writer can build directly in an empty directory while holding
+        # the same lock as staged publishers. Shared directories need staging.
+        if lock.exists():
+            siblings = _surviving_dependencies(output_dir, set(), preflight=True)
+            if any(lock.resolve() in retained for retained in siblings.values()):
+                raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
+        with FileLock(lock):
+            if final.exists():
+                # Reused CLI builds may still convert the cached model.
+                if config.convert is not None:
+                    neighbors = _surviving_dependencies(output_dir, set())
+                    for path in metadata:
+                        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+                            raise ValueError(f"Cannot overwrite a linked build destination: {path}")
+                        if any(path.resolve() in dep for dep in neighbors.values()):
+                            raise ValueError(f"Conversion would overwrite a protected file: {path}")
+                yield output_dir
+                return
+            if not any(
+                p != lock and not p.name.startswith(".winml-rebuild-") for p in output_dir.iterdir()
+            ):
+                yield output_dir
+                return
 
     protected: set[Path] = set()
     if source is not None:
         resolved = source.resolve()
-        if any(resolved == stage.resolve() for stage in stages):
+        if rebuild and any(resolved == stage.resolve() for stage in stages):
             raise ValueError("Input model would be overwritten. Choose another output directory.")
         protected.add(resolved)
         # ONNX normalizes '..' lexically for external data while opening the graph
@@ -177,9 +215,7 @@ def _clean_rebuild_outputs(
         active.remove(optimized)
     if skip_build or config.quant is None or prequantized:
         active.remove(quantized)
-    lock = output_dir / ".winml-rebuild.lock"
-    if compiling or private_input:
-        metadata += (lock,)
+    metadata += (lock,)
     if not compiling:
         active.remove(compiled)
     else:
@@ -190,8 +226,7 @@ def _clean_rebuild_outputs(
         if config.compile is not None and not config.compile.ep_config.embed_context:
             metadata += (compiled.with_suffix(".bin"),)
     if (
-        analyze_result_path is not None
-        and config.auto
+        config.auto
         and max_iterations > 0
         and not skip_build
         and not skip_optimize
@@ -209,7 +244,8 @@ def _clean_rebuild_outputs(
         if target.is_symlink() or (target.exists() and target.stat().st_nlink > 1):
             raise ValueError(f"Cannot overwrite a linked build destination: {target}")
 
-    for graph, retained in _surviving_dependencies(output_dir, stages).items():
+    excluded = stages if rebuild else active
+    for graph, retained in _surviving_dependencies(output_dir, excluded, preflight=True).items():
         if retained & writes:
             raise ValueError(
                 f"Rebuild would overwrite files used by {graph}. Choose another output directory."
@@ -217,14 +253,14 @@ def _clean_rebuild_outputs(
         protected.update(retained)
 
     stale = {path for path in cleanup if path.resolve() not in protected}
-    if compiling or private_input:
-        return _StagedRebuild(output_dir, protected, stale, set(), lock, source)
     for path in stale | set(metadata) | active_sidecars:
         if path.exists(follow_symlinks=False) and not path.is_file():
             raise ValueError(f"Build destination is not a regular file: {path}")
-    for path in stale:
-        path.unlink(missing_ok=True)
-    return None
+    plan = _StagedRebuild(
+        output_dir, protected, stale, set(), lock, source, None if rebuild else final
+    )
+    with plan.stage(reserved=stages | active_sidecars | set(metadata)) as staging:
+        yield staging
 
 
 @dataclass
@@ -237,6 +273,9 @@ class _StagedRebuild:
     skip: set[Path]
     lock: Path | None = None
     source: Path | None = None
+    # On a first attempt, replace only the newly produced stages. A concurrent
+    # writer may have completed the same build while we were running.
+    new_final: Path | None = None
 
     def _check_target(self, target: Path) -> None:
         relative = target.relative_to(self.output_dir)
@@ -255,7 +294,9 @@ class _StagedRebuild:
         if target.exists():
             if not target.is_file() or target.stat().st_nlink > 1:
                 raise ValueError(f"Cannot replace a linked or non-file destination: {target}")
-            if target.suffix.lower() == ".onnx" and target not in self.stale:
+            if target.suffix.lower() == ".onnx" and (
+                target == self.new_final or target not in self.stale
+            ):
                 raise ValueError(f"Rebuild would overwrite an unrelated graph: {target}")
 
     def _artifacts(self, stage: Path) -> dict[Path, Path]:
@@ -301,7 +342,7 @@ class _StagedRebuild:
         return {target: path for target, path in files.items() if path.resolve() not in private}
 
     @contextmanager
-    def stage(self) -> Iterator[Path]:
+    def stage(self, *, reserved: set[Path] | None = None) -> Iterator[Path]:
         """Build privately on the destination volume and restore previous files on failure."""
         with tempfile.TemporaryDirectory(
             dir=self.output_dir, prefix=".winml-rebuild-"
@@ -309,11 +350,15 @@ class _StagedRebuild:
             stage = Path(temporary) / "artifacts"
             stage.mkdir()
             if self.source is not None:
-                self.skip.update(_stage_input(self.source, stage, self.output_dir))
+                self.skip.update(
+                    _stage_input(self.source, stage, self.output_dir, reserved or self.stale)
+                )
             yield stage
 
             files = self._artifacts(stage)
-            targets = (self.stale | files.keys()) - {self.output_dir / p for p in self.skip}
+            targets = set(files)
+            if self.new_final is None:
+                targets.update(self.stale - {self.output_dir / p for p in self.skip})
             for target in targets:
                 self._check_target(target)
 

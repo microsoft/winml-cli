@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from ..export import export_onnx
 from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import StagesResult, _clean_rebuild_outputs, run_build_stages
+from .common import StagesResult, _build_workspace, run_build_stages
 
 
 if TYPE_CHECKING:
@@ -150,14 +150,8 @@ def build_hf_model(
             after analyzer convergence.
     """
     # TODO: Move hack_max_optim_iterations to global env config
-    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = kwargs.get("allow_unsupported_nodes", False)
     skip_optimize: bool = kwargs.get("skip_optimize", False)
-
-    # ONNX-level kwargs forwarded to export, optimize, quantize stages
-    onnx_kwargs = {
-        "use_external_data": kwargs.get("use_external_data", True),
-    }
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
 
     start_time = time.monotonic()
 
@@ -176,6 +170,86 @@ def build_hf_model(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    prefix = f"{cache_key}_" if cache_key else ""
+    final_path = output_dir / f"{prefix}model.onnx"
+    config_path = output_dir / f"{prefix}winml_build_config.json"
+    manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
+
+    # Check for existing artifact (skip build if present and not rebuilding)
+    if final_path.exists() and not rebuild:
+        logger.info("Existing artifact found: %s", final_path)
+        return BuildResult(
+            output_dir=output_dir,
+            final_onnx_path=final_path,
+            config_path=config_path,
+            reused=True,
+            elapsed=time.monotonic() - start_time,
+        )
+
+    with _build_workspace(
+        output_dir,
+        prefix=prefix,
+        stage_prefix=prefix,
+        config=config,
+        rebuild=rebuild,
+        metadata=(config_path, manifest_path),
+        skip_optimize=skip_optimize or config.skip_optimize,
+        max_iterations=hack_max_optim_iterations,
+        skip_build=skip_build,
+    ) as staging:
+        if staging == output_dir and final_path.exists() and not rebuild:
+            return BuildResult(
+                output_dir=output_dir,
+                final_onnx_path=final_path,
+                config_path=config_path,
+                reused=True,
+                elapsed=time.monotonic() - start_time,
+            )
+        result = _run_hf_build(
+            config=config,
+            output_dir=staging,
+            model_id=model_id,
+            pytorch_model=pytorch_model,
+            skip_build=skip_build,
+            trust_remote_code=trust_remote_code,
+            random_init=random_init,
+            cache_key=cache_key,
+            ep=ep,
+            device=device,
+            model_type=model_type,
+            hf_config=hf_config,
+            kwargs=kwargs,
+            start_time=start_time,
+        )
+    return result._published_to(output_dir)
+
+
+def _run_hf_build(
+    *,
+    config: WinMLBuildConfig,
+    output_dir: Path,
+    model_id: str | None,
+    pytorch_model: nn.Module | None,
+    skip_build: bool,
+    trust_remote_code: bool,
+    random_init: bool,
+    cache_key: str | None,
+    ep: str | None,
+    device: str | None,
+    model_type: str | None,
+    hf_config: Any | None,
+    kwargs: dict[str, Any],
+    start_time: float,
+) -> BuildResult:
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = kwargs.get("skip_optimize", False)
+
+    # ONNX-level kwargs forwarded to export, optimize, quantize stages
+    onnx_kwargs = {
+        "use_external_data": kwargs.get("use_external_data", True),
+    }
+
     # Artifact naming — optionally prefixed when cache_key is set so that
     # multiple task/config variants can coexist in one directory.
     def _name(base: str) -> str:
@@ -189,53 +263,6 @@ def build_hf_model(
     config_path = output_dir / _name("winml_build_config.json")
     analyze_result_path = output_dir / _name("analyze_result.json")
     manifest_path = output_dir / _name(MANIFEST_FILENAME)
-
-    # Check for existing artifact (skip build if present and not rebuilding)
-    if final_path.exists() and not rebuild:
-        logger.info("Existing artifact found: %s", final_path)
-        return BuildResult(
-            output_dir=output_dir,
-            final_onnx_path=final_path,
-            config_path=config_path,
-            reused=True,
-            elapsed=time.monotonic() - start_time,
-        )
-
-    # Rebuild: clean old ONNX artifacts to prevent stale files from skipped stages
-    if rebuild:
-        plan = _clean_rebuild_outputs(
-            output_dir,
-            optimized_path,
-            quantized_path,
-            compiled_path,
-            final_path,
-            config=config,
-            export=export_path,
-            metadata=(config_path, manifest_path),
-            analyze_result_path=analyze_result_path,
-            skip_optimize=skip_optimize or config.skip_optimize,
-            max_iterations=hack_max_optim_iterations,
-            skip_build=skip_build,
-        )
-        if plan is not None:
-            with plan.stage() as staging:
-                result = build_hf_model(
-                    config=config,
-                    output_dir=staging,
-                    model_id=model_id,
-                    pytorch_model=pytorch_model,
-                    rebuild=False,
-                    skip_build=skip_build,
-                    trust_remote_code=trust_remote_code,
-                    random_init=random_init,
-                    cache_key=cache_key,
-                    ep=ep,
-                    device=device,
-                    model_type=model_type,
-                    hf_config=hf_config,
-                    **kwargs,
-                )
-            return result._published_to(output_dir)
 
     stages_completed: list[str] = []
     stages_skipped: list[str] = []

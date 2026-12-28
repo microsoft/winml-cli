@@ -2150,6 +2150,62 @@ class TestBuildPipelineStageControls:
         assert target.read_bytes() == original
         assert previous.is_file()
 
+    def test_conversion_rechecks_dependencies_before_publishing(self, tmp_path, payloads):
+        import numpy as np
+        from onnx import helper, numpy_helper, save_model
+
+        from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.config import WinMLBuildConfig
+        from winml.modelkit.export import WinMLExportConfig
+        from winml.modelkit.export.cgc import CGCExporter
+
+        config = WinMLBuildConfig.from_dict({"export": None})
+        config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
+        source = tmp_path / "source.onnx"
+        self._write_model(source, "raw")
+        output = tmp_path / "out"
+        output.mkdir()
+        previous = output / "model.onnx"
+        self._write_model(previous, "qdq")
+        original = previous.read_bytes()
+        shared = output / "model.mlir.data"
+        values = np.arange(16, dtype=np.float32)
+
+        def convert(*, model, output_path):
+            assert model.parent == output_path.parent != output
+            tensor = numpy_helper.from_array(values, name="weights")
+            graph = helper.make_graph([], "neighbor", [], [], initializer=[tensor])
+            save_model(
+                helper.make_model(graph),
+                output / "neighbor.onnx",
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=shared.name,
+                size_threshold=0,
+            )
+            output_path.write_bytes(model.read_bytes())
+            output_path.with_name(shared.name).write_bytes(original)
+
+        with (
+            patch.object(CGCExporter, "export_onnx", side_effect=convert),
+            pytest.raises(ValueError, match="protected file"),
+        ):
+            _run_single_build(
+                config=config,
+                config_file=None,
+                model_id=str(source),
+                is_onnx=True,
+                resolved_dir=output,
+                rebuild=True,
+                cache_key=None,
+                ep=None,
+                device=None,
+                extra_kwargs={"skip_optimize": True},
+            )
+        assert previous.read_bytes() == original
+        assert shared.read_bytes() == values.tobytes()
+        assert not (output / "model.mlir").exists()
+
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
     def test_staged_rebuild_reports_published_artifacts(self, tmp_path, payloads, input_kind):
         output = self._invoke_pipeline(tmp_path, payloads, input_kind, "fp16", ("--rebuild",))
