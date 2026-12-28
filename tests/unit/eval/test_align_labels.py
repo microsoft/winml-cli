@@ -227,6 +227,42 @@ def test_report_counts_rows_passed_to_the_classification_metric(filter_labels):
     assert config.dataset.samples == result.config.dataset.samples == requested
 
 
+@pytest.mark.parametrize("task", ["zero-shot-classification", "zero-shot-image-classification"])
+def test_zero_shot_report_counts_only_scored_rows(task):
+    from datasets import Image
+    from PIL import Image as PILImage
+
+    from winml.modelkit.eval import WinMLEvaluationConfig, evaluate, get_evaluator_class
+
+    names = [f"class{i}" for i in range(3)]
+    images = [PILImage.new("RGB", (2, 2)) for _ in names[:-1]] + [None]
+    dataset = Dataset.from_dict(
+        {"text": names, "image": images, "label": list(range(len(names)))},
+        features=Features(
+            {"text": Value("string"), "image": Image(), "label": ClassLabel(names=names)}
+        ),
+    )
+    requested = len(dataset) + 1
+    config = WinMLEvaluationConfig(
+        task=task,
+        model_id="test/model",
+        dataset=DatasetConfig(path="test-data", samples=requested, shuffle=False),
+    )
+    with (
+        patch("datasets.load_dataset", return_value=dataset),
+        patch("winml.modelkit.eval.evaluate.load_model", return_value=MockModel()),
+        patch.object(get_evaluator_class(config), "prepare_pipeline") as prepare,
+    ):
+        pipe = prepare.return_value
+        is_image = task == "zero-shot-image-classification"
+        pipe.return_value = [{"label": names[0]}] if is_image else {"labels": names}
+        result = evaluate(config)
+
+    assert pipe.call_count == (len(dataset) - 1 if is_image else len(dataset))
+    assert result.num_samples == result.to_dict()["dataset"]["samples"] == pipe.call_count
+    assert config.dataset.samples == result.config.dataset.samples == requested
+
+
 class TestFilterUnsupportedLabels:
     def test_no_id2label_skips(self):
         ev = make_evaluator()

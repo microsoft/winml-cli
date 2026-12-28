@@ -177,4 +177,5 @@ class WinMLZeroShotClassificationEvaluator(WinMLEvaluator):
             raw = sample[self._label_col]
             references.append(class_names[int(raw)] if class_names else str(raw))
 
+        self._evaluated_samples = len(references)
         return ClassificationMetric().compute(predictions, references, candidate_labels)
