@@ -305,13 +305,20 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
             if fill is None or np.any(fill):
                 continue
             if fill.ndim:
-                # Intermediate shapes can specialize a runtime rank or an overridable
-                # default. Only a declared input or fixed initializer proves the shape.
+                # Inferred intermediate shapes can specialize a runtime rank or default.
                 source = producer.input[0]
                 shape = input_shapes.get(source)
                 if source not in input_shapes and source in index.initializers:
                     shape = tuple(index.initializers[source].dims)
-                if shape is None or not algebraic._shape_broadcasts_to(fill.shape, shape):
+                if shape is None:
+                    # A valid Softmax axis proves a lower bound on rank even when
+                    # the logits come from a dynamic intermediate. A singleton fill
+                    # within that bound cannot expand any dimension.
+                    axis = algebraic._attribute(producer, "axis", -1)
+                    min_rank = axis + 1 if axis >= 0 else -axis
+                    if fill.size != 1 or fill.ndim > min_rank:
+                        continue
+                elif not algebraic._shape_broadcasts_to(fill.shape, shape):
                     continue
 
             # Rewiring top-level inputs cannot preserve graph outputs or implicit captures.

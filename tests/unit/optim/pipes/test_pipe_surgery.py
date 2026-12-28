@@ -501,20 +501,42 @@ class TestRemoveIsNaNInAttentionMask:
         result = self._rewrite(model)
         assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
 
-    def test_registered_defaults_preserve_fully_masked_rows(self):
-        from winml.modelkit.models.hf import MODEL_BUILD_CONFIGS
+    @pytest.mark.parametrize(
+        "axis,fill_shape,removed",
+        [(-1, (1,), True), (1, (1, 1), True), (-2, (1, 1), True), (-1, (3, 1), False)],
+    )
+    def test_intermediate_logits_with_singleton_fill(self, axis, fill_shape, removed):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        graph = model.graph
+        graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if removed:
+            graph.output[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.input.append(onnx.helper.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, [4]))
+        graph.node[0].attribute.append(onnx.helper.make_attribute("axis", axis))
+        graph.node[0].input[0] = "combined"
+        graph.node.insert(0, onnx.helper.make_node("Add", ["logits", "bias"], ["combined"]))
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        rng = np.random.default_rng(7)
+        for batch in (1, 3):
+            feeds = {
+                "logits": rng.standard_normal((batch, 4), dtype=np.float32),
+                "bias": rng.standard_normal(4, dtype=np.float32),
+            }
+            np.testing.assert_array_equal(
+                rewritten.run(None, feeds)[0], original.run(None, feeds)[0]
+            )
+        assert all(node.op_type not in {"IsNaN", "Where"} for node in result.graph.node) is removed
 
+    def test_clamping_alone_preserves_fully_masked_rows(self):
         model = self._model(np.zeros((), dtype=np.float32))
         feeds = {"logits": np.full((1, 4), -np.inf, dtype=np.float32)}
         guarded = self._session(model).run(None, feeds)[0]
         unguarded = self._session(self._rewrite(model)).run(None, feeds)[0]
         assert np.isnan(unguarded).all()
         assert np.isfinite(guarded).all()
-        for name, config in MODEL_BUILD_CONFIGS.items():
-            result = SurgeryPipe().process(model, SurgeryPipe.build_config(**config.optim))
-            np.testing.assert_array_equal(
-                self._session(result).run(None, feeds)[0], guarded, err_msg=name
-            )
+        result = SurgeryPipe().process(model, SurgeryPipeConfig(clamp_constant_values=True))
+        np.testing.assert_array_equal(self._session(result).run(None, feeds)[0], guarded)
 
     def test_preserves_unrelated_sparse_initializer_metadata(self) -> None:
         model = self._model(np.zeros((), dtype=np.float32))

@@ -289,6 +289,7 @@ MU2_CONFIG = WinMLBuildConfig(
         fuse_rmsnorm=True,
         matmul_add_fusion=True,
         clamp_constant_values=True,
+        remove_isnan_in_attention_mask=True,
     ),
 )
 
