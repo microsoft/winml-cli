@@ -231,7 +231,6 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         self.model_name = model_name
         self.task = task
         self.max_samples = max_samples
-        self.exclude_keys = frozenset(exclude_keys) if exclude_keys else self.DEFAULT_EXCLUDE_KEYS
         self._index = 0
 
         # Extract io_config from ONNX model for sequence length, dtype casting, and input filtering
@@ -255,6 +254,13 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
             data_split=data_split,
             **dataset_kwargs,
         )
+        if exclude_keys:
+            self.exclude_keys = frozenset(exclude_keys)
+        elif isinstance(self._dataset, RandomDataset):
+            # RandomDataset synthesizes every graph input and adds only the row index.
+            self.exclude_keys = frozenset({self._dataset.label_col})
+        else:
+            self.exclude_keys = self.DEFAULT_EXCLUDE_KEYS
 
         logger.info(
             "Created DatasetCalibrationReader: task=%s, samples=%d",
