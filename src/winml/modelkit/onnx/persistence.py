@@ -15,13 +15,18 @@ from __future__ import annotations
 import errno
 import logging
 import os
+from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
 
 import onnx
-from onnx.external_data_helper import _get_all_tensors, uses_external_data
+from onnx.external_data_helper import _get_all_tensors, set_external_data, uses_external_data
 
 from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 logger = logging.getLogger(__name__)
@@ -153,6 +158,85 @@ def load_onnx(
     return model
 
 
+def _extra_tensors(
+    graph: onnx.GraphProto | onnx.FunctionProto, *, in_function: bool = False
+) -> Iterator[onnx.TensorProto]:
+    """Find sparse components and local function initializers omitted by ONNX 1.20."""
+    if isinstance(graph, onnx.GraphProto):
+        if in_function:
+            yield from graph.initializer
+        for sparse in graph.sparse_initializer:
+            yield sparse.values
+            yield sparse.indices
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.HasField("sparse_tensor"):
+                yield attr.sparse_tensor.values
+                yield attr.sparse_tensor.indices
+            for sparse in attr.sparse_tensors:
+                yield sparse.values
+                yield sparse.indices
+            if attr.HasField("g"):
+                yield from _extra_tensors(attr.g, in_function=in_function)
+            for nested in attr.graphs:
+                yield from _extra_tensors(nested, in_function=in_function)
+
+
+def _prepare_external_data(
+    model: onnx.ModelProto,
+) -> tuple[list[onnx.TensorProto], set[str], list[onnx.TensorProto]]:
+    """Separate rewritable raw tensors, unresolved locations and inline-only edits."""
+    loaded: list[onnx.TensorProto] = []
+    locations: set[str] = set()
+    inline_edits: list[onnx.TensorProto] = []
+
+    def prepare(tensor: onnx.TensorProto, *, writable: bool) -> None:
+        if not uses_external_data(tensor):
+            return
+        if writable and tensor.HasField("raw_data"):
+            loaded.append(tensor)
+            return
+        if not (
+            tensor.HasField("raw_data")
+            or tensor.float_data
+            or tensor.int32_data
+            or tensor.string_data
+            or tensor.int64_data
+            or tensor.double_data
+            or tensor.uint64_data
+        ):
+            locations.update(
+                entry.value for entry in tensor.external_data if entry.key == "location"
+            )
+            return
+
+        inline_edits.append(tensor)
+
+    for tensor in _get_all_tensors(model):
+        prepare(tensor, writable=True)
+    graphs: tuple[onnx.GraphProto | onnx.FunctionProto, ...] = (model.graph, *model.functions)
+    for graph in graphs:
+        for tensor in _extra_tensors(graph, in_function=isinstance(graph, onnx.FunctionProto)):
+            prepare(tensor, writable=False)
+    return loaded, locations, inline_edits
+
+
+@contextmanager
+def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
+    """Serialize edits inline without losing the source locations on a later save."""
+    # Save only metadata. Even a plain ONNX save writes marked raw tensors to old offsets.
+    markers = [(tensor, list(tensor.external_data)) for tensor in tensors]
+    for tensor, _ in markers:
+        tensor.ClearField("data_location")
+        tensor.ClearField("external_data")
+    try:
+        yield
+    finally:
+        for tensor, entries in markers:
+            tensor.data_location = onnx.TensorProto.EXTERNAL
+            tensor.external_data.extend(entries)
+
+
 def save_onnx(
     model: onnx.ModelProto,
     path: str | Path,
@@ -186,23 +270,17 @@ def save_onnx(
 
     ext_location = location or f"{path.name}.data"
     ext_path = path.parent / ext_location
-    external_tensors = [t for t in _get_all_tensors(model) if uses_external_data(t)]
-    has_unloaded = any(not t.HasField("raw_data") for t in external_tensors)
-    if has_unloaded:
-        # Reserve referenced names even when the caller has not yet copied
-        # the original sidecars to a new output directory.
-        locations = {
-            entry.value
-            for tensor in external_tensors
-            for entry in tensor.external_data
-            if entry.key == "location"
-        }
-        # Even a plain ONNX save writes marked tensors to their old offsets.
-        for tensor in external_tensors:
-            if tensor.HasField("raw_data"):
-                tensor.ClearField("data_location")
-                tensor.ClearField("external_data")
-
+    loaded, locations, inline_edits = _prepare_external_data(model)
+    mixed = bool(locations or inline_edits)
+    if mixed:
+        missing = sorted(loc for loc in locations if not (path.parent / loc).is_file())
+        if missing:
+            logger.warning(
+                "External data missing beside %s: %s. Use copy_onnx_model to copy the model "
+                "with its weights.",
+                path,
+                ", ".join(missing),
+            )
         target = ext_path.resolve()
         save_external = (
             use_external_data
@@ -211,8 +289,18 @@ def save_onnx(
             and get_model_size(model) >= max(1, threshold_size)
             and all(target != (path.parent / loc).resolve() for loc in locations)
         )
-    elif external_tensors:
-        save_external = True
+    elif loaded:
+        # An existing marked sidecar may still belong to another saved graph.
+        target = ext_path.resolve()
+        save_external = target != path.resolve() and (
+            not ext_path.exists(follow_symlinks=False)
+            or all(
+                target != (path.parent / entry.value).resolve()
+                for tensor in loaded
+                for entry in tensor.external_data
+                if entry.key == "location"
+            )
+        )
     else:
         save_external = use_external_data and (
             threshold_size <= 0 or get_model_size(model) >= threshold_size
@@ -221,9 +309,12 @@ def save_onnx(
     if save_external:
         # Delete any pre-existing sidecar so onnx.save_model doesn't raise
         # FileExistsError (e.g. when ORT quantize() already wrote the file).
-        if not has_unloaded and ext_path.exists():
+        if not mixed and ext_path.exists():
             ext_path.unlink()
             logger.debug("Removed existing external data sidecar: %s", ext_path)
+        # ONNX's size cutoff skips small tensors, including previously marked ones.
+        for tensor in loaded:
+            set_external_data(tensor, location=ext_location)
         logger.debug(
             "Saving ONNX model with external data to %s (location=%s)",
             path,
@@ -240,14 +331,16 @@ def save_onnx(
         try:
             try:
                 os.chdir(path.parent)
-                onnx.save_model(
-                    model,
-                    path.name,
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location=ext_location,
-                    size_threshold=1024,
-                )
+                with _inline_tensor_edits(inline_edits):
+                    onnx.save_model(
+                        model,
+                        path.name,
+                        save_as_external_data=True,
+                        all_tensors_to_one_file=True,
+                        location=ext_location,
+                        size_threshold=1024,
+                        convert_attribute=mixed,
+                    )
             finally:
                 os.chdir(original_cwd)
         except OSError as e:
@@ -259,7 +352,8 @@ def save_onnx(
     else:
         logger.debug("Saving ONNX model without writing sidecars to %s", path)
         try:
-            onnx.save_model(model, str(path))
+            with _inline_tensor_edits(inline_edits + loaded):
+                onnx.save_model(model, str(path))
         except OSError as e:
             _cleanup_partial_save(path)
             _raise_save_error(e, path)

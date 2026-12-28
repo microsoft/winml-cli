@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import onnx
 import pytest
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, external_data_helper, helper, numpy_helper
 from onnx.external_data_helper import _get_all_tensors, uses_external_data
 
 from winml.modelkit.onnx import (
@@ -305,7 +305,9 @@ class TestSaveOnnx:
         data_path = tmp_path / "mocked_large.onnx.data"
         assert data_path.exists()
 
-    def test_respects_existing_external_data_markers(self, tmp_path: Path) -> None:
+    def test_respects_existing_external_data_markers(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Preserve unloaded external data markers even when inline saving is requested.
 
         When a model is loaded graph-only (load_external_data=False) it retains
@@ -334,6 +336,8 @@ class TestSaveOnnx:
         save_onnx(marked_model, step2_path, use_external_data=False)
 
         assert step2_path.exists()
+        assert f"{step1_path.name}.data" in caplog.text
+        assert "copy_onnx_model" in caplog.text
 
         # Verify that external data markers were preserved in the re-saved model
         resaved = onnx.load(str(step2_path), load_external_data=False)
@@ -342,6 +346,250 @@ class TestSaveOnnx:
             "External data markers should be preserved because the model "
             "already had them, overriding use_external_data=False"
         )
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["initializer", "nested-attribute"])
+    @pytest.mark.parametrize("field", ["values", "indices"])
+    def test_sparse_sidecar_survives_graph_only_save(
+        self, tmp_path: Path, nested: bool, field: str
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        weight = model.graph.initializer.pop(0)
+        data = numpy_helper.to_array(weight)
+        indices = np.flatnonzero(data > 0).astype(np.int64)
+        sparse = helper.make_sparse_tensor(
+            numpy_helper.from_array(data[indices], name=weight.name),
+            numpy_helper.from_array(indices),
+            data.shape,
+        )
+        path = tmp_path / "sparse.onnx"
+        sidecar = tmp_path / f"{path.name}.data"
+        tensor = getattr(sparse, field)
+        external_data_helper.set_external_data(tensor, location=sidecar.name)
+        external_data_helper.save_external_data(tensor, str(tmp_path))
+        tensor.ClearField("raw_data")
+        original = sidecar.read_bytes()
+        if nested:
+            branch = helper.make_graph(
+                [helper.make_node("Constant", [], ["result"], sparse_value=sparse)],
+                "branch",
+                [],
+                [helper.make_tensor_value_info("result", weight.data_type, data.shape)],
+            )
+            model.graph.input.append(helper.make_tensor_value_info("cond", TensorProto.BOOL, []))
+            model.graph.node.insert(
+                0,
+                helper.make_node(
+                    "If", ["cond"], [weight.name], then_branch=branch, else_branch=branch
+                ),
+            )
+        else:
+            model.graph.sparse_initializer.append(sparse)
+        onnx.save_model(model, path)
+
+        # ONNX 1.20's checker cannot infer shapes with external sparse indices.
+        graph_only = load_onnx(path, load_weights=False, validate=field != "indices")
+        save_onnx(graph_only, path, threshold_size=0)
+
+        assert sidecar.read_bytes() == original
+        graph = load_onnx(path, validate=field != "indices").graph
+        result = (
+            graph.node[0].attribute[0].g.node[0].attribute[0].sparse_tensor
+            if nested
+            else graph.sparse_initializer[0]
+        )
+        np.testing.assert_array_equal(
+            numpy_helper.to_array(result.values, base_dir=str(tmp_path)), data[indices]
+        )
+        np.testing.assert_array_equal(
+            numpy_helper.to_array(result.indices, base_dir=str(tmp_path)), indices
+        )
+
+    def test_preserves_initializer_in_local_function_branch(self, tmp_path: Path) -> None:
+        model = _make_model_with_initializer()
+        source = tmp_path / "source.onnx"
+        sidecar = tmp_path / f"{source.name}.data"
+        save_onnx(model, source, threshold_size=0)
+        original = sidecar.read_bytes()
+        branch = model.graph
+        inputs = [
+            branch.input.pop(),
+            helper.make_tensor_value_info("condition", TensorProto.BOOL, []),
+        ]
+        function = helper.make_function(
+            "local",
+            "Choose",
+            [value.name for value in inputs],
+            [branch.output[0].name],
+            [
+                helper.make_node(
+                    "If",
+                    [inputs[1].name],
+                    [branch.output[0].name],
+                    then_branch=branch,
+                    else_branch=branch,
+                )
+            ],
+            opset_imports=model.opset_import,
+        )
+        call = helper.make_node(
+            function.name, function.input, function.output, domain=function.domain
+        )
+        model = helper.make_model(
+            helper.make_graph([call], "main", inputs, branch.output),
+            opset_imports=[*model.opset_import, helper.make_opsetid(function.domain, 1)],
+            functions=[function],
+        )
+        onnx.save_model(model, source)
+
+        save_onnx(load_onnx(source, load_weights=False), source, threshold_size=0)
+
+        assert sidecar.read_bytes() == original
+        nested = load_onnx(source).functions[0].node[0].attribute[0].g
+        assert uses_external_data(nested.initializer[0])
+
+    @pytest.mark.parametrize("use_external_data", [True, False])
+    def test_small_loaded_marker_is_relocated_without_old_offset(
+        self, tmp_path: Path, use_external_data: bool
+    ) -> None:
+        model = _make_model_with_initializer((8,))
+        tensor = model.graph.initializer[0]
+        expected = numpy_helper.to_array(tensor).copy()
+        source = tmp_path / "source.bin"
+        external_data_helper.set_external_data(tensor, location=source.name, offset=expected.nbytes)
+        onnx.save_model(model, tmp_path / "source.onnx")
+        original = source.read_bytes()
+        updated = expected * 2
+        tensor.raw_data = updated.tobytes()
+        output = tmp_path / "edited.onnx"
+        edits = tmp_path / "edits.bin"
+
+        save_onnx(
+            model,
+            output,
+            threshold_size=0,
+            location=edits.name,
+            use_external_data=use_external_data,
+        )
+
+        assert source.read_bytes() == original
+        assert edits.read_bytes() == updated.tobytes()
+        np.testing.assert_array_equal(
+            numpy_helper.to_array(load_onnx(output).graph.initializer[0]), updated
+        )
+
+    @pytest.mark.parametrize(
+        ("edits", "location", "use_external_data"),
+        [
+            (("typed",), "weights.bin", True),
+            (("raw",), "weights.bin", True),
+            (("typed", "unloaded"), "fresh.bin", True),
+            (("typed", "raw"), "weights.bin", False),
+            (("typed", "raw"), "fresh.bin", False),
+        ],
+    )
+    def test_inline_edits_preserve_source_sidecar(
+        self, tmp_path: Path, edits: tuple[str, ...], location: str, use_external_data: bool
+    ) -> None:
+        model = (
+            _make_model_with_two_initializers()
+            if len(edits) == 2
+            else _make_model_with_initializer()
+        )
+        expected = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        source = tmp_path / "source.onnx"
+        weights = tmp_path / "weights.bin"
+        save_onnx(model, source, threshold_size=0, location=weights.name)
+        original = weights.read_bytes()
+        for i, edit in enumerate(edits):
+            if edit == "typed":
+                expected[i] *= 2
+                model.graph.initializer[i].float_data.extend(expected[i].tolist())
+            elif edit == "raw":
+                expected[i] *= 2
+                model.graph.initializer[i].raw_data = expected[i].tobytes()
+        output = tmp_path / "edited.onnx"
+
+        for _ in range(2):
+            save_onnx(
+                model,
+                output,
+                threshold_size=0,
+                location=location,
+                use_external_data=use_external_data,
+            )
+            assert weights.read_bytes() == original
+        assert not (tmp_path / "fresh.bin").exists()
+        assert get_external_data_files(output) == ([weights.name] if "unloaded" in edits else [])
+        for tensor, data in zip(load_onnx(output).graph.initializer, expected, strict=True):
+            np.testing.assert_array_equal(numpy_helper.to_array(tensor), data)
+
+    def test_reuses_only_loaded_location_in_fresh_directory(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        edits, weights = tmp_path / "edits.bin", tmp_path / "weights.bin"
+        for tensor, path in zip(model.graph.initializer, (edits, weights), strict=True):
+            external_data_helper.set_external_data(tensor, location=path.name)
+        onnx.save_model(model, tmp_path / "source.onnx")
+        output = tmp_path / "new" / "edited.onnx"
+        output.parent.mkdir()
+        (output.parent / weights.name).write_bytes(weights.read_bytes())
+        updated = first * 2
+        model.graph.initializer[0].raw_data = updated.tobytes()
+
+        save_onnx(model, output, threshold_size=0, location=edits.name)
+
+        assert "copy_onnx_model" not in caplog.text
+        assert edits.read_bytes() == first.tobytes()
+        assert (output.parent / edits.name).read_bytes() == updated.tobytes()
+        reloaded = load_onnx(output)
+        for tensor, expected in zip(reloaded.graph.initializer, (updated, second), strict=True):
+            np.testing.assert_array_equal(numpy_helper.to_array(tensor), expected)
+
+    @pytest.mark.parametrize("use_external_data", [True, False])
+    @pytest.mark.parametrize("replace_tensor", [True, False])
+    def test_mixed_save_of_edited_tensor_attribute(
+        self, tmp_path: Path, use_external_data: bool, replace_tensor: bool
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        weight = model.graph.initializer.pop(0)
+        model.graph.node.insert(0, helper.make_node("Constant", [], [weight.name], value=weight))
+        source = tmp_path / "source.bin"
+        onnx.save_model(
+            model,
+            tmp_path / "source.onnx",
+            save_as_external_data=True,
+            location=source.name,
+            convert_attribute=True,
+            size_threshold=0,
+        )
+        original = source.read_bytes()
+        updated = first * 2
+        attribute = model.graph.node[0].attribute[0].t
+        if replace_tensor:
+            attribute.CopyFrom(numpy_helper.from_array(updated))
+        else:
+            attribute.raw_data = updated.tobytes()
+        edits = tmp_path / "edits.bin"
+        output = tmp_path / "edited.onnx"
+
+        save_onnx(
+            model,
+            output,
+            threshold_size=0,
+            location=edits.name,
+            use_external_data=use_external_data,
+        )
+
+        assert source.read_bytes() == original
+        assert edits.exists() is use_external_data
+        reloaded = load_onnx(output)
+        np.testing.assert_array_equal(
+            numpy_helper.to_array(reloaded.graph.node[0].attribute[0].t), updated
+        )
+        np.testing.assert_array_equal(numpy_helper.to_array(reloaded.graph.initializer[0]), second)
 
     @pytest.mark.parametrize("location", [None, "weights.bin"])
     def test_graph_only_resave_preserves_sidecar(
