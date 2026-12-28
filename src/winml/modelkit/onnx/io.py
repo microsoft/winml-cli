@@ -112,24 +112,37 @@ class InputTensorSpec:
             # Export metadata represents a constant tensor with equal bounds.
             if lo == hi:
                 return torch.full(concrete_shape, lo, dtype=torch_dtype)
+
+            # PyTorch accepts only signed 64-bit bounds. Shift wide uint64 ranges
+            # into int64 order. None lets random_ include the largest int64.
+            sign_bit = 1 << 63
+            wide_uint64 = dtype == "uint64" and int(hi) >= sign_bit
+            if wide_uint64:
+                upper = None if int(hi) == 1 << 64 else int(hi) - sign_bit
+                values = torch.empty(concrete_shape, dtype=torch.int64).random_(
+                    int(lo) - sign_bit, upper, generator=generator
+                )
+            else:
+                values = torch.randint(
+                    int(lo), int(hi), concrete_shape, dtype=torch_dtype, generator=generator
+                )
+
             # bbox uses the HF convention: a [..., 4] tensor of box corners
             # (x0, y0, x1, y1). We key on the input name because "bbox" is the
             # canonical HF/Optimum name for 2D box coordinates; a model using a
             # different name (e.g. "bboxes") simply falls through to the generic
-            # randint path below. Reorder so x0<=x1 and y0<=y1 to keep each box
+            # sampling path. Reorder so x0<=x1 and y0<=y1 to keep each box
             # well-formed for layout models.
             if self.name == "bbox" and len(concrete_shape) >= 1 and concrete_shape[-1] == 4:
-                coords = torch.randint(
-                    int(lo), int(hi), concrete_shape, dtype=torch_dtype, generator=generator
-                )
-                x0 = torch.minimum(coords[..., 0], coords[..., 2])
-                y0 = torch.minimum(coords[..., 1], coords[..., 3])
-                x1 = torch.maximum(coords[..., 0], coords[..., 2])
-                y1 = torch.maximum(coords[..., 1], coords[..., 3])
-                return torch.stack((x0, y0, x1, y1), dim=-1)
-            return torch.randint(
-                int(lo), int(hi), concrete_shape, dtype=torch_dtype, generator=generator
-            )
+                x0 = torch.minimum(values[..., 0], values[..., 2])
+                y0 = torch.minimum(values[..., 1], values[..., 3])
+                x1 = torch.maximum(values[..., 0], values[..., 2])
+                y1 = torch.maximum(values[..., 1], values[..., 3])
+                values = torch.stack((x0, y0, x1, y1), dim=-1)
+            if wide_uint64:
+                # Flipping the sign bit restores the original unsigned interval.
+                return values.bitwise_xor_(-sign_bit).view(torch.uint64)
+            return values
 
         # Fallback: no range info (backward compatible)
         if torch_dtype.is_floating_point:

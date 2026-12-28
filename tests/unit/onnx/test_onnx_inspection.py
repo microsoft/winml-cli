@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +15,7 @@ import onnx
 import pytest
 from onnx import TensorProto, helper
 
-from winml.modelkit.onnx import generate_inputs_from_onnx
+from winml.modelkit.onnx import InputTensorSpec, generate_inputs_from_onnx
 from winml.modelkit.onnx.inspection import (
     find_undefined_types,
     format_model_type_summary,
@@ -76,8 +77,20 @@ def _make_qdq_model() -> onnx.ModelProto:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("dtype", ["float64", "int16", "uint8", "uint16", "uint32", "uint64"])
-@pytest.mark.parametrize("value_range", [None, (2, 8), (7, 7)])
+@pytest.mark.parametrize(
+    ("dtype", "value_range"),
+    [
+        *product(
+            ["float64", "int16", "uint8", "uint16", "uint32", "uint64"],
+            [None, (2, 8), (7, 7)],
+        ),
+        ("uint64", (np.iinfo(np.uint64).max, np.iinfo(np.uint64).max)),
+        ("uint64", (np.iinfo(np.int64).max, np.iinfo(np.int64).max + 1)),
+        ("uint64", (np.iinfo(np.int64).max - 3, np.iinfo(np.int64).max + 4)),
+        ("uint64", (np.iinfo(np.uint64).max - 3, np.iinfo(np.uint64).max + 1)),
+        ("uint64", (0, np.iinfo(np.uint64).max + 1)),
+    ],
+)
 def test_generated_inputs_match_graph_dtype(
     tmp_path: Path, dtype: str, value_range: tuple[int, int] | None
 ) -> None:
@@ -100,8 +113,21 @@ def test_generated_inputs_match_graph_dtype(
         if lo == hi:
             np.testing.assert_array_equal(sample, np.full(sample.shape, lo, dtype=expected))
         else:
-            assert sample.min() >= lo
-            assert sample.max() < hi
+            assert sample.min().item() >= lo
+            assert sample.max().item() < hi
+
+
+def test_uint64_sampling_uses_supplied_generator() -> None:
+    import torch
+
+    bounds = (np.iinfo(np.int64).max + 1, np.iinfo(np.uint64).max + 1)
+    spec = InputTensorSpec(dtype="uint64", shape=(16,), value_range=bounds)
+    generator = torch.Generator().manual_seed(42)
+    state = generator.get_state()
+    sample = spec.to_tensor(generator=generator)
+    assert not torch.equal(state, generator.get_state())
+    generator.set_state(state)
+    np.testing.assert_array_equal(sample.numpy(), spec.to_tensor(generator=generator).numpy())
 
 
 # ---------------------------------------------------------------------------
