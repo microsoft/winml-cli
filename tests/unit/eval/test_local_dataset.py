@@ -53,6 +53,13 @@ def test_base_evaluator_selects_local_split_before_sampling(local_splits, stream
     assert result.to_dict() == datasets["test"].select(range(2)).to_dict()
 
 
+def test_local_streaming_accepts_a_shorter_split(local_splits):
+    path, datasets = local_splits
+    evaluator = _evaluator(path, streaming=True)
+    evaluator.config.dataset.samples = len(datasets["test"]) + 1
+    assert evaluator.prepare_data().to_dict() == datasets["test"].to_dict()
+
+
 def test_perplexity_tokenizes_the_requested_local_split(local_splits):
     path, datasets = local_splits
     evaluator = _evaluator(path, kind=WinMLTextGenerationEvaluator)

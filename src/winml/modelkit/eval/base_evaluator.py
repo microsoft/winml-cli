@@ -131,13 +131,12 @@ class WinMLEvaluator:
                 f"Failed to load dataset '{ds.path}' (name={ds.name!r}, split='{ds.split}'): {e}",
             ) from e
 
-        if ds.streaming:
-            if ds.shuffle:
-                dataset = dataset.shuffle(seed=ds.seed)
+        if ds.shuffle:
+            dataset = dataset.shuffle(seed=ds.seed)
+        # Saved splits are indexable even when streaming is requested. Their take() can overrun.
+        if ds.streaming and not isinstance(dataset, Dataset):
             dataset = Dataset.from_list(list(dataset.take(ds.samples)), features=dataset.features)
         else:
-            if ds.shuffle:
-                dataset = dataset.shuffle(seed=ds.seed)
             actual_samples = min(ds.samples, len(dataset))
             if actual_samples < ds.samples:
                 logger.warning(
