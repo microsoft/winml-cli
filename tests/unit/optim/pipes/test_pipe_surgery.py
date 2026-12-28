@@ -502,17 +502,57 @@ class TestRemoveIsNaNInAttentionMask:
         assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
 
     @pytest.mark.parametrize(
-        "axis,fill_shape,removed",
-        [(-1, (1,), True), (1, (1, 1), True), (-2, (1, 1), True), (-1, (3, 1), False)],
+        "overridable,fill_shape", [(False, (4,)), (False, (3, 1)), (True, (3, 1))]
     )
-    def test_intermediate_logits_with_singleton_fill(self, axis, fill_shape, removed):
+    def test_initializer_logits_preserve_broadcast(self, overridable, fill_shape):
         model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        rng = np.random.default_rng(7)
+        logits = rng.standard_normal((3 if overridable else 1, 4), dtype=np.float32)
+        model.graph.initializer.append(numpy_helper.from_array(logits, "logits"))
+        feeds: list[dict[str, np.ndarray]] = [{}]
+        if overridable:
+            model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+            # The default fits the fill, but an override can expand a one-row batch.
+            feeds.append({"logits": logits[:1]})
+        else:
+            del model.graph.input[0]
+
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        expands = False
+        for feed in feeds:
+            expected = original.run(None, feed)[0]
+            np.testing.assert_array_equal(rewritten.run(None, feed)[0], expected)
+            expands |= expected.shape != feed.get("logits", logits).shape
+        if expands:
+            assert result == model
+        else:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize(
+        "opset,axis,fill_shape,removed",
+        [
+            (12, 1, (1, 1), True),
+            (12, -1, (1, 1), False),
+            (13, -1, (1, 1), False),
+            (17, -1, (1,), True),
+            (17, 1, (1, 1), True),
+            (17, -2, (1, 1), True),
+            (17, -1, (3, 1), False),
+        ],
+    )
+    def test_intermediate_logits_with_singleton_fill(self, opset, axis, fill_shape, removed):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        model.opset_import[0].version = opset
         graph = model.graph
         graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
-        if removed:
+        if fill_shape[0] == 1:
             graph.output[0].type.tensor_type.shape.dim[0].dim_param = "batch"
         graph.input.append(onnx.helper.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, [4]))
-        graph.node[0].attribute.append(onnx.helper.make_attribute("axis", axis))
+        # Exercise the installed schema's default by omitting the attribute when possible.
+        schema = onnx.defs.get_schema(graph.node[0].op_type, opset)
+        if axis != schema.attributes["axis"].default_value.i:
+            graph.node[0].attribute.append(onnx.helper.make_attribute("axis", axis))
         graph.node[0].input[0] = "combined"
         graph.node.insert(0, onnx.helper.make_node("Add", ["logits", "bias"], ["combined"]))
         result = self._rewrite(model)

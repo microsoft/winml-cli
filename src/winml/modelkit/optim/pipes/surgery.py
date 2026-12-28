@@ -276,6 +276,9 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
             Model with IsNaN guard patterns removed.
         """
         index = algebraic._GraphIndex.build(model)
+        # Softmax changed its default axis from 1 to -1 in opset 13.
+        opset = algebraic._strict_default_opset_version(model)
+        default_axis = 1 if opset is not None and opset < 13 else -1
         input_shapes = {
             value.name: algebraic._value_info_shape(value) for value in model.graph.input
         }
@@ -314,7 +317,7 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
                     # A valid Softmax axis proves a lower bound on rank even when
                     # the logits come from a dynamic intermediate. A singleton fill
                     # within that bound cannot expand any dimension.
-                    axis = algebraic._attribute(producer, "axis", -1)
+                    axis = algebraic._attribute(producer, "axis", default_axis)
                     min_rank = axis + 1 if axis >= 0 else -axis
                     if fill.size != 1 or fill.ndim > min_rank:
                         continue
