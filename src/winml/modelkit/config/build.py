@@ -683,6 +683,10 @@ def generate_onnx_build_config(
     compiled = is_compiled_onnx(onnx_path_resolved)
     quantized = False
     available_devices: list[str] = []
+    preserve_target = policy_overrides_config and (device is not None or ep is not None)
+    if policy_overrides_config and isinstance(override, WinMLBuildConfig):
+        # Keep typed sections until their runtime-only fields have been captured.
+        override = override.to_dict() | {"quant": override.quant, "compile": override.compile}
     if compiled:
         # Skip all stages — quant=None, compile=None
         config.quant = None
@@ -692,6 +696,27 @@ def generate_onnx_build_config(
         # Resolve quant + compile from device/precision policy
         from ..sysinfo.hardware import get_available_devices
 
+        # Complete a partially specified target before probing the host. An
+        # explicit saved device can be valid for a different deployment host.
+        saved = override.get("compile") if isinstance(override, dict) else None
+        if preserve_target and saved is not None and (device is None or ep is None):
+            fields = _compile_override_fields(saved)
+            saved_ep = normalize_ep_name(
+                cast("constants.EPNameOrAlias | None", fields.get("execution_provider"))
+            )
+            saved_device = fields.get("device", "auto")
+            if ep is not None:
+                selected = normalize_ep_name(cast("constants.EPNameOrAlias", ep))
+                supported = constants.EP_SUPPORTED_DEVICES.get(selected, ())
+                if saved_ep in (None, selected) and saved_device in supported:
+                    device = saved_device
+            elif (
+                device is not None
+                and saved_ep is not None
+                and saved_device in ("auto", device.lower())
+                and device.lower() in constants.EP_SUPPORTED_DEVICES.get(saved_ep, ())
+            ):
+                ep = saved_ep
         available_devices = get_available_devices()
         resolved_quant, resolved_compile = _resolve_quant_compile_config(
             available_devices=available_devices,
@@ -716,23 +741,22 @@ def generate_onnx_build_config(
 
     # Preserve sparse tuning options and explicit null stages.
     if override:
-        quant_override = override.get("quant") if isinstance(override, dict) else None
+        quant_override = override.get("quant") if isinstance(override, dict) else override.quant
+        if isinstance(quant_override, WinMLQuantizationConfig):
+            quant_override = vars(quant_override)
+            if isinstance(override, dict):
+                override = {**override, "quant": quant_override}
         if isinstance(override, dict):
             override = _deserialize_sparse_build_override(override)
             override.pop("export", None)
-            preserve_target = False
-            fallback_device = None
-            if policy_overrides_config:
-                preserve_target = compiled or device is not None or ep is not None
-                if config.compile is None and not compiled and device is not None and ep is None:
-                    fallback_device = device.lower()
+            if policy_overrides_config and compiled:
+                override.pop("compile", None)
             if "compile" in override:
                 original_target = _compile_target(config.compile)
                 config = _merge_compile_override(
                     config,
                     override.pop("compile"),
                     preserve_target=preserve_target,
-                    fallback_device=fallback_device,
                     bind_auto_device=True,
                 )
                 provider, target_device = _compile_target(config.compile)
@@ -780,14 +804,17 @@ def generate_onnx_build_config(
                 if quantized:
                     override.pop("skip_optimize", None)
                 precision_fields = {"mode", "weight_type", "activation_type", "rtn_bits"}
-                # Tuning alone cannot enable a stage skipped by the target policy.
+                # Only an explicit target can suppress a tuning-only quant section.
                 tuning_only = isinstance(quant_override, dict) and precision_fields.isdisjoint(
                     quant_override
                 )
                 if (
                     compiled
                     or quantized
-                    or (config.quant is None and (precision_supplied or tuning_only))
+                    or (
+                        config.quant is None
+                        and (precision_supplied or (preserve_target and tuning_only))
+                    )
                 ):
                     override.pop("quant", None)
                 elif precision_supplied and isinstance(override.get("quant"), dict):
@@ -801,7 +828,7 @@ def generate_onnx_build_config(
             if policy_overrides_config and not provider:
                 # Tuning cannot create a compiler on a target without one.
                 config.compile = None
-            elif provider != "QNNExecutionProvider" or target_device != "npu":
+            elif provider != "QNNExecutionProvider" or target_device not in ("npu", "auto"):
                 settings.qnn_sdk_root = None
                 if settings.compiler == "qairt":
                     settings.compiler = EPConfig.compiler
@@ -890,23 +917,10 @@ def merge_export_overrides(
     return merged
 
 
-def _merge_compile_override(
-    config: WinMLBuildConfig,
-    override: WinMLCompileConfig | dict[str, Any] | None,
-    *,
-    preserve_target: bool = False,
-    fallback_device: str | None = None,
-    bind_auto_device: bool = False,
-) -> WinMLBuildConfig:
-    """Merge a serialized compile section through its public flat schema."""
-    if override is None:
-        config.compile = None
-        return config
-    if preserve_target and config.compile is None and fallback_device is None:
-        return config
+def _compile_override_fields(override: WinMLCompileConfig | dict[str, Any]) -> dict[str, Any]:
+    """Read the effective target and options from typed or serialized compile settings."""
     if isinstance(override, WinMLCompileConfig):
-        config.compile = copy.deepcopy(override)
-        return config
+        override = vars(override)
     if not isinstance(override, dict):
         raise TypeError(
             "compile override must be a mapping, WinMLCompileConfig, or None, "
@@ -935,21 +949,27 @@ def _merge_compile_override(
             "execution_provider": target.ep,
             "device": target.device,
         }
-    if config.compile is None and fallback_device is not None:
-        # A device-only request can reuse a compatible saved EP on another host.
-        saved_ep = normalize_ep_name(
-            cast("constants.EPNameOrAlias | None", override.get("execution_provider"))
-        )
-        if (
-            not saved_ep
-            or fallback_device not in constants.EP_SUPPORTED_DEVICES.get(saved_ep, ())
-            or override.get("device", "auto") not in ("auto", fallback_device)
-        ):
-            return config
-        config.compile = WinMLCompileConfig.for_provider(saved_ep, device=fallback_device)
-        if config.compile is None:
-            return config
+    return override
 
+
+def _merge_compile_override(
+    config: WinMLBuildConfig,
+    override: WinMLCompileConfig | dict[str, Any] | None,
+    *,
+    preserve_target: bool = False,
+    bind_auto_device: bool = False,
+) -> WinMLBuildConfig:
+    """Merge a serialized compile section through its public flat schema."""
+    if override is None:
+        config.compile = None
+        return config
+    if preserve_target and config.compile is None:
+        return config
+    if isinstance(override, WinMLCompileConfig) and not preserve_target:
+        config.compile = copy.deepcopy(override)
+        return config
+
+    override = _compile_override_fields(override)
     merged = config.compile.to_dict() if config.compile is not None else {}
     binding = merged.get("ep_device") or {}
     provider = binding.get("ep", merged.get("execution_provider"))
@@ -960,7 +980,7 @@ def _merge_compile_override(
     # Keep the resolved ONNX device when a saved target leaves it unpinned.
     if bind_auto_device and not provider_changed and device and override.get("device") == "auto":
         override = {**override, "device": device}
-        if target is not None:
+        if override.get("ep_device") is not None:
             override["ep_device"]["device"] = device
         # A serialized AUTO option must not override the resolved device at session creation.
         options = override.get("provider_options")
@@ -976,15 +996,29 @@ def _merge_compile_override(
         # A new provider can require a different device. Let it resolve the
         # default unless this override specifies a device explicitly.
         merged.pop("device", None)
-    if target_changed:
+    if target_changed and bind_auto_device and not preserve_target:
+        # Start with the winning provider's own defaults (including discovered files).
+        new_device = override.get("device")
+        winner = WinMLCompileConfig.for_provider(
+            override.get("execution_provider", provider),
+            device=None if new_device == "auto" else new_device,
+        )
+        merged = winner.to_dict() if winner is not None else {}
+    elif target_changed:
         # Drop options, file-backed keys and resolved bindings from the losing target.
         stale = override if preserve_target else merged
         for key in ("provider_options", "provider_option_file_keys", "ep_device"):
             stale.pop(key, None)
     defaults = merged.get("provider_options")
+    inherited_files = set(merged.get("provider_option_file_keys", ()))
     merged.update(override)
     if isinstance(defaults, dict) and isinstance(override.get("provider_options"), dict):
         merged["provider_options"] = defaults | override["provider_options"]
+    if bind_auto_device and "provider_option_file_keys" in override:
+        inherited_files.difference_update(override.get("provider_options") or {})
+        merged["provider_option_file_keys"] = inherited_files.union(
+            override["provider_option_file_keys"]
+        )
     config.compile = WinMLCompileConfig.from_dict(merged)
     return config
 
