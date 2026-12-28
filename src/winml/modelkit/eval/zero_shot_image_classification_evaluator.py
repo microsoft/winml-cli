@@ -82,7 +82,8 @@ class WinMLZeroShotImageClassificationEvaluator(WinMLEvaluator):
         for sample in tqdm(self.data, desc="Evaluating", unit="sample"):
             image = sample.get(self._image_col)
             label_idx = sample.get(self._label_col)
-            if image is None or label_idx is None:
+            # ClassLabel reserves -1 for missing labels, not the last class.
+            if image is None or label_idx is None or label_idx == -1:
                 continue
 
             results = self.pipe(image, candidate_labels=self._candidate_labels)
