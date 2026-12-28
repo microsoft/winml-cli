@@ -12,6 +12,7 @@ operate on.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from random import Random
 from typing import Any
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from winml.modelkit.datasets.mask_generation import (
     _bbox_from_mask,
     _foreground_point,
 )
+from winml.modelkit.quant import WinMLQuantizationConfig
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +321,24 @@ class TestFilteredCalibration:
             assert reader.get_next() is None
             reader.rewind()
         assert len(reader) == reader.max_samples
+
+    @pytest.mark.parametrize("consumed", [0, 1])
+    def test_copy_quantization_config_preserves_reader_position(self, consumed):
+        fake = _build_fake_ds(n_rows=3)
+        fake[0]["mask"] = PILImage.new("L", fake[0]["image"].size)
+        fake[2]["mask"] = _make_pil(np.roll(np.asarray(fake[2]["mask"]), 3, axis=0))
+        reader = self._reader(fake, "gt_mask", max_samples=2)
+        config = WinMLQuantizationConfig(calibration_data=reader)
+        for _ in range(consumed):
+            assert reader.get_next() is not None
+
+        copied = deepcopy(config).calibration_data
+        assert copied is not None and copied is not reader
+        expected = np.asarray(fake[consumed + 1]["mask"]) > 0
+        for current in (copied, reader):
+            feed = current.get_next()
+            assert feed is not None
+            np.testing.assert_array_equal(feed["gt_mask"], expected)
 
     @pytest.mark.parametrize("rows", [0, 2])
     def test_no_valid_samples_exhausts_without_random_fallback(self, rows):

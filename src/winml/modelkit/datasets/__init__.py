@@ -29,7 +29,7 @@ from .text import TextDataset
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Set
+    from collections.abc import Set
 
     import numpy as np
 
@@ -67,14 +67,14 @@ def _resolve_dataset_class(task: str) -> tuple[type, str]:
     return TASK_DATASET_MAPPING[task], task
 
 
-def _iter_calibration_samples(dataset: Any) -> Iterator[dict[str, Any]]:
-    """Use the dataset's filtered view when its indexed rows include rejected candidates."""
-    iter_valid = getattr(dataset, "iter_valid", None)
-    if callable(iter_valid):
-        yield from iter_valid()
-    else:
-        for index in range(len(dataset)):
-            yield dataset[index]
+def _next_calibration_sample(dataset: Any, start: int = 0) -> tuple[dict[str, Any] | None, int]:
+    """Return the next unfiltered sample and the row to resume from."""
+    stop = len(dataset)
+    for index in range(start, stop):
+        sample = dataset[index]
+        if sample is not None:
+            return sample, index + 1
+    return None, stop
 
 
 def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
@@ -88,7 +88,7 @@ def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
     if not input_names:
         return True
     try:
-        sample = next(_iter_calibration_samples(dataset), None)
+        sample, _ = _next_calibration_sample(dataset)
     except Exception:
         return True
     return sample is None or bool(set(sample.keys()) & input_names)
@@ -243,6 +243,9 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         self.max_samples = max_samples
         self.exclude_keys = frozenset(exclude_keys) if exclude_keys else self.DEFAULT_EXCLUDE_KEYS
         self._index = 0
+        # Keep the source row separate from the valid sample count so configs can
+        # copy a reader mid-calibration without copying a live generator.
+        self._next_row = 0
 
         # Extract io_config from ONNX model for sequence length, dtype casting, and input filtering
         self._io_config: dict | None = None
@@ -271,7 +274,6 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
             task,
             len(self),
         )
-        self._samples = _iter_calibration_samples(self._dataset)
 
     def _extract_io_config(self, model_path: Any) -> dict | None:
         """Extract io_config from ONNX model for shape and dtype.
@@ -310,10 +312,10 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         Uses format_data() to filter to valid ONNX inputs and cast to
         expected dtypes (e.g., int64 -> int32 for QNN compatibility).
         """
-        if self._index >= len(self):
+        if self._index >= self.max_samples:
             return None
 
-        sample = next(self._samples, None)
+        sample, self._next_row = _next_calibration_sample(self._dataset, self._next_row)
         if sample is None:
             return None
         self._index += 1
@@ -327,7 +329,7 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
     def rewind(self) -> None:
         """Reset to beginning."""
         self._index = 0
-        self._samples = _iter_calibration_samples(self._dataset)
+        self._next_row = 0
 
     def __len__(self) -> int:
         """Return the sample limit. Lazy filtering can yield fewer samples."""
