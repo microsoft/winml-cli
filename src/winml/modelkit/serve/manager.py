@@ -401,7 +401,14 @@ class ModelSlotManager:
                 alias=alias,
                 description=description,
             )
+            previous = self._slots.get(model_id)
             self._slots[model_id] = slot
+            # A concurrent borrow can finish before or after publication. Its
+            # replacement needs its own timer even if nobody borrows it again.
+            if previous is not None and (previous.refcount or previous.expiry_task is not None):
+                if previous.expiry_task is not None:
+                    previous.expiry_task.cancel()
+                self._schedule_expiry(slot)
             logger.info("ModelSlotManager: loaded %s (alias=%s)", model_id, alias)
 
     # ------------------------------------------------------------------
@@ -529,14 +536,16 @@ class ModelSlotManager:
                 return
             slot.refcount = max(0, slot.refcount - 1)
             slot.last_used = time.monotonic()
+            self._schedule_expiry(slot)
 
-            if slot.refcount == 0 and self._idle_timeout > 0:
-                # Cancel any previous expiry task to avoid leaked timers
-                if slot.expiry_task and not slot.expiry_task.done():
-                    slot.expiry_task.cancel()
-                slot.expiry_task = asyncio.get_running_loop().create_task(
-                    self._expire_slot(slot.model_id, self._idle_timeout)
-                )
+    def _schedule_expiry(self, slot: ModelSlot) -> None:
+        """Arm an idle slot's timer while holding the manager lock."""
+        if slot.refcount == 0 and self._idle_timeout > 0:
+            if slot.expiry_task is not None:
+                slot.expiry_task.cancel()
+            slot.expiry_task = asyncio.create_task(
+                self._expire_slot(slot.model_id, self._idle_timeout)
+            )
 
     async def _expire_slot(self, model_id: str, delay: float) -> None:
         try:

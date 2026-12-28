@@ -52,6 +52,7 @@ def test_old_idle_timer_cannot_evict_reloaded_model(
                 await slots.load_model("b")
             assert slots.get_engine("a") is None
             await slots.load_model("a")
+            assert slots._slots["a"].expiry_task is None
             async with slots.borrow("a", load_if_missing=False) as replacement:
                 assert replacement is not original
             current_timer = slots._slots["a"].expiry_task
@@ -71,8 +72,12 @@ def test_old_idle_timer_cannot_evict_reloaded_model(
     asyncio.run(exercise())
 
 
-def test_late_release_cannot_start_idle_timer_on_active_replacement(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "borrow_replacement, timeout, release_early",
+    [(True, 10, False), (False, 10, False), (False, 0, False), (False, 10, True)],
+)
+def test_racing_release_preserves_replacement_timer_and_refcount(
+    monkeypatch: pytest.MonkeyPatch, borrow_replacement: bool, timeout: int, release_early: bool
 ) -> None:
     from contextlib import AsyncExitStack
 
@@ -81,6 +86,11 @@ def test_late_release_cannot_start_idle_timer_on_active_replacement(
     async def exercise() -> None:
         started = asyncio.Event()
         resume = asyncio.Event()
+        expire = asyncio.Event()
+
+        async def wait_for_expiry(delay: float) -> None:
+            assert delay == timeout
+            await expire.wait()
 
         async def load(_executor, callback) -> None:
             if not started.is_set():
@@ -89,19 +99,43 @@ def test_late_release_cannot_start_idle_timer_on_active_replacement(
             callback()
 
         monkeypatch.setattr(asyncio.get_running_loop(), "run_in_executor", load)
-        slots = manager.ModelSlotManager(idle_timeout_sec=10)
+        monkeypatch.setattr(manager.asyncio, "sleep", wait_for_expiry)
+        slots = manager.ModelSlotManager(idle_timeout_sec=timeout)
         explicit_load = asyncio.create_task(slots.load_model("a"))
         await started.wait()
-        async with AsyncExitStack() as earlier:
+        async with AsyncExitStack() as earlier, AsyncExitStack() as current:
             original = await earlier.enter_async_context(slots.borrow("a"))
+            if release_early:
+                await earlier.aclose()
+                old_timer = slots._slots["a"].expiry_task
+                assert old_timer is not None
             resume.set()
             await explicit_load
-            async with slots.borrow("a", load_if_missing=False) as replacement:
-                assert original is not replacement
-                await earlier.aclose()
-                assert slots._slots["a"].expiry_task is None
+            replacement = slots._slots["a"]
+            assert original is not replacement.engine
+            initial_timer = replacement.expiry_task
+            if release_early:
+                assert old_timer is not initial_timer
+                assert old_timer.cancelling() or old_timer.done()
+            if borrow_replacement:
+                await current.enter_async_context(slots.borrow("a", load_if_missing=False))
+            await earlier.aclose()
+            if borrow_replacement:
+                assert replacement.refcount == 1
+                assert replacement.expiry_task is None
                 with pytest.raises(RuntimeError, match="in use"):
                     await slots.unload_model("a")
-        await slots.unload_model("a")
+            else:
+                assert replacement.expiry_task is initial_timer
+
+        assert replacement.refcount == 0
+        if timeout:
+            assert replacement.expiry_task is not None
+            expire.set()
+            await replacement.expiry_task
+        else:
+            assert replacement.expiry_task is None
+            await slots.unload_model("a")
+        assert slots.get_engine("a") is None
 
     asyncio.run(exercise())
