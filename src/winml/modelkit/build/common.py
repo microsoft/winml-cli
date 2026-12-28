@@ -18,7 +18,7 @@ import os
 import shutil
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from ..config import WinMLBuildConfig
 
 logger = logging.getLogger(__name__)
+
+_PUBLICATION_TIMEOUT = 60  # seconds
 
 
 def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
@@ -168,35 +170,15 @@ def _build_workspace(
         cleanup.update(sidecars.values())
 
     compiling = not skip_build and config.compile is not None
+    if not rebuild and final.exists() and config.convert is None:
+        # Reuse still validates the request inside the pipeline, without a write lock.
+        yield output_dir
+        return
     lock = output_dir / ".winml-rebuild.lock"
     if lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_nlink > 1)):
         raise ValueError(f"Cannot use a linked or non-file publication lock: {lock}")
-    if not rebuild:
-        # A first writer can build directly in an empty directory while holding
-        # the same lock as staged publishers. Shared directories need staging.
-        if lock.exists():
-            siblings = _surviving_dependencies(output_dir, set(), preflight=True)
-            if any(lock.resolve() in retained for retained in siblings.values()):
-                raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
-        with FileLock(lock):
-            if final.exists():
-                # Reused CLI builds may still convert the cached model.
-                if config.convert is not None:
-                    neighbors = _surviving_dependencies(output_dir, set())
-                    for path in metadata:
-                        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
-                            raise ValueError(f"Cannot overwrite a linked build destination: {path}")
-                        if any(path.resolve() in dep for dep in neighbors.values()):
-                            raise ValueError(f"Conversion would overwrite a protected file: {path}")
-                yield output_dir
-                return
-            if not any(
-                p != lock and not p.name.startswith(".winml-rebuild-") for p in output_dir.iterdir()
-            ):
-                yield output_dir
-                return
-
     protected: set[Path] = set()
+    contexts: set[str] = set()
     if source is not None:
         resolved = source.resolve()
         if rebuild and any(resolved == stage.resolve() for stage in stages):
@@ -208,6 +190,38 @@ def _build_workspace(
         roots = {source.parent, resolved.parent, lexical_parent}
         weights, contexts = _rebuild_dependencies(source)
         protected.update((root / name).resolve() for root in roots for name in weights | contexts)
+
+    if lock.resolve() in protected:
+        raise ValueError(f"Publication lock conflicts with input: {lock}")
+    if not rebuild and (final.exists() or (not compiling and not contexts)):
+        if lock.exists():
+            siblings = _surviving_dependencies(output_dir, set(), preflight=True)
+            if any(lock.resolve() in retained for retained in siblings.values()):
+                raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
+        with FileLock(lock).acquire(timeout=_PUBLICATION_TIMEOUT):
+            if final.exists():
+                # A cache hit may still convert the final graph to a different format.
+                if config.convert is not None:
+                    for retained in _surviving_dependencies(output_dir, set()).values():
+                        protected.update(retained)
+                    for path in metadata:
+                        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+                            raise ValueError(f"Cannot overwrite a linked build destination: {path}")
+                        if path.resolve() in protected:
+                            raise ValueError(f"Conversion would overwrite a protected file: {path}")
+                yield output_dir
+                return
+            # Only simple first builds can write directly into an empty directory.
+            if (
+                not compiling
+                and not contexts
+                and not any(
+                    p != lock and not p.name.startswith(".winml-rebuild-")
+                    for p in output_dir.iterdir()
+                )
+            ):
+                yield output_dir
+                return
 
     active = stages.copy()
     prequantized = source is not None and is_quantized_onnx(source)
@@ -246,6 +260,8 @@ def _build_workspace(
 
     excluded = stages if rebuild else active
     for graph, retained in _surviving_dependencies(output_dir, excluded, preflight=True).items():
+        if lock.resolve() in retained:
+            raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
         if retained & writes:
             raise ValueError(
                 f"Rebuild would overwrite files used by {graph}. Choose another output directory."
@@ -259,7 +275,18 @@ def _build_workspace(
     plan = _StagedRebuild(
         output_dir, protected, stale, set(), lock, source, None if rebuild else final
     )
-    with plan.stage(reserved=stages | active_sidecars | set(metadata)) as staging:
+    reserved = stages | active_sidecars | set(metadata)
+    with plan.stage(reserved=reserved) as staging:
+        # Preserve a first-build input copy only for standalone output directories.
+        if source is not None and not rebuild and not prefix:
+            copy = output_dir / source.name
+            data = copy.with_name(copy.name + ".data")
+            if copy not in reserved and not any(
+                path.exists(follow_symlinks=False)
+                for path in (copy, data, staging / copy.name, staging / data.name)
+            ):
+                copy_onnx_model(staging.parent / "input" / source.name, staging / copy.name)
+                plan.stale.add(copy)
         yield staging
 
 
@@ -342,6 +369,15 @@ class _StagedRebuild:
         return {target: path for target, path in files.items() if path.resolve() not in private}
 
     @contextmanager
+    def _locked(self) -> Iterator[None]:
+        if self.lock is None:
+            yield
+            return
+        self._check_target(self.lock)
+        with FileLock(self.lock).acquire(timeout=_PUBLICATION_TIMEOUT):
+            yield
+
+    @contextmanager
     def stage(self, *, reserved: set[Path] | None = None) -> Iterator[Path]:
         """Build privately on the destination volume and restore previous files on failure."""
         with tempfile.TemporaryDirectory(
@@ -350,9 +386,11 @@ class _StagedRebuild:
             stage = Path(temporary) / "artifacts"
             stage.mkdir()
             if self.source is not None:
-                self.skip.update(
-                    _stage_input(self.source, stage, self.output_dir, reserved or self.stale)
-                )
+                # Copy the graph and dependencies from one published generation.
+                with self._locked():
+                    self.skip.update(
+                        _stage_input(self.source, stage, self.output_dir, reserved or self.stale)
+                    )
             yield stage
 
             files = self._artifacts(stage)
@@ -363,29 +401,39 @@ class _StagedRebuild:
                 self._check_target(target)
 
             # Different cache keys can publish the same provider-selected filename.
-            if self.lock is not None:
-                if self.lock in targets:
-                    raise ValueError(f"Build artifact conflicts with publication lock: {self.lock}")
-                self._check_target(self.lock)
-            with FileLock(self.lock) if self.lock is not None else nullcontext():
+            if self.lock in targets:
+                raise ValueError(f"Build artifact conflicts with publication lock: {self.lock}")
+            with self._locked():
+                for name in self.skip:
+                    target = self.output_dir / name
+                    snapshot = stage.parent / "input" / name
+                    if not target.is_file() or not filecmp.cmp(target, snapshot, shallow=False):
+                        raise ValueError(f"Input context changed during build: {target}")
                 # A competing build may have published a graph since preflight.
                 excluded = {p for p in self.stale & targets if p.suffix.lower() == ".onnx"}
                 for dependencies in _surviving_dependencies(self.output_dir, excluded).values():
                     self.protected.update(dependencies)
-                self._publish(files, targets, Path(temporary))
+                self._publish(files, targets)
 
-    def _publish(self, files: dict[Path, Path], targets: set[Path], temporary: Path) -> None:
+    def _publish(self, files: dict[Path, Path], targets: set[Path]) -> None:
         for target in targets:
             self._check_target(target)
-        backups: dict[Path, Path] = {}
-        published: list[Path] = []
+        # Staging is removed on every exit. Keep originals outside it until
+        # publication or rollback completes, with paths intact for recovery.
+        backup_dir: Path | None = None
+        undo: dict[Path, Path | None] = {}
         created: list[Path] = []
         try:
             for target in targets:
                 if target.exists():
-                    saved = temporary / str(len(backups))
+                    if backup_dir is None:
+                        backup_dir = Path(
+                            tempfile.mkdtemp(dir=self.output_dir, prefix=".winml-rebuild-backup-")
+                        )
+                    saved = backup_dir / target.relative_to(self.output_dir)
+                    saved.parent.mkdir(parents=True, exist_ok=True)
                     target.replace(saved)
-                    backups[target] = saved
+                    undo[target] = saved
             # Publish binaries and weights before the graphs that reference them.
             for target in sorted(files, key=lambda p: p.suffix.lower() == ".onnx"):
                 for relative in reversed(target.relative_to(self.output_dir).parents):
@@ -394,15 +442,30 @@ class _StagedRebuild:
                         parent.mkdir()
                         created.append(parent)
                 files[target].replace(target)
-                published.append(target)
-        except BaseException:
-            for target in reversed(published):
-                target.unlink(missing_ok=True)
-            for target, saved in backups.items():
-                saved.replace(target)
+                undo.setdefault(target, None)
+        except BaseException as failure:
+            errors = []
+            for target, original in reversed(undo.items()):
+                try:
+                    if original is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        original.replace(target)
+                except OSError as error:
+                    action = f"restore {target} from {original}" if original else f"remove {target}"
+                    errors.append(f"{action}: {error}")
             for directory in reversed(created):
-                directory.rmdir()
+                try:
+                    directory.rmdir()
+                except OSError as error:
+                    errors.append(f"remove {directory}: {error}")
+            if errors:
+                raise OSError(f"{failure}, rollback incomplete: {', '.join(errors)}") from failure
+            if backup_dir is not None:
+                shutil.rmtree(backup_dir)
             raise
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir)
 
 
 @dataclass

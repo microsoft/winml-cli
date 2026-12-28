@@ -178,6 +178,35 @@ def test_provider_outputs_preserve_weights_before_cleanup(
     assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
 
 
+@pytest.mark.parametrize("failure", [False, True])
+def test_direct_writer_holds_lock_until_exit(tmp_path: Path, failure: bool) -> None:
+    from filelock import Timeout
+
+    from winml.modelkit.build.common import _build_workspace
+
+    config = _config()
+    config.compile = None
+    lock = FileLock(tmp_path / ".winml-rebuild.lock")
+
+    def write() -> None:
+        with _build_workspace(
+            tmp_path, prefix="", stage_prefix="", config=config, rebuild=False
+        ) as work:
+            assert work == tmp_path
+            with pytest.raises(Timeout), lock.acquire(timeout=0):
+                pytest.fail("competing writer entered a direct build")
+            if failure:
+                raise RuntimeError("stage failed")
+
+    if failure:
+        with pytest.raises(RuntimeError, match="stage failed"):
+            write()
+    else:
+        write()
+    with lock.acquire(timeout=0):
+        assert lock.is_locked
+
+
 def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
     source = tmp_path / "source.onnx"
     _save_graph(source)
@@ -273,6 +302,29 @@ def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path
     assert not (tmp_path / "input.onnx.data").exists()
     assert not stale.exists()
     assert not (tmp_path / "nested" / "provider.lock").exists()
+
+
+def test_snapshot_holds_directory_lock_but_releases_it_for_compilation(tmp_path: Path) -> None:
+    from filelock import Timeout
+
+    from winml.modelkit.build.common import _stage_input, _StagedRebuild
+
+    source = tmp_path / "source.onnx"
+    _save_graph(source, "weights.bin")
+    lock = tmp_path / ".winml-rebuild.lock"
+    plan = _StagedRebuild(tmp_path, set(), set(), set(), lock, source)
+
+    def snapshot(path: Path, stage: Path, directory: Path, reserved: set[Path]) -> set[Path]:
+        with pytest.raises(Timeout), FileLock(lock).acquire(timeout=0):
+            pytest.fail("a second publisher acquired the lock during snapshot")
+        return _stage_input(path, stage, directory, reserved)
+
+    with (
+        patch("winml.modelkit.build.common._stage_input", side_effect=snapshot),
+        plan.stage() as stage,
+        FileLock(lock).acquire(timeout=0),
+    ):
+        assert onnx.load(stage.parent / "input" / source.name) == onnx.load(source)
 
 
 def test_repeated_builds_keep_compiler_intermediates_private(tmp_path: Path) -> None:
@@ -424,3 +476,50 @@ def test_staged_rebuild_rolls_back_failed_publication(
         (stage / "nested" / "new.bin").touch()
 
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+def test_incomplete_rollback_keeps_recovery_files_and_restores_other_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    final = tmp_path / "model.onnx"
+    previous = tmp_path / "nested" / "runtime.bin"
+    previous.parent.mkdir()
+    _save_graph(final)
+    _save_graph(previous)
+    original = previous.read_bytes()
+    added = tmp_path / "new.bin"
+    publication_error = OSError("publication failed")
+    replace, unlink = Path.replace, Path.unlink
+    with (
+        pytest.raises(OSError, match="rollback incomplete") as error,
+        _StagedRebuild(tmp_path, set(), {final}, set()).stage() as stage,
+    ):
+
+        def fail_replace(path: Path, target: Path) -> Path:
+            if path == stage / final.name:
+                raise publication_error
+            if target == previous and not path.is_relative_to(stage):
+                raise PermissionError("restore failed")
+            return replace(path, target)
+
+        def fail_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == added:
+                raise PermissionError("unlink failed")
+            unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "replace", fail_replace)
+        monkeypatch.setattr(Path, "unlink", fail_unlink)
+        _save_graph(stage / final.name)
+        (stage / added.name).touch()
+        (stage / previous.parent.name).mkdir()
+        (stage / previous.relative_to(tmp_path)).write_bytes(final.read_bytes())
+
+    assert error.value.__cause__ is publication_error
+    assert final.is_file()
+    assert str(added) in str(error.value)
+    (recovery,) = tmp_path.glob(".winml-rebuild-backup-*")
+    saved = recovery / previous.relative_to(tmp_path)
+    assert saved.read_bytes() == original
+    assert str(saved) in str(error.value)
