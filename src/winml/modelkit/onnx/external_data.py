@@ -239,6 +239,10 @@ def copy_onnx_model(
     2. Single external data file: copy .data file + patch .onnx location field.
     3. Multiple external data files: load full model and re-save consolidated.
 
+    During consolidation, sparse components and function tensors that ONNX
+    cannot externalize stay inline. The serialized graph, including those
+    tensors, must fit below the 2 GiB protobuf limit.
+
     Args:
         src: Source ONNX model path.
         dst: Destination ONNX model path.
@@ -296,6 +300,9 @@ def copy_onnx_model(
         else:
             # Multiple files — consolidate into one
             _copy_consolidate(src, dst)
+    except ONNXSaveError:
+        # save_onnx handles publication and rollback for consolidated models.
+        raise
     except OSError as e:
         # A failed copy (commonly disk-full) can leave a truncated destination
         # and/or .data sidecar behind. Remove them and surface a clear error

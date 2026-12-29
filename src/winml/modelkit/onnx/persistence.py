@@ -560,6 +560,10 @@ def save_onnx(
             threshold_size <= 0 or get_model_size(model) >= threshold_size
         )
 
+    if save_external and ext_path.is_symlink():
+        raise ONNXSaveError(
+            f"Cannot write external weights through a symbolic link: {ext_path}", path=path
+        )
     if save_external and ext_path.resolve() == destination:
         raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
     if save_external and existing is not None and existing.st_nlink > 1 and ext_path.is_file():

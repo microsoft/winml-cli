@@ -396,6 +396,32 @@ class TestCopyOnnxModel:
             assert not tensor.external_data
             np.testing.assert_array_equal(numpy_helper.to_array(tensor), expected)
 
+    def test_rejected_consolidation_preserves_linked_destination(self, tmp_path: Path) -> None:
+        src = tmp_path / "src.onnx"
+        model = _make_small_model()
+        model.graph.initializer.append(numpy_helper.from_array(np.arange(3), name="other"))
+        onnx.save_model(
+            model, src, save_as_external_data=True, all_tensors_to_one_file=False, size_threshold=0
+        )
+        dst = tmp_path / "dst.onnx"
+        sidecar = dst.with_name(f"{dst.name}.data")
+        onnx.save_model(
+            _make_small_model(),
+            dst,
+            save_as_external_data=True,
+            location=sidecar.name,
+            size_threshold=0,
+        )
+        alias = tmp_path / "alias.onnx"
+        alias.hardlink_to(dst)
+        original = dst.read_bytes(), sidecar.read_bytes()
+
+        with pytest.raises(ONNXSaveError, match="hard-linked graph"):
+            copy_onnx_model(src, dst)
+
+        assert (dst.read_bytes(), sidecar.read_bytes()) == original
+        assert dst.samefile(alias)
+
     def test_copy_creates_dst_dir(self, tmp_path: Path) -> None:
         """Destination directory is created if it doesn't exist."""
         model = _make_small_model()

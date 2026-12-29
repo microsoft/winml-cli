@@ -801,6 +801,31 @@ class TestSaveOnnx:
         assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
         assert load_onnx(source) == original
 
+    @pytest.mark.parametrize("dangling", [False, True])
+    def test_external_save_rejects_sidecar_symlink(
+        self, tmp_path: Path, dangling: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "model.onnx"
+        target = tmp_path / "weights.bin"
+        sidecar = path.with_suffix(".onnx.data")
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0, location=target.name)
+        if dangling:
+            target.unlink()
+        try:
+            sidecar.symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            monkeypatch.setattr(type(sidecar), "is_symlink", lambda p: p == sidecar)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir() if p != sidecar}
+
+        with pytest.raises(ONNXSaveError, match="symbolic link") as exc:
+            save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
+
+        assert exc.value.path == path
+        assert sidecar.is_symlink()
+        assert {p: p.read_bytes() for p in tmp_path.iterdir() if p != sidecar} == before
+
     @pytest.mark.parametrize("symlink", [False, True])
     def test_linked_graph_rejected_before_replacing_weights(
         self, tmp_path: Path, symlink: bool
