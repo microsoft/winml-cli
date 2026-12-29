@@ -259,9 +259,11 @@ the same model pattern more than once.
   the write lock. Publication rechecks live files, dependencies and digests
   while holding that lock. Large models and deep directory trees can delay
   unrelated model loads for the same user during this check and the swap.
-  Conversions also inspect neighboring MLIR and MLIR bytecode dependencies.
-  If inspection fails, use a separate output directory. Ordinary ONNX builds
-  do not require CGC for this check.
+  When replacing existing files, WinML also checks models in ancestor
+  directories and inspects MLIR and MLIR bytecode dependencies. If inspection
+  fails, use a separate output directory. Builds into new directories do not
+  require CGC for this check. Native compilation takes a shared lock. An
+  unrelated publisher may wait until compilation and loading finish.
 
 ### Using a read-only home directory
 

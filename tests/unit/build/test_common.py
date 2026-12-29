@@ -184,6 +184,46 @@ def test_provider_outputs_preserve_weights_before_cleanup(
     assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
 
 
+@pytest.mark.parametrize("neighbor", ["ancestor", "mlir", "mlirbc", "alias"])
+def test_overlapping_publication_preserves_graph_dependencies(
+    tmp_path: Path, neighbor: str
+) -> None:
+    from types import SimpleNamespace
+
+    from winml.modelkit.build.common import _StagedRebuild
+
+    out = tmp_path / "nested"
+    out.mkdir()
+    data = out / "model.onnx.data"
+    if neighbor == "ancestor":
+        _save_graph(tmp_path / "reference.onnx", data.relative_to(tmp_path).as_posix())
+    else:
+        _save_graph(out / "model.onnx", data.name)
+    target = data
+    tensors = [SimpleNamespace(file=data.name)]
+    if neighbor == "alias":
+        target = out / "model.mlir"
+        target.write_bytes(data.read_bytes())
+        try:
+            (out / "other.mlir").symlink_to(target)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            (out / "other.mlir").hardlink_to(target)
+        tensors = []
+    elif neighbor != "ancestor":
+        (out / f"other.{neighbor}").touch()
+    original = target.read_bytes()
+    stale = {target, out / "model.onnx"}
+    with (
+        patch("winml.modelkit.session.runtime_session._cgc_external_tensors", return_value=tensors),
+        pytest.raises(ValueError, match=r"protected file|linked or non-file"),
+        _StagedRebuild(out, set(), stale, set()).stage() as stage,
+    ):
+        (stage / target.name).write_bytes(original[::-1])
+    assert target.read_bytes() == original
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_first_build_only_publishes_complete_stages(tmp_path: Path, failure: bool) -> None:
     from winml.modelkit.build.common import _build_workspace
@@ -738,6 +778,35 @@ def test_publication_preserves_graph_and_sidecar_access(tmp_path: Path, custom: 
     with _StagedRebuild(tmp_path, set(), targets, set()).stage() as stage:
         _save_graph(stage / final.name, "model.onnx.data")
     assert {t: access(t) for t in targets} == before
+
+
+def test_linux_artifact_access_distinguishes_missing_acl_from_failed_copy(tmp_path: Path) -> None:
+    import errno
+    from unittest.mock import sentinel
+
+    from winml.modelkit.build import common
+
+    original, staged = tmp_path / "original", tmp_path / "staged"
+    original.touch()
+    staged.touch()
+    key = "system.posix_acl_access"
+    unsupported = OSError(errno.ENOTSUP, "no extended attributes")
+    missing = OSError(errno.ENODATA, "no access ACL")
+    with patch.object(common, "sys", platform="linux"), patch.object(common, "os") as fs:
+        fs.getxattr.side_effect = [unsupported, unsupported]
+        common._preserve_artifact_access(original, staged)
+        fs.removexattr.assert_not_called()
+
+        fs.getxattr.side_effect = [missing, sentinel.inherited]
+        common._preserve_artifact_access(original, staged)
+        fs.removexattr.assert_called_once_with(staged, key)
+
+        fs.getxattr.side_effect = [sentinel.original]
+        fs.setxattr.side_effect = unsupported
+        with pytest.raises(OSError) as failure:
+            common._preserve_artifact_access(original, staged)
+        assert failure.value is unsupported
+        fs.setxattr.assert_called_once_with(staged, key, sentinel.original)
 
 
 def test_input_replacement_during_snapshot_cannot_mix_graph_and_weights(tmp_path: Path) -> None:

@@ -160,10 +160,22 @@ def _preserve_artifact_access(original: Path, staged: Path) -> None:
         if (before.st_uid, before.st_gid) != (after.st_uid, after.st_gid):
             os.chown(staged, before.st_uid, before.st_gid)
         if sys.platform == "linux":
+            import errno
+
             key = "system.posix_acl_access"
-            if key in os.listxattr(original):
-                os.setxattr(staged, key, os.getxattr(original, key))
-            elif key in os.listxattr(staged):
+
+            def access_acl(path: Path) -> bytes | None:
+                try:
+                    return os.getxattr(path, key)
+                except OSError as error:
+                    if error.errno not in (errno.ENOTSUP, errno.ENODATA):
+                        raise
+                    return None
+
+            acl = access_acl(original)
+            if acl is not None:
+                os.setxattr(staged, key, acl)
+            elif access_acl(staged) is not None:
                 os.removexattr(staged, key)
         staged.chmod(stat.S_IMODE(before.st_mode))
 
@@ -237,7 +249,7 @@ def _surviving_dependencies(
     excluded: set[Path],
     *,
     preflight: bool = False,
-    converted: set[Path] | None = None,
+    targets: set[Path] | None = None,
 ) -> dict[Path, set[Path]]:
     """Protect surviving graphs, including nested aliases, relative to their own directory."""
     dependencies: dict[Path, set[Path]] = {}
@@ -247,7 +259,25 @@ def _surviving_dependencies(
         if not (preflight and isinstance(error, FileNotFoundError)):
             raise error
 
-    for root, dirs, files in output_dir.walk(follow_symlinks=True, on_error=scan_error):
+    replacing = targets is not None and any(target.is_file() for target in targets)
+
+    def directories() -> Iterator[tuple[Path, list[str], list[str]]]:
+        yield from output_dir.walk(follow_symlinks=True, on_error=scan_error)
+        if replacing:
+            # An ancestor graph can reference a weight in this output directory.
+            # Inspect direct children only, without walking unrelated subtrees.
+            for parent in output_dir.resolve().parents:
+                yield (
+                    parent,
+                    [],
+                    [
+                        p.name
+                        for p in parent.glob("*")
+                        if p.suffix.lower() in {".onnx", ".mlir", ".mlirbc"}
+                    ],
+                )
+
+    for root, dirs, files in directories():
         # Follow links to catch aliases of a stage, but visit a directory only once.
         try:
             resolved_root = root.resolve(strict=True)
@@ -267,8 +297,8 @@ def _surviving_dependencies(
         ]
         for name in files:
             graph = root / name
-            if converted and graph.suffix.lower() in {".mlir", ".mlirbc"}:
-                if graph not in converted and graph.is_file():
+            if replacing and graph.suffix.lower() in {".mlir", ".mlirbc"}:
+                if targets is not None and graph not in targets and graph.is_file():
                     from ..session.runtime_session import _cgc_external_tensors
 
                     try:
@@ -277,9 +307,11 @@ def _surviving_dependencies(
                         raise ValueError(
                             f"Cannot verify conversion dependencies of {graph}"
                         ) from error
-                    dependencies[graph] = {
-                        (graph.parent / tensor.file).resolve() for tensor in tensors
-                    }
+                    resolved = graph.resolve()
+                    retained = {resolved}
+                    for parent in {graph.parent, resolved.parent}:
+                        retained.update((parent / tensor.file).resolve() for tensor in tensors)
+                    dependencies[graph] = retained
                 continue
             if graph.suffix.lower() != ".onnx" or graph in excluded or not graph.is_file():
                 continue
@@ -666,8 +698,7 @@ class _StagedRebuild:
                 owned = set(reserved or ())
                 claims: dict[Path, set[str]] = {}
                 peers: list[Path] = []
-                converted = {t for t in targets if t.suffix.lower() in {".mlir", ".mlirbc"}}
-                surviving = _surviving_dependencies(self.output_dir, set(), converted=converted)
+                surviving = _surviving_dependencies(self.output_dir, set(), targets=targets)
                 for graph, dependencies in surviving.items():
                     if graph in excluded:
                         owned.update(dependencies)
@@ -675,11 +706,6 @@ class _StagedRebuild:
                     self.protected.update(dependencies)
                     if graph.name.endswith("model.onnx"):
                         peers.append(graph)
-                # A parent build can publish a nested provider file beside a child
-                # build. Only surviving final graphs can claim such files.
-                if reserved is not None and any(target.is_file() for target in targets):
-                    for parent in self.output_dir.resolve().parents:
-                        peers.extend(p for p in parent.glob("*model.onnx") if p.is_file())
                 for graph in peers:
                     prefix = graph.name.removesuffix("model.onnx")
                     peer = graph.with_name(prefix + MANIFEST_FILENAME)
