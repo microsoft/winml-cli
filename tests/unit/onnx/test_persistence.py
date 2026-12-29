@@ -1358,23 +1358,40 @@ class TestSaveOnnxDiskFull:
             assert load_onnx(path) == model
         assert other.read_bytes() == before
 
-    def test_failed_graph_replacement_restores_both_files(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("during_replace", [False, True])
+    def test_missing_file_ids_do_not_hide_failed_saves(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_replace: bool
     ) -> None:
+        import os
         from pathlib import Path
 
         path = tmp_path / "model.onnx"
         save_onnx(_make_model_with_initializer(), path, threshold_size=0)
         before = {p: p.read_bytes() for p in tmp_path.iterdir()}
         replace = Path.replace
+        original_stat = Path.stat
+
+        def without_file_id(target, **kwargs):
+            result = original_stat(target, **kwargs)
+            if target.suffix == path.suffix:
+                return os.stat_result((result.st_mode, 0, *result[2:]))
+            return result
 
         def fail_publication(sibling, destination):
             if destination == path:
                 raise PermissionError(errno.EACCES, "graph in use")
             return replace(sibling, destination)
 
-        monkeypatch.setattr(Path, "replace", fail_publication)
-        with pytest.raises(ONNXSaveError, match="graph in use"):
+        def fail_serialization(model):
+            raise EncodeError("serialization interrupted")
+
+        monkeypatch.setattr(Path, "stat", without_file_id)
+        if during_replace:
+            monkeypatch.setattr(Path, "replace", fail_publication)
+        else:
+            monkeypatch.setattr(onnx.ModelProto, "SerializeToString", fail_serialization)
+        error = "graph in use" if during_replace else "serialization interrupted"
+        with pytest.raises(ONNXSaveError, match=error):
             save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
         assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
 

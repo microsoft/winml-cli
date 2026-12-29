@@ -248,8 +248,8 @@ if sys.platform == "win32":
     def _create_graph_with_dacl(path: Path, candidate: Path) -> int:
         """Create a sibling with the existing graph's access rules from its first open."""
         import ctypes
+        import ctypes.wintypes as wintypes
         import msvcrt
-        from ctypes import wintypes
 
         class SecurityAttributes(ctypes.Structure):
             _fields_ = [
@@ -330,6 +330,7 @@ class _GraphFile(os.PathLike[str]):
     def __init__(self, path: Path, write: Callable[[bytes], int]) -> None:
         self.path = path
         self._write = write
+        self.published: bool | None = False
 
     @staticmethod
     @contextmanager
@@ -356,10 +357,30 @@ class _GraphFile(os.PathLike[str]):
                     and stat.S_ISREG(original.st_mode)
                 ):
                     _copy_graph_permissions(path, stream.fileno(), original)
-                yield _GraphFile(sibling, stream.write)
-            sibling.replace(path)
+                graph = _GraphFile(sibling, stream.write)
+                yield graph
+            graph._publish(path)
         except BaseException:
             _cleanup_partial_save(sibling)
+            raise
+
+    def _publish(self, destination: Path) -> None:
+        """Check the rename before cleanup can remove the staging name."""
+        try:
+            self.path.replace(destination)
+            self.published = True
+        except FileNotFoundError:
+            raise
+        except BaseException as failure:
+            # An interrupt can arrive after the rename. A successful same-directory
+            # rename consumes the staging name even on filesystems without file IDs.
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                self.published = True
+            except OSError as error:
+                self.published = None
+                failure.add_note(f"Cannot verify publication of {destination}: {error}")
             raise
 
     def __fspath__(self) -> str:
@@ -385,28 +406,16 @@ def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterat
     if sidecar.is_file():
         # ONNX requires a new path. Keep an existing sidecar until serialization succeeds.
         backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
-    staged = None
-    published = False
+    graph = None
     try:
         if backup is not None:
             sidecar.replace(backup)
         with _GraphFile.staged(path) as graph:
-            staged = graph.path.stat()
             yield graph
-        published = True
     except BaseException as failure:
-        # An interrupt can arrive after the rename succeeds but before Python
-        # observes its return. Only roll back weights for an unpublished graph.
-        if staged is not None:
-            try:
-                published = os.path.samestat(staged, path.stat(follow_symlinks=False))
-            except FileNotFoundError:
-                # No graph is present, so the sidecar must still roll back.
-                published = False
-            except OSError as error:
-                failure.add_note(f"Cannot verify publication of {path}: {error}. Backup: {backup}")
-                raise failure from error
-        if published:
+        if graph is not None and graph.published is not False:
+            if graph.published is None and backup is not None:
+                failure.add_note(f"Original weights retained at {backup}")
             raise
         try:
             for tensor, location, entries in markers.values():
@@ -432,7 +441,7 @@ def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterat
                 backup.parent.rmdir()
         raise
     finally:
-        if published and backup is not None:
+        if graph is not None and graph.published and backup is not None:
             backup.unlink()
             backup.parent.rmdir()
 

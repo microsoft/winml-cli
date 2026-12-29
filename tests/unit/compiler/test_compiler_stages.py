@@ -358,8 +358,13 @@ def create_epcontext_onnx(
 
 
 class TestCompileStageProcess:
-    def test_ensure_model_file_with_loaded_external_weights(self, tmp_path, monkeypatch):
-        """A modified model without a work directory must survive the temporary save."""
+    @pytest.mark.parametrize("compiler", ["ort", "ort_session"])
+    def test_private_model_workspace_with_loaded_external_weights(
+        self, tmp_path, monkeypatch, compiler
+    ):
+        """The temporary bundle survives compilation and the caller keeps the weights."""
+        import os
+
         import numpy as np
 
         from winml.modelkit.compiler import CompileContext, CompileStage
@@ -373,14 +378,33 @@ class TestCompileStageProcess:
         onnx.external_data_helper.set_external_data(weight, location="source.data")
         onnx.external_data_helper.save_external_data(weight, str(tmp_path))
         model.graph.initializer.append(weight)
-        context = CompileContext(model_path=source, model=model, config={})
+        context = CompileContext(model_path=source, model=model, config={"compiler": compiler})
         work = tmp_path / "work"
         work.mkdir()
         monkeypatch.setattr("tempfile.tempdir", str(work))
 
-        path = CompileStage()._ensure_model_file(context)
+        def compile_model(ctx, path):
+            assert path.parent.parent == work
+            if os.name == "posix":
+                assert path.parent.stat().st_mode & 0o077 == 0
+            assert onnx.load(path).graph.initializer[0].raw_data == weight.raw_data
+            ctx.output_path = tmp_path / "compiled.onnx"
+            create_simple_model(ctx.output_path)
 
-        assert onnx.load(path).graph.initializer[0].raw_data == weight.raw_data
+        stage = CompileStage()
+        method = "_compile_single_model" if compiler == "ort" else "_compile_shared_context"
+        monkeypatch.setattr(stage, method, compile_model)
+        result = stage.process(context)
+
+        assert result.output_path.is_file()
+        assert not list(work.iterdir())
+        assert model.graph.initializer[0] == weight
+
+        # Unloaded references cannot follow the modified graph to a new workspace.
+        model.graph.initializer[0].ClearField("raw_data")
+        with pytest.raises(ValueError, match="Load external weights"):
+            stage.process(context)
+        assert not list(work.iterdir())
         assert (tmp_path / "source.data").read_bytes() == weight.raw_data
 
     def test_ort_session_uses_inference_session_path(self, tmp_path):

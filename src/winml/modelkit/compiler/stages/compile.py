@@ -12,6 +12,8 @@ import shutil
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -19,7 +21,7 @@ import numpy as np
 from filelock import FileLock
 from onnx import AttributeProto
 
-from ...onnx import load_onnx, save_onnx
+from ...onnx import get_external_data_files, load_onnx, save_onnx
 from ...onnx.epcontext import select_main_epcontext_partition_name
 from ...session import (
     EPDeviceTarget,
@@ -33,6 +35,8 @@ from .base import BaseStage
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     import onnxruntime as ort
     from onnx import ModelProto
 
@@ -86,12 +90,13 @@ class CompileStage(BaseStage):
         start_time = time.time()
 
         try:
-            if context.use_inference_session or (
-                context.enable_ep_context and context.n_total_models > 1
-            ):
-                self._compile_shared_context(context)
-            else:
-                self._compile_single_model(context)
+            with self._ensure_model_file(context) as model_path:
+                if context.use_inference_session or (
+                    context.enable_ep_context and context.n_total_models > 1
+                ):
+                    self._compile_shared_context(context, model_path)
+                else:
+                    self._compile_single_model(context, model_path)
 
         except Exception as e:
             context.add_error(f"Compilation failed: {e}")
@@ -104,7 +109,7 @@ class CompileStage(BaseStage):
 
         return context
 
-    def _compile_single_model(self, context: CompileContext) -> None:
+    def _compile_single_model(self, context: CompileContext, model_path: Path) -> None:
         """Compile one model through the configured ModelCompiler or QAIRT backend."""
         compiler = context.config.get("compiler", "ort")
         if compiler == ORT_SESSION_COMPILER:
@@ -113,7 +118,6 @@ class CompileStage(BaseStage):
 
         output_dir = self._get_output_dir(context)
         context.log(f"Output directory: {output_dir}")
-        model_path = self._ensure_model_file(context)
         context.log(f"Model path: {model_path}")
 
         compile_cfg = WinMLCompileConfig.from_dict(context.config)
@@ -161,7 +165,7 @@ class CompileStage(BaseStage):
             context.session = None
             winml_session.reset()
 
-    def _compile_shared_context(self, context: CompileContext) -> None:
+    def _compile_shared_context(self, context: CompileContext, model_path: Path) -> None:
         """Compile through shared SessionOptions for multi-model and ORT-session flows."""
         import onnxruntime as ort
 
@@ -179,7 +183,6 @@ class CompileStage(BaseStage):
                 EPDeviceTarget(ep=context.execution_provider or "auto", device=ep_config.device)
             )
         ep_device = WinMLEPRegistry.instance().auto_device(target)
-        model_path = self._ensure_model_file(context)
         output_dir = self._get_output_dir(context)
         output_dir.mkdir(parents=True, exist_ok=True)
         configured_output = context.config.get("output_path")
@@ -253,24 +256,30 @@ class CompileStage(BaseStage):
         # Default: same directory as original input model
         return context.model_path.parent
 
-    def _ensure_model_file(self, context: CompileContext) -> Path:
-        """Ensure model is saved to a file."""
-        # If we have a modified model in context, save it
-        if context.model is not None:
-            if context.work_dir:
-                model_path = context.work_dir / "model_to_compile.onnx"
-            else:
-                # Remove only our placeholder so save_onnx sees a new graph path.
-                fd, path = tempfile.mkstemp(suffix=".onnx")
-                os.close(fd)
-                model_path = Path(path)
-                model_path.unlink()
-
+    @contextmanager
+    def _ensure_model_file(self, context: CompileContext) -> Iterator[Path]:
+        """Keep the input bundle alive through output publication and session reset."""
+        if context.model is None:
+            yield context.model_path
+        elif context.work_dir is not None:
+            model_path = context.work_dir / "model_to_compile.onnx"
             save_onnx(context.model, model_path)
-            return model_path
-
-        # Otherwise use original path
-        return context.model_path
+            yield model_path
+        else:
+            # Direct stage callers lack the compiler's private working directory.
+            # Saving can replace raw weights with temporary sidecar references.
+            with tempfile.TemporaryDirectory() as workspace:
+                model_path = Path(workspace) / "model_to_compile.onnx"
+                save_onnx(deepcopy(context.model), model_path)
+                for name in get_external_data_files(model_path):
+                    if (
+                        name != f"{model_path.name}.data"
+                        or not (model_path.parent / name).is_file()
+                    ):
+                        raise ValueError(
+                            "Load external weights before compiling without a work directory"
+                        )
+                yield model_path
 
     def _build_provider_options(self, context: CompileContext) -> dict[str, str]:
         """Build provider options from context config."""
