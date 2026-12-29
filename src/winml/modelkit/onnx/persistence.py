@@ -235,16 +235,16 @@ class _GraphFile(os.PathLike[str]):
         self.path = path
         self._write = write
 
-    @classmethod
+    @staticmethod
     @contextmanager
-    def staged(cls, path: Path) -> Iterator[_GraphFile]:
+    def staged(path: Path) -> Iterator[_GraphFile]:
         sibling = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="wb", dir=path.parent, suffix=path.suffix, delete=False
             ) as stream:
                 sibling = Path(stream.name)
-                yield cls(sibling, stream.write)
+                yield _GraphFile(sibling, stream.write)
             sibling.replace(path)
         except BaseException:
             _cleanup_partial_save(sibling)
