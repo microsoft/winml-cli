@@ -366,6 +366,36 @@ class TestCopyOnnxModel:
         weight = numpy_helper.to_array(loaded.graph.initializer[0])
         assert weight.shape == (4, 2)
 
+    def test_copy_consolidates_sparse_values_and_indices(self, tmp_path: Path) -> None:
+        src = tmp_path / "src" / "model.onnx"
+        src.parent.mkdir()
+        model = _make_small_model()
+        weight = model.graph.initializer.pop()
+        dense = numpy_helper.to_array(weight)
+        indices = np.flatnonzero(dense).astype(np.int64)
+        values = dense.ravel()[indices]
+        sparse = helper.make_sparse_tensor(
+            numpy_helper.from_array(values, name=weight.name),
+            numpy_helper.from_array(indices),
+            dense.shape,
+        )
+        for field in ("values", "indices"):
+            tensor = getattr(sparse, field)
+            external_data_helper.set_external_data(tensor, location=f"{field}.data")
+            external_data_helper.save_external_data(tensor, str(src.parent))
+            tensor.ClearField("raw_data")
+        model.graph.sparse_initializer.append(sparse)
+        onnx.save_model(model, src)
+
+        dst = tmp_path / "dst" / "copied.onnx"
+        copy_onnx_model(src, dst)
+
+        copied = onnx.load(dst, load_external_data=False).graph.sparse_initializer[0]
+        for tensor, expected in ((copied.values, values), (copied.indices, indices)):
+            assert not external_data_helper.uses_external_data(tensor)
+            assert not tensor.external_data
+            np.testing.assert_array_equal(numpy_helper.to_array(tensor), expected)
+
     def test_copy_creates_dst_dir(self, tmp_path: Path) -> None:
         """Destination directory is created if it doesn't exist."""
         model = _make_small_model()

@@ -353,5 +353,12 @@ def _copy_consolidate(src: Path, dst: Path) -> None:
     external data file.
     """
     logger.info("Consolidating %s external data files", src.name)
-    model = load_onnx(src, validate=False)  # loads all external data
+    model = load_onnx(src, validate=False)
+    # ONNX 1.20 skips sparse components and some function tensors on load.
+    # Inline any remaining references before leaving the source directory.
+    for tensor in _model_tensors(model):
+        if external_data_helper.uses_external_data(tensor):
+            external_data_helper.load_external_data_for_tensor(tensor, str(src.parent))
+            tensor.ClearField("data_location")
+            tensor.ClearField("external_data")
     save_onnx(model, dst, threshold_size=0, location=f"{dst.name}.data")

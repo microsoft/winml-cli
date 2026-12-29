@@ -129,8 +129,8 @@ def _raise_save_error(error: OSError, path: Path) -> NoReturn:
 def _graph_path(path: str | Path) -> Path:
     """Resolve the directory before ONNX can collapse '..' across a symlink.
 
-    Keep the final filename intact. A graph link uses weights beside the link
-    and saving replaces the link itself.
+    Keep the final filename intact. Loads resolve weights beside a graph link
+    and saves reject an existing link before writing.
     """
     path = Path(path)
     return path.parent.resolve() / path.name
@@ -245,8 +245,8 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
 
 if sys.platform == "win32":
 
-    def _create_graph_with_dacl(path: Path, candidate: Path) -> int:
-        """Create a sibling with the existing graph's access rules from its first open."""
+    def _create_with_dacl(path: Path, candidate: Path) -> int:
+        """Create a file with its predecessor's access rules from its first open."""
         import ctypes
         import ctypes.wintypes as wintypes
         import msvcrt
@@ -267,13 +267,14 @@ if sys.platform == "win32":
             wintypes.LPDWORD,
         ]
         security.restype = wintypes.BOOL
-        dacl_information = 4
+        # OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+        security_information = 1 | 2 | 4
         size = wintypes.DWORD()
-        security(str(path), dacl_information, None, 0, ctypes.byref(size))
+        security(str(path), security_information, None, 0, ctypes.byref(size))
         if not size.value:
             raise ctypes.WinError(ctypes.get_last_error())
         descriptor = ctypes.create_string_buffer(size.value)
-        if not security(str(path), dacl_information, descriptor, size, ctypes.byref(size)):
+        if not security(str(path), security_information, descriptor, size, ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
 
         attributes = SecurityAttributes(
@@ -304,7 +305,7 @@ if sys.platform == "win32":
 
 else:
 
-    def _copy_graph_permissions(path: Path, fd: int, original: os.stat_result) -> None:
+    def _copy_permissions(path: Path, fd: int, original: os.stat_result) -> None:
         """Restore the access ACL before widening the temporary file's group mask."""
         current = os.fstat(fd)
         if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
@@ -322,6 +323,21 @@ else:
             else:
                 os.setxattr(fd, key, acl)
         os.fchmod(fd, stat.S_IMODE(original.st_mode))
+
+
+def _create_replacement(path: Path, candidate: Path, original: os.stat_result) -> int:
+    """Preserve ownership and permissions before ONNX writes graph or weight bytes."""
+    if sys.platform == "win32":
+        fd = _create_with_dacl(path, candidate)
+    else:
+        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            _copy_permissions(path, fd, original)
+        except BaseException:
+            os.close(fd)
+            _cleanup_partial_save(candidate)
+            raise
+    return fd
 
 
 class _GraphFile(os.PathLike[str]):
@@ -344,19 +360,10 @@ class _GraphFile(os.PathLike[str]):
             if original is None or not stat.S_ISREG(original.st_mode):
                 # Apply the normal umask for a new graph. Never follow a final link.
                 stream = candidate.open("xb")
-            elif sys.platform == "win32":
-                stream = os.fdopen(_create_graph_with_dacl(path, candidate), "wb")
             else:
-                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                stream = os.fdopen(fd, "wb")
+                stream = os.fdopen(_create_replacement(path, candidate, original), "wb")
             with stream:
                 sibling = candidate
-                if (
-                    sys.platform != "win32"
-                    and original is not None
-                    and stat.S_ISREG(original.st_mode)
-                ):
-                    _copy_graph_permissions(path, stream.fileno(), original)
                 graph = _GraphFile(sibling, stream.write)
                 yield graph
             graph._publish(path)
@@ -404,14 +411,22 @@ def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterat
     }
     backup = None
     if sidecar.is_file():
-        # ONNX requires a new path. Keep an existing sidecar until serialization succeeds.
+        # ONNX appends to an existing file. Keep the old bytes until publication.
         backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
     graph = None
     try:
         if backup is not None:
             sidecar.replace(backup)
+            original = backup.lstat()
+            if stat.S_ISREG(original.st_mode):
+                os.close(_create_replacement(backup, sidecar, original))
         with _GraphFile.staged(path) as graph:
             yield graph
+            # The per-tensor cutoff can leave the model fully inline.
+            if backup is not None and not any(
+                uses_external_data(tensor) for tensor, _, _ in markers.values()
+            ):
+                sidecar.unlink(missing_ok=True)
     except BaseException as failure:
         if graph is not None and graph.published is not False:
             if graph.published is None and backup is not None:
@@ -462,10 +477,12 @@ def save_onnx(
     If any external weights are unloaded, preserve their references. Edits to
     externally marked weights can use a fresh sidecar. If the requested sidecar
     exists, edits stay inline. Existing sidecars are never copied to another
-    directory. Use ``copy_onnx_model`` for ordinary dense weights. Copy sparse
-    weights, local function graph initializers and function defaults separately.
+    directory. Use ``copy_onnx_model`` on the source path to carry external
+    weights, including sparse tensors and function defaults, to a new directory.
     To replace an existing graph, its external references must be available
-    beside the destination so overlap with the weights can be checked.
+    beside the destination so overlap with the weights can be checked. Saving
+    rejects symlink destinations. For a hard-linked graph, choose an unused
+    sidecar name to preserve the other links' weights.
 
     Args:
         model: The ``onnx.ModelProto`` to save.
@@ -494,18 +511,24 @@ def save_onnx(
         for entry in tensor.external_data
         if entry.key == "location"
     )
+    existing = None
+    with suppress(FileNotFoundError):
+        existing = path.lstat()
+    if existing is not None and stat.S_ISLNK(existing.st_mode):
+        raise ONNXSaveError(
+            f"Cannot write a graph or external weights through a symbolic link: {path}", path=path
+        )
     destination = path.resolve()
-    replacing = path.exists()
     for weight in weights:
         # A bare ModelProto does not retain its source directory. A missing
         # relative reference could be the very file we are about to replace.
-        if replacing and not weight.is_file():
+        if existing is not None and not weight.is_file():
             raise ONNXSaveError(
                 f"Cannot verify external weights at {weight} before replacing {path}. "
                 "Save to a new graph path or copy the weights first.",
                 path=path,
             )
-        if destination == weight.resolve() or (replacing and path.samefile(weight)):
+        if destination == weight.resolve() or (existing is not None and path.samefile(weight)):
             raise ONNXSaveError(f"Graph destination overlaps external weights: {path}", path=path)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -514,9 +537,8 @@ def save_onnx(
         missing = sorted(loc for loc in locations if not (path.parent / loc).is_file())
         if missing:
             logger.warning(
-                "External data missing beside %s: %s. Use copy_onnx_model for ordinary dense "
-                "weights. Copy sparse weights, local function graph initializers and function "
-                "defaults separately.",
+                "External data missing beside %s: %s. Use copy_onnx_model on the original path "
+                "to copy weights, including sparse tensors and function defaults.",
                 path,
                 ", ".join(missing),
             )
@@ -540,6 +562,11 @@ def save_onnx(
 
     if save_external and ext_path.resolve() == destination:
         raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
+    if save_external and existing is not None and existing.st_nlink > 1 and ext_path.is_file():
+        raise ONNXSaveError(
+            f"Cannot replace weights for a hard-linked graph: {path}. Choose an unused sidecar.",
+            path=path,
+        )
 
     try:
         if not save_external:

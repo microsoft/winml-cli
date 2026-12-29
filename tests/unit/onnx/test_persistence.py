@@ -801,6 +801,37 @@ class TestSaveOnnx:
         assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
         assert load_onnx(source) == original
 
+    @pytest.mark.parametrize("symlink", [False, True])
+    def test_linked_graph_rejected_before_replacing_weights(
+        self, tmp_path: Path, symlink: bool
+    ) -> None:
+        path = tmp_path / "model.onnx"
+        alias = tmp_path / "alias.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        if symlink:
+            try:
+                alias.symlink_to(path)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+                alias.hardlink_to(path)
+        else:
+            alias.hardlink_to(path)
+        destination = alias if alias.is_symlink() else path
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        replacement = _make_model_with_two_initializers()
+        with pytest.raises(ONNXSaveError, match="link") as exc:
+            save_onnx(replacement, destination, threshold_size=0)
+
+        assert exc.value.path == destination
+        assert alias.samefile(path)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        if not alias.is_symlink():
+            # A new sidecar leaves the old graph's weights intact.
+            original = load_onnx(alias)
+            save_onnx(replacement, path, threshold_size=0, location="fresh.bin")
+            assert load_onnx(alias) == original
+
     @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("typed", [False, True])
     def test_oversized_inline_fallback_preserves_files(
@@ -1506,17 +1537,19 @@ class TestSaveOnnxDiskFull:
         assert not model_path.exists()
 
 
+@pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
 def test_graph_publication_preserves_permissions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: bool, external: bool
 ) -> None:
     import os
     import stat
 
     path = tmp_path / "model.onnx"
-    save_onnx(_make_tiny_model(), path)
+    sidecar = path.with_suffix(".onnx.data")
+    save_onnx(_make_model_with_initializer(), path, use_external_data=external, threshold_size=0)
 
-    def permissions(target: Path, *options: str) -> bytes | int:
+    def permissions(target: Path, *options: str) -> bytes | tuple[int, int, int]:
         if os.name == "nt":
             import subprocess
             from pathlib import Path
@@ -1524,29 +1557,63 @@ def test_graph_publication_preserves_permissions(
             tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
             acl = subprocess.check_output([tool, target, *options])  # noqa: S603
             return b" ".join(acl.replace(os.fsencode(target), b"").split())
-        return stat.S_IMODE(target.stat().st_mode)
+        info = target.stat()
+        return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
 
     if os.name == "nt":
-        # Make inherited entries explicit on this test graph only.
+        # Graph and sidecar need independent access rules.
         if custom:
-            permissions(path, "/inheritance:d")
+            permissions(sidecar if external else path, "/inheritance:d")
     else:
         reference = tmp_path / "reference"
         reference.touch()
-        assert permissions(path) == stat.S_IMODE(reference.stat().st_mode)
+        assert permissions(path) == permissions(reference)
         if custom:
             path.chmod(0o640)
+            if external:
+                sidecar.chmod(0o600)
 
     original = permissions(path)
+    weights = permissions(sidecar) if external else None
     save = onnx.save_model
 
     def inspect_staged(model, graph):
         assert graph.path != path
         assert permissions(graph.path) == original
+        if external:
+            assert sidecar.stat().st_size == 0
+            assert permissions(sidecar) == weights
         save(model, graph)
 
     monkeypatch.setattr(onnx, "save_model", inspect_staged)
-    updated = _make_model_with_initializer()
-    save_onnx(updated, path)
-    assert load_onnx(path) == updated
+    updated = _make_model_with_two_initializers()
+    expected = [numpy_helper.to_array(t).copy() for t in updated.graph.initializer]
+    save_onnx(updated, path, use_external_data=external, threshold_size=0)
+    saved = load_onnx(path)
+    for tensor, values in zip(saved.graph.initializer, expected, strict=True):
+        np.testing.assert_array_equal(numpy_helper.to_array(tensor), values)
     assert permissions(path) == original
+    if external:
+        assert permissions(sidecar) == weights
+    else:
+        assert saved == updated
+
+
+def test_sidecar_permission_failure_restores_original(tmp_path, monkeypatch):
+    path = tmp_path / "model.onnx"
+    save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+    before = {entry: entry.read_bytes() for entry in tmp_path.iterdir()}
+
+    def deny(backup, candidate, original):
+        assert candidate == path.with_suffix(".onnx.data")
+        raise PermissionError("cannot preserve permissions")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("winml.modelkit.onnx.persistence._create_replacement", deny)
+        with pytest.raises(ONNXSaveError, match="cannot preserve permissions"):
+            save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
+    assert {entry: entry.read_bytes() for entry in tmp_path.iterdir()} == before
+
+    # A successful retry with only small tensors must not leave an empty sidecar.
+    save_onnx(_make_model_with_initializer((2,)), path, threshold_size=0)
+    assert set(tmp_path.iterdir()) == {path}
