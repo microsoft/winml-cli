@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import Mock
+import threading
+from unittest.mock import Mock, PropertyMock
 
+import httpx
 import pytest
 
-from winml.modelkit.serve import manager
+from winml.modelkit.serve import create_app, manager
 
 
 @pytest.mark.parametrize("removal", ["unload", "lru"])
@@ -152,21 +154,100 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
     asyncio.run(exercise())
 
 
-def test_displaced_lease_counts_toward_budget_and_survives_shutdown(monkeypatch) -> None:
-    monkeypatch.setattr(manager, "InferenceEngine", lambda: Mock(memory_mb=1))
+@pytest.mark.parametrize("endpoint", ["/v1/predict", "/v1/predict/file"])
+@pytest.mark.parametrize("worker_fails", [False, True])
+def test_cancelled_prediction_holds_displaced_slot_until_worker_finishes(
+    endpoint: str, worker_fails: bool
+) -> None:
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        finish = threading.Event()
+
+        def predict(**kwargs) -> None:
+            loop.call_soon_threadsafe(started.set)
+            assert finish.wait(timeout=10)
+            if worker_fails:
+                raise RuntimeError("prediction failed")
+
+        slots = manager.ModelSlotManager(idle_timeout_sec=0)
+        original = manager.ModelSlot("a", Mock(user_input_schema=None))
+        original.engine.predict.side_effect = predict
+        slots._publish_slot(original)
+        app = create_app(model_path=None, mode="multi")
+        app.state.manager = slots
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            if endpoint.endswith("/file"):
+                request = client.post(endpoint, files={"file": ("input", endpoint.encode())})
+            else:
+                request = client.post(endpoint, json={"inputs": {}})
+            pending = asyncio.create_task(request)
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                async with slots._lock:
+                    slots._publish_slot(manager.ModelSlot("a", Mock()))
+                for _ in range(2):
+                    pending.cancel()
+                    await asyncio.sleep(0)
+                    assert original.lock.locked()
+                    assert original.refcount == 1
+                    original.engine.unload.assert_not_called()
+            finally:
+                finish.set()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        assert not original.lock.locked()
+        assert original.refcount == 0
+        original.engine.unload.assert_called_once_with()
+        assert not slots._retired
+        slots.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_displaced_lease_shares_process_rss_and_survives_shutdown(monkeypatch) -> None:
+    rss = PropertyMock(return_value=1)
+
+    def make_engine():
+        engine = Mock()
+        type(engine).memory_mb = rss
+        return engine
+
+    monkeypatch.setattr(manager, "InferenceEngine", make_engine)
 
     async def exercise() -> None:
         slots = manager.ModelSlotManager(memory_budget_mb=2, idle_timeout_sec=0)
         async with slots.borrow("a") as original:
-            replacement = Mock(memory_mb=1)
+            replacement = make_engine()
             async with slots._lock:
                 slots._publish_slot(manager.ModelSlot("a", replacement))
             await slots.load_model("b")
-            replacement.unload.assert_called_once_with()
+            rss.assert_called_once_with()
+            replacement.unload.assert_not_called()
             slots.shutdown()
+            replacement.unload.assert_called_once_with()
             original.unload.assert_not_called()
         original.unload.assert_called_once_with()
         assert not slots._retired
+
+    asyncio.run(exercise())
+
+
+def test_lru_resamples_process_rss_after_each_eviction() -> None:
+    async def exercise() -> None:
+        slots = manager.ModelSlotManager(memory_budget_mb=2, idle_timeout_sec=0)
+        engines = [Mock() for _ in range(3)]
+        rss = PropertyMock(side_effect=lambda: sum(not e.unload.called for e in engines))
+        for i, engine in enumerate(engines):
+            type(engine).memory_mb = rss
+            slots._publish_slot(manager.ModelSlot(str(i), engine, last_used=i))
+
+        await slots._maybe_evict(exclude="_")
+
+        assert rss.call_count == len(engines)
+        assert slots.get_all_engines() == engines[-1:]
+        slots.shutdown()
 
     asyncio.run(exercise())
 

@@ -601,25 +601,21 @@ class ModelSlotManager:
         del self._slots[slot.model_id]
 
     async def _maybe_evict(self, exclude: str) -> None:
-        """Evict LRU idle slot if total memory would exceed budget."""
-        total = sum(s.memory_mb for s in (*self._slots.values(), *self._retired.values()))
-        if total < self._budget:
-            return
-
-        # Candidates: idle slots (refcount == 0), sorted LRU first
+        """Evict idle slots in LRU order until process RSS falls below budget."""
         candidates = sorted(
             (s for s in self._slots.values() if s.refcount == 0 and s.model_id != exclude),
             key=lambda s: s.last_used,
         )
         for slot in candidates:
+            # Each engine reports process RSS, including retired engines. Sample
+            # it once per decision since unloading may free only part of the RSS.
+            if slot.memory_mb < self._budget:
+                break
             logger.info(
                 "ModelSlotManager: evicting %s (LRU, memory budget exceeded)",
                 slot.model_id,
             )
-            total -= slot.memory_mb
             self._evict_slot(slot)
-            if total < self._budget:
-                break
 
 
 def _fmt_monotonic(t: float) -> str:

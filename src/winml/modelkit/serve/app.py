@@ -325,7 +325,6 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
                 task=task,
                 load_if_missing=_is_loopback_client(request.scope),
             ) as engine:
-                loop = asyncio.get_running_loop()
                 base_inputs = _build_file_inputs(data, text, engine.user_input_schema)
 
                 # Decode base64 for any binary-typed extra inputs
@@ -351,11 +350,7 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
                         "Use inputs for model inputs and params for pipeline parameters."
                     )
 
-                task_override = task
-                return await loop.run_in_executor(
-                    None,
-                    lambda: engine.predict(inputs=merged, task=task_override, **pipe_params),
-                )
+                return await _predict(engine, merged, task, pipe_params)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
@@ -382,9 +377,6 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
                 task=body.task,
                 load_if_missing=_is_loopback_client(request.scope),
             ) as engine:
-                loop = asyncio.get_running_loop()
-                task_override = body.task
-
                 # Decode base64 for binary inputs based on schema
                 inputs = _decode_rest_inputs(body.inputs, engine.user_input_schema)
 
@@ -400,11 +392,7 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
                         ),
                     )
 
-                pipe_params = dict(body.params)
-                return await loop.run_in_executor(
-                    None,
-                    lambda: engine.predict(inputs=inputs, task=task_override, **pipe_params),
-                )
+                return await _predict(engine, inputs, body.task, body.params)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except (OSError, RuntimeError) as exc:
@@ -821,8 +809,30 @@ def _build_model_schema(
 
 
 # ---------------------------------------------------------------------------
-# Input helpers for REST endpoints
+# Prediction helpers for REST endpoints
 # ---------------------------------------------------------------------------
+
+
+async def _predict(
+    engine: InferenceEngine, inputs: dict[str, Any], task: str | None, params: dict[str, Any]
+) -> PredictionResult:
+    """Keep the engine borrowed and locked until the prediction thread exits."""
+    worker = asyncio.get_running_loop().run_in_executor(
+        None, lambda: engine.predict(inputs=inputs, task=task, **params)
+    )
+    # asyncio.wait leaves the worker future intact when the request is cancelled.
+    # Defer even repeated cancellations until it is safe to release the slot.
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.wait([worker])
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if cancelled is not None:
+        if not worker.cancelled() and (error := worker.exception()) is not None:
+            logger.error("Prediction failed after request cancellation", exc_info=error)
+        raise cancelled
+    return worker.result()
 
 
 def _decode_rest_inputs(
