@@ -526,6 +526,25 @@ class TestStaleExternalDataCleanup:
         loaded = onnx.load(str(path))
         save_onnx(loaded, path, threshold_size=0)
 
+    def test_cleanup_preserves_referenced_file_with_another_spelling(self, tmp_path) -> None:
+        from winml.modelkit.export.htp.exporter import HTPExporter
+        from winml.modelkit.onnx import get_external_data_files
+
+        model_path = tmp_path / "model.onnx"
+        self._write_model_with_consolidated_data(model_path)
+        (name,) = get_external_data_files(model_path)
+        weight = tmp_path / name
+        alias = tmp_path / name.swapcase()
+        if not alias.exists():
+            alias.hardlink_to(weight)
+        before = weight.read_bytes()
+        orphan = tmp_path / "orphan"
+        orphan.write_bytes(before)
+        HTPExporter._cleanup_stale_external_data(str(model_path), [alias.name, orphan.name])
+        assert alias.samefile(weight)
+        assert weight.read_bytes() == before
+        assert not orphan.exists()
+
     def test_removes_orphan_sidecars_keeps_referenced(self, tmp_path) -> None:
         from winml.modelkit.export.htp.exporter import HTPExporter
         from winml.modelkit.onnx import get_external_data_files

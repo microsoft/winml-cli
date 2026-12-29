@@ -1248,6 +1248,85 @@ def _make_failing_save_model(errno_code: int):
 class TestSaveOnnxDiskFull:
     """save_onnx surfaces a clear error and removes partial files on failure."""
 
+    @pytest.mark.parametrize("external", [False, True])
+    def test_failed_write_keeps_previous_graph(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external: bool
+    ) -> None:
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        monkeypatch.setattr(onnx, "save_model", _make_failing_save_model(errno.ENOSPC))
+        with pytest.raises(ONNXSaveError) as failure:
+            save_onnx(
+                _make_model_with_two_initializers(),
+                path,
+                use_external_data=external,
+                threshold_size=0,
+            )
+        assert failure.value.disk_full
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_late_destination_link_is_never_followed_or_cleaned_up(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: bool
+    ) -> None:
+        other = tmp_path / "other.onnx"
+        save_onnx(_make_tiny_model(), other)
+        before = other.read_bytes()
+        path = tmp_path / "model.onnx"
+        save = onnx.save_model
+
+        def publish_link(model, destination):
+            try:
+                path.symlink_to(other)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+                path.hardlink_to(other)
+            if fail:
+                raise OSError(errno.ENOSPC, "write failed")
+            save(model, destination)
+
+        monkeypatch.setattr(onnx, "save_model", publish_link)
+        model = _make_model_with_initializer()
+        if fail:
+            with pytest.raises(ONNXSaveError):
+                save_onnx(model, path)
+            assert path.samefile(other)
+        else:
+            save_onnx(model, path)
+            assert load_onnx(path) == model
+        assert other.read_bytes() == before
+
+    @pytest.mark.parametrize("read_failure", [False, True])
+    def test_interrupted_save_restores_backup_even_if_tensor_recovery_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_failure: bool
+    ) -> None:
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        model = _make_model_with_two_initializers()
+        snapshot = model.SerializeToString()
+
+        def interrupt(proto):
+            assert all(not t.HasField("raw_data") for t in proto.graph.initializer)
+            if read_failure:
+                patch.setattr(type(path), "open", fail_read)
+            raise KeyboardInterrupt
+
+        def fail_read(*args, **kwargs):
+            raise PermissionError("cannot recover raw bytes")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(onnx.ModelProto, "SerializeToString", interrupt)
+            with pytest.raises(KeyboardInterrupt) as interrupted:
+                save_onnx(model, path, threshold_size=0)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        if read_failure:
+            assert "cannot recover raw bytes" in str(interrupted.value.__notes__)
+        else:
+            assert model.SerializeToString() == snapshot
+
     def test_inline_disk_full_raises_clear_error(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

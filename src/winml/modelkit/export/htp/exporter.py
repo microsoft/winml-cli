@@ -881,6 +881,12 @@ class HTPExporter:
         out = Path(output_path)
         try:
             still_referenced = set(get_external_data_files(output_path))
+            # The exporter may use a different case or link for the same file.
+            identities = {
+                (info.st_dev, info.st_ino)
+                for name in still_referenced
+                for info in [(out.parent / name).stat()]
+            }
         except Exception:
             # If the final model can't be inspected, keep every sidecar rather than
             # risk deleting data the model still points at.
@@ -891,9 +897,13 @@ class HTPExporter:
                 continue
             stale = out.parent / name
             try:
-                if stale.is_file():
-                    stale.unlink()
-                    logger.debug("Removed orphaned external-data sidecar: %s", stale)
+                if not stale.is_file():
+                    continue
+                info = stale.stat()
+                if (info.st_dev, info.st_ino) in identities:
+                    continue
+                stale.unlink()
+                logger.debug("Removed orphaned external-data sidecar: %s", stale)
             except OSError:
                 logger.debug(
                     "Could not remove orphaned external-data sidecar: %s", stale, exc_info=True

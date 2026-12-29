@@ -12,6 +12,7 @@ single optimized operations.
 from __future__ import annotations
 
 import tempfile
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -207,6 +208,11 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
             ]
         )
 
+    @classmethod
+    def requires_analysis_clone(cls) -> bool:
+        """Each fusion probe already saves a private copy for the optimizer."""
+        return False
+
     def process(self, model: onnx.ModelProto, config: ORTFusionPipeConfig) -> onnx.ModelProto:
         """Apply fusion optimizations using ORT transformer optimizer.
 
@@ -272,7 +278,7 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
         try:
             with tempfile.TemporaryDirectory(prefix="winmlcli_ort_fusion_") as temp_dir:
                 input_path = Path(temp_dir) / "input.onnx"
-                save_onnx(model, input_path)
+                save_onnx(deepcopy(model), input_path)
 
                 # Run optimizer
                 optimized = optimizer.optimize_model(

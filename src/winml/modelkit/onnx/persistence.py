@@ -33,7 +33,7 @@ from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 
 logger = logging.getLogger(__name__)
@@ -229,10 +229,26 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
 
 
 class _GraphFile(os.PathLike[str]):
-    """Let ONNX resolve sidecars by path but check the serialized bytes before opening it."""
+    """Write through an exclusive sibling handle so ONNX resolves sidecars beside the graph."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, write: Callable[[bytes], int]) -> None:
         self.path = path
+        self._write = write
+
+    @classmethod
+    @contextmanager
+    def staged(cls, path: Path) -> Iterator[_GraphFile]:
+        sibling = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=path.parent, suffix=path.suffix, delete=False
+            ) as stream:
+                sibling = Path(stream.name)
+                yield cls(sibling, stream.write)
+            sibling.replace(path)
+        except BaseException:
+            _cleanup_partial_save(sibling)
+            raise
 
     def __fspath__(self) -> str:
         return str(self.path)
@@ -240,7 +256,9 @@ class _GraphFile(os.PathLike[str]):
     def write(self, data: bytes) -> int:
         if len(data) >= onnx.checker.MAXIMUM_PROTOBUF:
             raise EncodeError("Model exceeds the protobuf size limit")
-        return self.path.write_bytes(data)
+        if self._write(data) != len(data):
+            raise OSError(errno.EIO, "Incomplete ONNX graph write")
+        return len(data)
 
 
 @contextmanager
@@ -255,26 +273,33 @@ def _external_write(model: onnx.ModelProto, sidecar: Path) -> Iterator[None]:
     if sidecar.is_file():
         # ONNX requires a new path. Keep an existing sidecar until serialization succeeds.
         backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
-        sidecar.replace(backup)
     try:
+        if backup is not None:
+            sidecar.replace(backup)
         yield
-    except (EncodeError, ValueError, OSError):
-        for tensor, location, entries in markers.values():
-            if not tensor.HasField("raw_data"):
-                info = ExternalDataInfo(tensor)
-                with sidecar.open("rb") as stream:
-                    stream.seek(info.offset or 0)
-                    tensor.raw_data = stream.read(info.length)
-            tensor.ClearField("data_location")
-            if location is not None:
-                tensor.data_location = location
-            tensor.ClearField("external_data")
-            tensor.external_data.extend(entries)
-        if backup is None:
-            _cleanup_partial_save(sidecar)
-        else:
-            backup.replace(sidecar)
-            backup.parent.rmdir()
+    except BaseException as failure:
+        try:
+            for tensor, location, entries in markers.values():
+                if not tensor.HasField("raw_data"):
+                    try:
+                        info = ExternalDataInfo(tensor)
+                        with sidecar.open("rb") as stream:
+                            stream.seek(info.offset or 0)
+                            tensor.raw_data = stream.read(info.length)
+                    except Exception as error:
+                        failure.add_note(f"Could not recover tensor {tensor.name!r}: {error}")
+                tensor.ClearField("data_location")
+                if location is not None:
+                    tensor.data_location = location
+                tensor.ClearField("external_data")
+                tensor.external_data.extend(entries)
+        finally:
+            if backup is None:
+                _cleanup_partial_save(sidecar)
+            else:
+                if backup.exists(follow_symlinks=False):
+                    backup.replace(sidecar)
+                backup.parent.rmdir()
         raise
     if backup is not None:
         backup.unlink()
@@ -377,11 +402,15 @@ def save_onnx(
 
     try:
         if not save_external:
-            with _inline_tensor_edits(inline_edits + loaded):
-                onnx.save_model(model, _GraphFile(path))
+            with _GraphFile.staged(path) as graph, _inline_tensor_edits(inline_edits + loaded):
+                onnx.save_model(model, graph)
             return
 
-        with _external_write(model, ext_path), _inline_tensor_edits(inline_edits):
+        with (
+            _external_write(model, ext_path),
+            _GraphFile.staged(path) as graph,
+            _inline_tensor_edits(inline_edits),
+        ):
             # ONNX's cutoff skips small tensors, including previously marked ones.
             for tensor in loaded:
                 set_external_data(tensor, location=ext_location)
@@ -391,7 +420,7 @@ def save_onnx(
                 os.chdir(path.parent)
                 onnx.save_model(
                     model,
-                    _GraphFile(Path(path.name)),
+                    graph,
                     save_as_external_data=True,
                     all_tensors_to_one_file=True,
                     location=ext_location,
@@ -407,8 +436,6 @@ def save_onnx(
             path=path,
         ) from error
     except OSError as error:
-        if not replacing:
-            _cleanup_partial_save(path)
         _raise_save_error(error, path)
 
 
