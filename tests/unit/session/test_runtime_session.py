@@ -1107,7 +1107,15 @@ def test_onnx_session_passes_resolved_ep_and_device_to_runtime(
 def test_onnx_session_without_ep_device_uses_request_resolution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("winml.modelkit.onnx.get_io_config", lambda _path: {"value_ranges": {}})
+    lock = MagicMock()
+    monkeypatch.setattr("winml.modelkit.session.runtime_session._artifact_lock", lock)
+
+    def read_metadata(path: Path):
+        lock.assert_called_once_with(path.parent)
+        lock.return_value.__exit__.assert_not_called()
+        return {"value_ranges": {}}
+
+    monkeypatch.setattr("winml.modelkit.onnx.get_io_config", read_metadata)
     stage = _Stage()
     pipeline = _Pipeline()
 
@@ -1122,6 +1130,9 @@ def test_onnx_session_without_ep_device_uses_request_resolution(
 
         def load_model(self, path: str) -> _Model:
             assert path.endswith(".onnx")
+            lock.assert_called_once_with(Path(path).parent)
+            lock.return_value.__enter__.assert_called_once_with()
+            lock.return_value.__exit__.assert_not_called()
             return OrtModel()
 
         def create_ort_execution_target(self, provider_name: str, kind: Any) -> object:
@@ -1160,6 +1171,7 @@ def test_onnx_session_without_ep_device_uses_request_resolution(
 
     assert calls == [("gpu", "dml", None)]
     assert runtime.target_args == ("DmlExecutionProvider", gpu_kind)
+    lock.return_value.__exit__.assert_called_once()
 
 
 def test_concurrent_compile_builds_once(

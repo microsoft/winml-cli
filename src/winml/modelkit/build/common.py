@@ -11,6 +11,7 @@ Provides the optimize-analyze loop and the stage runner
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -22,15 +23,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from filelock import FileLock, Timeout
 from google.protobuf.message import DecodeError, Message
 from onnx import NodeProto, SparseTensorProto, TensorProto, external_data_helper
+from onnx import load as load_proto
 
 from ..analyze import analyze_onnx
 from ..compiler import compile_onnx
-from ..onnx import copy_onnx_model, is_quantized_onnx, load_onnx
+from ..onnx import copy_onnx_model, is_quantized_onnx
 from ..optim import optimize_onnx
 from ..quant import quantize_onnx
+from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest, _artifact_lock
 
 
 if TYPE_CHECKING:
@@ -43,26 +45,13 @@ logger = logging.getLogger(__name__)
 _STAGE_MARKER = ".winml-private-workspace"
 
 
-@contextmanager
-def _publication_lock(path: Path) -> Iterator[None]:
-    """Give a waiting writer a diagnostic without imposing a compile deadline."""
-    lock = FileLock(path)
-    try:
-        lock.acquire(timeout=0)
-    except Timeout:
-        logger.warning("Waiting for the active build in %s to finish", path.parent)
-        lock.acquire()
-    try:
-        yield
-    finally:
-        lock.release()
-
-
 def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
     """Collect weight and context files without changing tensor-copy semantics."""
     weights: set[str] = set()
     contexts: set[str] = set()
-    pending: list[Message] = [load_onnx(path, load_weights=False, validate=False)]
+    # This scan already runs under the publisher or against a private snapshot.
+    # Read only the graph so linked directories never nest two publication locks.
+    pending: list[Message] = [load_proto(path, load_external_data=False)]
     while pending:
         item = pending.pop()
         if isinstance(item, TensorProto):
@@ -84,8 +73,13 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
         # Include sparse values and indices, subgraphs, attributes and local functions.
         for descriptor, value in item.ListFields():
             if descriptor.message_type is not None:
-                pending.extend(value if descriptor.is_repeated else (value,))
+                pending.extend((value,) if isinstance(value, Message) else value)
     return weights, contexts
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _same_contents(left: Path, right: Path) -> bool:
@@ -99,7 +93,9 @@ def _same_contents(left: Path, right: Path) -> bool:
         return not staged.read(1)
 
 
-def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path]) -> set[Path]:
+def _stage_input(
+    source: Path, stage: Path, output_dir: Path, reserved: set[Path]
+) -> tuple[set[Path], set[Path], set[str]]:
     """Copy the graph and its loader-visible dependencies without consolidating weights."""
     inputs = stage.parent / "input"
     inputs.mkdir()
@@ -108,6 +104,8 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
     # after copying so a concurrent source publication cannot mix generations.
     for attempt in range(2):
         try:
+            graph_path = source.resolve(strict=True)
+            resolved = {source: graph_path}
             versions = {source: source.stat()}
             shutil.copyfile(source, inputs / source.name)
             weights, contexts = _rebuild_dependencies(inputs / source.name)
@@ -116,6 +114,7 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
                 if relative.anchor or ".." in relative.parts or relative == Path(source.name):
                     raise ValueError(f"Invalid staged input dependency: {name}")
                 versions[base / relative] = (base / relative).stat()
+                resolved[base / relative] = (base / relative).resolve(strict=True)
             for path in versions:
                 if path == source:
                     continue
@@ -123,9 +122,13 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
             if all(
-                os.path.samestat(before, after := path.stat())
+                resolved[path] == path.resolve(strict=True)
+                and os.path.samestat(before, after := path.stat())
                 and before.st_size == after.st_size
                 and before.st_mtime_ns == after.st_mtime_ns
+                and _same_contents(
+                    path, inputs / (source.name if path == source else path.relative_to(base))
+                )
                 for path, before in versions.items()
             ):
                 break
@@ -151,7 +154,7 @@ def _stage_input(source: Path, stage: Path, output_dir: Path, reserved: set[Path
         sibling = stage / relative
         sibling.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(target, sibling)
-    return in_place
+    return in_place, set(resolved.values()), contexts
 
 
 def _surviving_dependencies(
@@ -159,7 +162,19 @@ def _surviving_dependencies(
 ) -> dict[Path, set[Path]]:
     """Protect surviving graphs, including nested aliases, relative to their own directory."""
     dependencies: dict[Path, set[Path]] = {}
-    for root, dirs, files in output_dir.walk():
+    visited: set[Path] = set()
+
+    def scan_error(error: OSError) -> None:
+        if not (preflight and isinstance(error, FileNotFoundError)):
+            raise error
+
+    for root, dirs, files in output_dir.walk(follow_symlinks=True, on_error=scan_error):
+        # Follow links to catch aliases of a stage, but visit a directory only once.
+        resolved_root = root.resolve(strict=True)
+        if resolved_root in visited:
+            dirs.clear()
+            continue
+        visited.add(resolved_root)
         dirs[:] = [
             d
             for d in dirs
@@ -225,10 +240,11 @@ def _build_workspace(
         cleanup.update(sidecars.values())
 
     compiling = not skip_build and config.compile is not None
-    if not rebuild and final.exists() and config.convert is None:
-        # Reuse still validates the request inside the pipeline, without a write lock.
-        yield output_dir
-        return
+    if not rebuild and config.convert is None:
+        with _artifact_lock(output_dir):
+            if final.is_file():
+                yield output_dir
+                return
     lock = output_dir / ".winml-rebuild.lock"
     if lock.is_symlink() or (lock.exists() and (not lock.is_file() or lock.stat().st_nlink > 1)):
         raise ValueError(f"Cannot use a linked or non-file publication lock: {lock}")
@@ -247,12 +263,12 @@ def _build_workspace(
 
     if lock.resolve() in protected:
         raise ValueError(f"Publication lock conflicts with input: {lock}")
-    if not rebuild and final.exists():
+    if not rebuild and config.convert is not None:
         if lock.exists():
             siblings = _surviving_dependencies(output_dir, set(), preflight=True)
             if any(lock.resolve() in retained for retained in siblings.values()):
                 raise ValueError(f"Publication lock conflicts with a model dependency: {lock}")
-        with _publication_lock(lock):
+        with _artifact_lock(output_dir):
             if final.exists():
                 # A cache hit may still convert the final graph to a different format.
                 if config.convert is not None:
@@ -272,6 +288,9 @@ def _build_workspace(
         active.remove(optimized)
     if skip_build or config.quant is None or prequantized:
         active.remove(quantized)
+    manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
+    if compiling and manifest_path not in metadata:
+        metadata += (manifest_path,)
     metadata += (lock,)
     if not compiling:
         active.remove(compiled)
@@ -323,7 +342,9 @@ def _build_workspace(
         output_dir, protected, stale, set(), lock, source, None if rebuild else final
     )
     reserved = stages | active_sidecars | set(metadata)
-    with plan.stage(reserved=reserved) as staging:
+    with plan.stage(
+        reserved=reserved, manifest_path=manifest_path if compiling else None
+    ) as staging:
         # Preserve a first-build input copy only for standalone output directories.
         if source is not None and not rebuild and not prefix:
             copy = output_dir / source.name
@@ -333,8 +354,20 @@ def _build_workspace(
                 for path in (copy, data, staging / copy.name, staging / data.name)
             ):
                 copy_onnx_model(staging.parent / "input" / source.name, staging / copy.name)
-                plan.stale.add(copy)
+                plan.input_copy = copy
         yield staging
+        if (
+            compiling
+            and not (staging / manifest_path.name).exists()
+            and (staging / final.name).is_file()
+        ):
+            # CLI builds also need a durable record for provider-selected aliases.
+            WinMLManifest(
+                source="onnx" if source is not None else "hf",
+                final_artifact=final.name,
+                task=config.loader.task if config.loader else None,
+                cache_key=prefix.removesuffix("_") or None,
+            ).save(staging / manifest_path.name)
 
 
 @dataclass
@@ -349,6 +382,7 @@ class _StagedRebuild:
     source: Path | None = None
     # A first build cannot claim a pre-existing stage by its name alone.
     new_final: Path | None = None
+    input_copy: Path | None = None
 
     def _check_target(self, target: Path) -> None:
         relative = target.relative_to(self.output_dir)
@@ -386,8 +420,6 @@ class _StagedRebuild:
                     continue
                 relative = path.relative_to(stage)
                 if relative in self.skip:
-                    if not _same_contents(path, stage.parent / "input" / relative):
-                        raise ValueError(f"Provider replaced a shared input dependency: {relative}")
                     continue
                 if not path.is_file():
                     raise ValueError(f"Build artifact is not a regular file: {path}")
@@ -401,14 +433,14 @@ class _StagedRebuild:
                 private.add(path.resolve())
             if path.suffix.lower() != ".onnx":
                 continue
-            if target not in self.stale:
+            if target not in self.stale and target != self.input_copy:
                 private.add(path.resolve())
                 private.add(path.with_name(path.name + ".data").resolve())
             try:
                 weights, contexts = _rebuild_dependencies(path)
             except (DecodeError, ValueError):
                 continue
-            if target in self.stale:
+            if target in self.stale or target == self.input_copy:
                 required.update((path.parent / name).resolve() for name in weights | contexts)
             else:
                 # Context binaries can also be stable aliases of public generations.
@@ -422,32 +454,47 @@ class _StagedRebuild:
             yield
             return
         self._check_target(self.lock)
-        with _publication_lock(self.lock):
+        with _artifact_lock(self.output_dir):
             yield
 
     @contextmanager
-    def stage(self, *, reserved: set[Path] | None = None) -> Iterator[Path]:
+    def stage(
+        self, *, reserved: set[Path] | None = None, manifest_path: Path | None = None
+    ) -> Iterator[Path]:
         """Build privately on the destination volume and restore previous files on failure."""
-        with tempfile.TemporaryDirectory(
-            dir=self.output_dir, prefix=".winml-rebuild-"
-        ) as temporary:
+        temporary = tempfile.mkdtemp(dir=self.output_dir, prefix=".winml-rebuild-")
+        try:
             (Path(temporary) / _STAGE_MARKER).touch()
             stage = Path(temporary) / "artifacts"
             stage.mkdir()
+            contexts: set[str] = set()
             if self.source is not None:
                 # Copy the graph and dependencies from one published generation.
                 with self._locked():
-                    self.skip.update(
-                        _stage_input(self.source, stage, self.output_dir, reserved or self.stale)
+                    shared, accepted, contexts = _stage_input(
+                        self.source, stage, self.output_dir, reserved or self.stale
                     )
-                    # A retry may have accepted a newer source than preflight saw.
-                    snapshot = stage.parent / "input" / self.source.name
-                    weights, contexts = _rebuild_dependencies(snapshot)
-                    parent = Path(os.path.abspath(self.source)).parent  # noqa: PTH100
-                    self.protected.update((parent / name).resolve() for name in weights | contexts)
+                    self.skip.update(shared)
+                    self.protected.update(accepted)
             yield stage
 
+            for name in contexts:
+                if not _same_contents(stage / name, stage.parent / "input" / name):
+                    raise ValueError(f"Provider replaced a shared input dependency: {name}")
             files = self._artifacts(stage)
+            # Hash auxiliary outputs only. Standard stage ownership is determined
+            # by the build plan and the previously published graphs.
+            manifest = None
+            artifacts: dict[str, str | None] = {}
+            if manifest_path is not None and manifest_path in files:
+                manifest = WinMLManifest.load(files[manifest_path])
+                for dest, payload in files.items():
+                    digest = (
+                        None
+                        if dest in (reserved or ()) or dest == self.input_copy
+                        else _file_digest(payload)
+                    )
+                    artifacts[dest.relative_to(self.output_dir).as_posix()] = digest
             targets = set(files)
             if self.new_final is None:
                 targets.update(self.stale - {self.output_dir / p for p in self.skip})
@@ -458,9 +505,13 @@ class _StagedRebuild:
             if self.lock in targets:
                 raise ValueError(f"Build artifact conflicts with publication lock: {self.lock}")
             with self._locked():
-                for name in self.skip:
-                    target = self.output_dir / name
-                    snapshot = stage.parent / "input" / name
+                if self.input_copy is not None and self.input_copy.exists(follow_symlinks=False):
+                    raise ValueError(
+                        f"Build would overwrite a concurrent input copy: {self.input_copy}"
+                    )
+                for relative in self.skip:
+                    target = self.output_dir / relative
+                    snapshot = stage.parent / "input" / relative
                     if not _same_contents(target, snapshot):
                         raise ValueError(f"Input context changed during build: {target}")
                 # A competing build may have published a graph since preflight.
@@ -471,18 +522,42 @@ class _StagedRebuild:
                         owned.update(dependencies)
                     else:
                         self.protected.update(dependencies)
-                # Only a declared output or a dependency of the previous stage can
-                # be replaced. Identical provider files need no write at all.
+                previous: dict[str, Any] = {}
+                if (
+                    manifest is not None
+                    and manifest_path is not None
+                    and self.new_final is None
+                    and manifest_path.is_file()
+                ):
+                    prior = WinMLManifest._try_load(manifest_path)
+                    if prior is not None and prior.final_artifact == manifest.final_artifact:
+                        recorded = prior.extras.get("published_artifacts")
+                        if isinstance(recorded, dict):
+                            previous = recorded
+                # Only trust entries matching a staged target and its prior bytes.
+                # Never use manifest paths to choose files for cleanup.
                 if reserved is not None:
                     for target in list(files):
                         if target in owned or target.resolve() in owned or not target.exists():
                             continue
                         self._check_target(target)
+                        key = target.relative_to(self.output_dir).as_posix()
+                        if previous.get(key) and previous[key] == _file_digest(target):
+                            continue
                         if not _same_contents(target, files[target]):
                             raise ValueError(f"Build would overwrite an unrelated file: {target}")
                         del files[target]
                         targets.discard(target)
+                        artifacts.pop(key, None)
+                if manifest is not None and manifest_path is not None:
+                    manifest.extras["published_artifacts"] = artifacts
+                    manifest.save(files[manifest_path])
                 self._publish(files, targets)
+        finally:
+            try:
+                shutil.rmtree(temporary)
+            except OSError:
+                logger.warning("Could not clean build workspace %s", temporary, exc_info=True)
 
     def _publish(self, files: dict[Path, Path], targets: set[Path]) -> None:
         for target in targets:

@@ -350,13 +350,15 @@ def test_snapshot_holds_directory_lock_but_releases_it_for_compilation(tmp_path:
     from filelock import Timeout
 
     from winml.modelkit.build.common import _stage_input, _StagedRebuild
+    from winml.modelkit.utils.manifest import _artifact_lock_path
 
     source = tmp_path / "source.onnx"
     _save_graph(source, "weights.bin")
-    lock = tmp_path / ".winml-rebuild.lock"
-    plan = _StagedRebuild(tmp_path, set(), set(), set(), lock, source)
 
-    def snapshot(path: Path, stage: Path, directory: Path, reserved: set[Path]) -> set[Path]:
+    lock = _artifact_lock_path(tmp_path)
+    plan = _StagedRebuild(tmp_path, set(), set(), set(), tmp_path / ".winml-rebuild.lock", source)
+
+    def snapshot(path: Path, stage: Path, directory: Path, reserved: set[Path]):
         with pytest.raises(Timeout), FileLock(lock).acquire(timeout=0):
             pytest.fail("a second publisher acquired the lock during snapshot")
         return _stage_input(path, stage, directory, reserved)
@@ -421,7 +423,9 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
         _save_graph(output_path, _PROVIDER_FILES[0])
         return CompileResult(success=True, output_path=output_path)
 
-    def publication_lock(path: Path) -> FileLock:
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    def publication_lock(path: Path):
         # Complete a different build after preflight but before acquiring the lock.
         locks.append(path)
         if len(locks) == 1:
@@ -434,11 +438,11 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
                     skip_optimize=True,
                     rebuild=other_rebuild,
                 )
-        return FileLock(path)
+        return _artifact_lock(path)
 
     with (
         patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
-        patch("winml.modelkit.build.common.FileLock", side_effect=publication_lock),
+        patch("winml.modelkit.build.common._artifact_lock", side_effect=publication_lock),
         pytest.raises(ValueError),
     ):
         build_onnx_model(
@@ -625,3 +629,96 @@ def test_input_replacement_during_snapshot_cannot_mix_graph_and_weights(tmp_path
     with patch.object(shutil, "copyfile", side_effect=replace_after_copy), plan.stage() as stage:
         onnx.save_model(onnx.load(stage.parent / "input" / source.name), stage / final.name)
     assert onnx.load(final) == expected
+
+
+def test_rebuild_only_refreshes_its_own_auxiliary_files(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    output = tmp_path / "out"
+    auxiliary = output / _PROVIDER_FILES[-1]
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
+        for index in range(2):
+            model = onnx.load(source)
+            model.doc_string = str(index)
+            onnx.save_model(model, source)
+            build_onnx_model(
+                source,
+                config=_config(),
+                output_dir=output,
+                cache_key="first",
+                skip_optimize=True,
+                rebuild=True,
+            )
+            assert auxiliary.read_bytes() == (output / "first_optimized.onnx").read_bytes()
+        untouched = auxiliary.read_bytes()[::-1]
+        auxiliary.write_bytes(untouched)
+        with pytest.raises(ValueError, match="unrelated file"):
+            build_onnx_model(
+                source,
+                config=_config(),
+                output_dir=output,
+                cache_key="first",
+                skip_optimize=True,
+                rebuild=True,
+            )
+        assert auxiliary.read_bytes() == untouched
+
+
+def test_optional_copy_cannot_replace_concurrent_cache_entry(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _build_workspace
+
+    source = tmp_path / "variant_model.onnx"
+    _save_graph(source)
+    output = tmp_path / "out"
+    output.mkdir()
+    other = output / source.name
+    with (
+        pytest.raises(ValueError, match=r"unrelated graph|input copy"),
+        _build_workspace(
+            output, prefix="", stage_prefix="", config=_config(), rebuild=False, source=source
+        ) as stage,
+    ):
+        _save_graph(stage / "model.onnx")
+        _save_graph(other, "variant.weights")
+        previous = other.read_bytes()
+    assert other.read_bytes() == previous
+    assert not (output / "model.onnx").exists()
+
+
+def test_cleanup_failure_keeps_publication_result(tmp_path: Path, caplog) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    final = tmp_path / "model.onnx"
+    plan = _StagedRebuild(tmp_path, set(), {final}, set())
+    with (
+        patch("winml.modelkit.build.common.shutil.rmtree", side_effect=PermissionError),
+        plan.stage() as stage,
+    ):
+        _save_graph(stage / final.name)
+        expected = (stage / final.name).read_bytes()
+    assert final.read_bytes() == expected
+    assert str(stage.parent) in caplog.text
+
+
+def test_model_reader_waits_for_complete_publication(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from winml.modelkit.onnx import load_onnx
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    final = tmp_path / "model.onnx"
+    ready = Event()
+
+    def read():
+        ready.set()
+        return load_onnx(final, validate=False)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with _artifact_lock(tmp_path):
+            future = pool.submit(read)
+            assert ready.wait(timeout=5)
+            assert not future.done()
+            _save_graph(final, "weights.bin")
+            expected = load_onnx(final, validate=False)
+        assert future.result(timeout=10) == expected

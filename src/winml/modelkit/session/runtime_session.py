@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 
 from ..export.cgc.artifacts import cgc_metadata_path
+from ..utils.manifest import _artifact_lock
 from ._runtime_import import import_runtime
 
 
@@ -792,10 +793,11 @@ class WinMLRuntimeSession:
                 raise ValueError("Input shapes must be configured before Runtime compilation.")
             if self._is_mlir or self._backend != "cgc":
                 raise ValueError("Concrete compilation shapes require source ONNX and backend=cgc.")
-            if use_initializer_defaults:
-                io = get_io_config(self._model_path, include_initializer_inputs=False)
-            else:
-                io = get_io_config(self._model_path)
+            with _artifact_lock(self._model_path.parent):
+                if use_initializer_defaults:
+                    io = get_io_config(self._model_path, include_initializer_inputs=False)
+                else:
+                    io = get_io_config(self._model_path)
             self._symbolic_dimensions = _symbolic_dimensions_for_inputs(io, input_shapes)
 
     def _ensure_built(self) -> None:
@@ -870,21 +872,25 @@ class WinMLRuntimeSession:
         runtime = wr.Runtime()
         resolved_target = self._resolve_target(runtime, wr)
         try:
-            if self._backend == "cgc":
-                model, ort_schema, has_named_bindings = self._load_on_cgc(runtime, resolved_target)
-            else:
-                model, ort_schema, has_named_bindings = self._load_onnx_on_ort(runtime)
-            builder = runtime.create_pipeline_builder()
-            with _translate_native_errors(
-                "build",
-                provider_name=resolved_target.provider_name,
-                device_class=resolved_target.device_class,
-            ):
-                stage = builder.add_model_stage(model, resolved_target.execution_target)
-                pipeline = builder.build()
-                stage_schema = _stage_schema(wr, stage)
-                io_config = synth_io_config(stage_schema, ort_schema)
-                _apply_io_metadata(io_config, self._model_path)
+            # The Runtime can read model dependencies while building the stage.
+            with _artifact_lock(self._model_path.parent):
+                if self._backend == "cgc":
+                    model, ort_schema, has_named_bindings = self._load_on_cgc(
+                        runtime, resolved_target
+                    )
+                else:
+                    model, ort_schema, has_named_bindings = self._load_onnx_on_ort(runtime)
+                builder = runtime.create_pipeline_builder()
+                with _translate_native_errors(
+                    "build",
+                    provider_name=resolved_target.provider_name,
+                    device_class=resolved_target.device_class,
+                ):
+                    stage = builder.add_model_stage(model, resolved_target.execution_target)
+                    pipeline = builder.build()
+                    stage_schema = _stage_schema(wr, stage)
+                    io_config = synth_io_config(stage_schema, ort_schema)
+                    _apply_io_metadata(io_config, self._model_path)
             selected_provider, is_pinned = _stage_diagnostics(wr, stage)
         except Exception:
             if resolved_target.adapter is not None:

@@ -2235,7 +2235,7 @@ class TestBuildPipelineStageControls:
 
         with (
             patch("winml.modelkit.build.common._build_workspace", cache_hit),
-            patch("winml.modelkit.build.common.FileLock", side_effect=AssertionError),
+            patch("winml.modelkit.build.common._StagedRebuild.stage", side_effect=AssertionError),
             patch("winml.modelkit.commands.build._build_hf_pipeline", side_effect=AssertionError),
             patch("winml.modelkit.commands.build._build_onnx_pipeline", side_effect=AssertionError),
             patch.object(config, "validate", wraps=config.validate) as validate,
@@ -2286,7 +2286,10 @@ class TestBuildPipelineStageControls:
 
         def convert(model, *, output_data_file):
             assert model == cached
-            assert (tmp_path / ".winml-rebuild.lock").exists()
+            from winml.modelkit.utils.manifest import _artifact_lock_path
+
+            assert _artifact_lock_path(tmp_path).exists()
+            assert not (tmp_path / ".winml-rebuild.lock").exists()
             output_data_file.write_bytes(current)
             return current.hex()
 

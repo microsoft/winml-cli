@@ -731,25 +731,35 @@ class TestBuildOnnxReuse:
         assert onnx.load(result.final_onnx_path) == onnx.load(source) == expected
         assert onnx.load(previous) == original
 
-    @pytest.mark.parametrize("folder", ["nested", ".winml-rebuild-user"])
+    @pytest.mark.parametrize("folder", ["nested", ".winml-rebuild-user", "linked_cycle"])
     def test_nested_neighbor_keeps_skipped_stage_and_weights(
         self, tmp_path, sample_onnx_config_minimal, folder
     ):
         import onnx
 
-        source = tmp_path / "source.onnx"
+        output = tmp_path / "out"
+        output.mkdir()
+        source = output / "source.onnx"
         self._save_input(source)
-        stage = tmp_path / "quantized.onnx"
-        neighbor = tmp_path / folder / "neighbor.onnx"
-        neighbor.parent.mkdir()
-        self._save_input(stage, stage.name + ".data")
+        stage = output / "quantized.onnx"
+        neighbor = output / folder / "neighbor.onnx"
+        weights = neighbor.parent / (stage.name + ".data")
+        self._save_input(stage, weights.name)
+        if folder == "linked_cycle":
+            outside = tmp_path / folder
+            outside.mkdir()
+            neighbor.parent.symlink_to(outside, target_is_directory=True)
+            (outside / "back").symlink_to(output, target_is_directory=True)
+            weights.symlink_to(output / weights.name)
+        else:
+            neighbor.parent.mkdir()
+            weights.hardlink_to(output / weights.name)
         neighbor.symlink_to(stage)
-        (neighbor.parent / (stage.name + ".data")).hardlink_to(stage.with_suffix(".onnx.data"))
         original = onnx.load(neighbor)
         build_onnx_model(
             source,
             config=sample_onnx_config_minimal,
-            output_dir=tmp_path,
+            output_dir=output,
             rebuild=True,
             skip_optimize=True,
         )
@@ -891,7 +901,9 @@ class TestBuildOnnxReuse:
         assert "compile" in result.stages_completed
         check_weights(result.final_onnx_path)
 
-    @pytest.mark.parametrize("change", ["deleted", "replaced", "regenerated", "same_metadata"])
+    @pytest.mark.parametrize(
+        "change", ["deleted", "replaced", "regenerated", "fresh_regenerated", "same_metadata"]
+    )
     def test_input_context_must_still_match_at_publication(self, tmp_path, change):
         import os
 
@@ -918,15 +930,16 @@ class TestBuildOnnxReuse:
         output = tmp_path / "out"
         output.mkdir()
         target = output / context.name
-        target.write_bytes(context.read_bytes())
+        if change != "fresh_regenerated":
+            target.write_bytes(context.read_bytes())
         final = output / "model.onnx"
         plan = _StagedRebuild(output, set(), {final}, set(), output / ".winml-rebuild.lock", source)
         with (
-            pytest.raises(ValueError, match=r"context changed|shared input dependency"),
+            pytest.raises(ValueError, match=r"context changed|input dependency"),
             plan.stage() as stage,
         ):
             onnx.save_model(model, stage / final.name)
-            if change == "regenerated":
+            if change in {"regenerated", "fresh_regenerated"}:
                 (stage / context.name).write_bytes(source.read_bytes())
             elif change == "same_metadata":
                 before = target.stat()
@@ -937,7 +950,7 @@ class TestBuildOnnxReuse:
             else:
                 target.unlink()
         assert not final.exists()
-        assert target.exists() == (change != "deleted")
+        assert target.exists() == (change not in {"deleted", "fresh_regenerated"})
 
     def test_keyed_first_build_does_not_publish_raw_model(
         self, tmp_path, sample_onnx_config_minimal
@@ -1353,17 +1366,24 @@ class TestBuildOnnxCacheKey:
         assert other.exists(), "unrelated artifacts should not be removed"
 
 
-def test_rebuild_protects_new_input_weights_after_preflight(tmp_path, sample_onnx_config_minimal):
+@pytest.mark.parametrize("change", ["weights", "retargeted_input"])
+def test_rebuild_protects_new_input_after_preflight(tmp_path, sample_onnx_config_minimal, change):
     from winml.modelkit.build.common import _stage_input
 
     source = tmp_path / "source.onnx"
     replacement = tmp_path / "replacement.onnx"
     output = tmp_path / "out"
     output.mkdir()
-    weights = output / "winml_build_config.json"
     TestBuildOnnxReuse._save_input(source)
-    TestBuildOnnxReuse._save_input(replacement, weights.relative_to(tmp_path).as_posix())
-    expected = replacement.read_bytes(), weights.read_bytes()
+    if change == "retargeted_input":
+        source.symlink_to(source.rename(tmp_path / "initial.onnx"))
+        protected = output / "quantized.onnx"
+        TestBuildOnnxReuse._save_input(protected)
+        replacement.symlink_to(protected)
+    else:
+        protected = output / "winml_build_config.json"
+        TestBuildOnnxReuse._save_input(replacement, protected.relative_to(tmp_path).as_posix())
+    expected = replacement.read_bytes(), protected.read_bytes()
 
     def replace_before_snapshot(*args, **kwargs):
         replacement.replace(source)
@@ -1381,5 +1401,34 @@ def test_rebuild_protects_new_input_weights_after_preflight(tmp_path, sample_onn
             skip_optimize=True,
         )
 
-    assert (source.read_bytes(), weights.read_bytes()) == expected
+    if change == "retargeted_input":
+        assert source.samefile(protected)
+    assert (source.read_bytes(), protected.read_bytes()) == expected
     assert not (output / "model.onnx").exists()
+
+
+def test_snapshot_detects_weight_change_with_same_size_and_mtime(tmp_path):
+    import os
+    from shutil import copyfile
+
+    from winml.modelkit.build.common import _stage_input
+
+    source = tmp_path / "source.onnx"
+    weight = tmp_path / "weights.bin"
+    TestBuildOnnxReuse._save_input(source, weight.name)
+    stage = tmp_path / "artifacts"
+    stage.mkdir()
+
+    def mutate_after_copy(src, dst):
+        copied = copyfile(src, dst)
+        if src == weight:
+            before = weight.stat()
+            weight.write_bytes(weight.read_bytes()[::-1])
+            os.utime(weight, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return copied
+
+    with (
+        patch("winml.modelkit.build.common.shutil.copyfile", side_effect=mutate_after_copy),
+        pytest.raises(ValueError, match="Input changed"),
+    ):
+        _stage_input(source, stage, tmp_path, set())

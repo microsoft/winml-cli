@@ -133,18 +133,22 @@ def load_onnx(
         onnx.checker.ValidationError: If *validate* is True and the model
             fails validation.
     """
+    from ..utils.manifest import _artifact_lock
+
     path = Path(path)
-    if not path.exists():
-        msg = f"ONNX model not found: {path}"
-        raise FileNotFoundError(msg)
+    # Guard validation and external data reads with the same lock as publication.
+    with _artifact_lock(path.parent):
+        if not path.exists():
+            msg = f"ONNX model not found: {path}"
+            raise FileNotFoundError(msg)
 
-    logger.debug("Loading ONNX model from %s (weights=%s)", path, load_weights)
+        logger.debug("Loading ONNX model from %s (weights=%s)", path, load_weights)
 
-    if validate:
-        logger.debug("Validating ONNX model at %s", path)
-        onnx.checker.check_model(str(path))
+        if validate:
+            logger.debug("Validating ONNX model at %s", path)
+            onnx.checker.check_model(str(path))
 
-    model = onnx.load(str(path), load_external_data=load_weights)
+        model = onnx.load(str(path), load_external_data=load_weights)
     logger.debug(
         "Loaded ONNX model: %d nodes, %d initializers",
         len(model.graph.node),

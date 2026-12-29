@@ -13,7 +13,7 @@ import os
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -26,6 +26,7 @@ from google.protobuf.message import DecodeError
 
 from ..core.onnx_utils import get_io_config
 from ..onnx import get_onnx_model_hash, is_compiled_onnx
+from ..utils.manifest import _artifact_lock
 from ..utils.native_stderr import (
     get_win32_fd_handle,
     get_win32_std_handle,
@@ -522,7 +523,7 @@ class WinMLSession:
                 session_option_entries=self._active_session_option_entries,
                 provider_options=self._provider_options,
             )
-            with _suppress_native_output():
+            with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
                 self._session = ort.InferenceSession(self._onnx_path, sess_options=so)
             self._running_model_path = self._onnx_path
             _dev = self._ep_device.device
@@ -557,7 +558,7 @@ class WinMLSession:
 
         if not self._persist_jit:
             try:
-                with _suppress_native_output():
+                with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
                     session = ort.InferenceSession(
                         str(self._onnx_path),
                         sess_options=_build_session_options(
@@ -611,7 +612,15 @@ class WinMLSession:
                 session_option_entries=self._active_session_option_entries,
                 provider_options=self._provider_options,
             )
-            with prepared_model, _suppress_native_output(compile_log):
+            # A compiled generation is already pinned by its own cache lease.
+            # Never wait on the directory lock while holding that lease.
+            with (
+                prepared_model,
+                _artifact_lock(model_path.parent)
+                if prepared_model.lease is None
+                else nullcontext(),
+                _suppress_native_output(compile_log),
+            ):
                 session = ort.InferenceSession(str(model_path), sess_options=runtime_so)
 
             actual_providers = session.get_providers()
@@ -1307,7 +1316,8 @@ class WinMLSession:
         try:
             import onnx as _onnx
 
-            model = _onnx.load(str(onnx_path), load_external_data=False)
+            with _artifact_lock(onnx_path.parent):
+                model = _onnx.load(str(onnx_path), load_external_data=False)
             return {n.name: n.op_type for n in model.graph.node if n.name and n.op_type}
         except Exception as e:
             # Defensive: any exception during ONNX load (missing file,
@@ -1588,7 +1598,7 @@ class WinMLSession:
                 return None
 
             try:
-                with _suppress_native_output():
+                with _artifact_lock(active_model_path.parent), _suppress_native_output():
                     self._session = ort.InferenceSession(
                         active_model_path,
                         sess_options=_build_session_options(
@@ -1623,7 +1633,7 @@ class WinMLSession:
                     session_option_entries=desired_sess_entries,
                     provider_options=new_prov,
                 )
-                with _suppress_native_output():
+                with _artifact_lock(active_model_path.parent), _suppress_native_output():
                     self._session = ort.InferenceSession(active_model_path, sess_options=so)
                 self._provider_options = new_prov
                 self._active_session_option_entries = desired_sess_entries
@@ -1724,10 +1734,12 @@ class WinMLSession:
         if self._io_config is None:
             from ..onnx import load_onnx
 
-            model = load_onnx(self._onnx_path, load_weights=False, validate=False)
+            with _artifact_lock(self._onnx_path.parent):
+                model = load_onnx(self._onnx_path, load_weights=False, validate=False)
+                value_ranges = self._load_input_value_ranges()
             self._io_config = get_io_config(model)
             # Enrich with value_range from build config if available
-            self._io_config["input_value_ranges"] = self._load_input_value_ranges()
+            self._io_config["input_value_ranges"] = value_ranges
             self._io_config["precision"] = self._get_precision(model)
         return self._io_config
 

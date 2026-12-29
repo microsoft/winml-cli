@@ -20,15 +20,50 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 
 logger = logging.getLogger(__name__)
+
+
+def _artifact_lock_path(directory: Path) -> Path:
+    """Use a common lock namespace outside the model directory."""
+    import hashlib
+    import os
+    import tempfile
+
+    # Model filenames are user-controlled, including names ending in .lock.
+    # The lock must never open, truncate or delete a model dependency.
+    key = hashlib.sha256(os.fsencode(os.path.normcase(directory.resolve()))).hexdigest()
+    return Path(tempfile.gettempdir()) / "winml-artifact-locks" / f"{key}.lock"
+
+
+@contextmanager
+def _artifact_lock(directory: Path) -> Iterator[None]:
+    """Keep a model and its files in one generation throughout a load or publish."""
+    from filelock import FileLock, Timeout
+
+    path = _artifact_lock_path(directory)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # A directory load can enter again while initializing the runtime session.
+    lock = FileLock(path, is_singleton=True)
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        logger.warning("Waiting for the active model operation in %s to finish", directory)
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+
 
 MANIFEST_FILENAME = "build_manifest.json"
 """Bare manifest filename (no cache-key prefix)."""

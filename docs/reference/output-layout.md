@@ -233,8 +233,8 @@ the same model pattern more than once.
 
 ## Rebuild Behavior
 
-- If `model.onnx` already exists and `rebuild=False` (default), the build is
-  skipped entirely.
+- If `model.onnx` already exists and `rebuild=False` (default), the model is
+  reused. A requested format conversion can still run.
 - Pass `--rebuild` (CLI) or `force_rebuild=True` (Python API) to force a fresh
   build.
 - A rebuild cleans only the named stages for the selected build. It retains
@@ -243,10 +243,32 @@ the same model pattern more than once.
   before it removes the previous stages.
 - Rebuilds use the current input or a private snapshot. A copy left by an
   earlier build is not refreshed or used as the new input.
-- When compilation is enabled, the build first writes to a temporary directory.
+- New builds and rebuilds write to a temporary directory first.
   It checks the actual provider-generated filenames and rescans neighboring
   models under a shared publication lock before replacing the bundle. Private
   compiler graphs are not published. Allow space for both versions.
+- Compiled builds record published files in the `published_artifacts` field of
+  the build manifest. Auxiliary provider files carry content fingerprints. A
+  rebuild can refresh its own unchanged aliases and schematics, but stops if
+  another graph needs the files or an unrecognized file would be replaced.
+- WinML loaders and publishers using the same system temporary directory take
+  a shared directory lock during model loading and publication. External
+  readers that do not participate in the lock must finish loading before you
+  rebuild the directory.
+
+### Recovering space after an interrupted build
+
+A forced process exit may leave a `.winml-rebuild-*` folder in the output
+directory. Wait for all builds using that directory to finish and confirm
+that the interrupted process has stopped. Inspect the exact folder for the
+`.winml-private-workspace` marker and its temporary `input` or `artifacts`
+subdirectories. Remove only that confirmed abandoned workspace. Do not use a
+wildcard or assume that an old timestamp means a build has stopped.
+
+Keep `.winml-rebuild-backup-*` directories separate. These can contain the
+last good version of a model after an incomplete rollback. Follow the file
+paths in the error message and verify the restored model before disposing of
+any backups.
 
 ---
 

@@ -103,17 +103,6 @@ def build_onnx_model(
     config_path = output_dir / f"{prefix}winml_build_config.json"
     manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
 
-    # Check for existing artifact (skip build if present and not rebuilding)
-    if final_path.exists() and not rebuild:
-        logger.info("Existing artifact found: %s", final_path)
-        return BuildResult(
-            output_dir=output_dir,
-            final_onnx_path=final_path,
-            config_path=config_path,
-            reused=True,
-            elapsed=time.monotonic() - start_time,
-        )
-
     with _build_workspace(
         output_dir,
         prefix=prefix,

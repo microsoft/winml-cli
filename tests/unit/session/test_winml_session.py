@@ -125,6 +125,36 @@ def _compiled_generation(session: WinMLSession, model_compiler: MagicMock) -> Pa
 class TestWinMLSessionInstantiation:
     """Test WinMLSession instantiation with EPDeviceTarget-based selection."""
 
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_ort_opens_model_under_artifact_lock(
+        self,
+        simple_matmul_onnx: Path,
+        cpu_ep_device: WinMLEPDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        deferred: bool,
+    ) -> None:
+        _stub_registry(monkeypatch, cpu_ep_device)
+
+        def open_model(path, **kwargs):
+            lock.assert_called_once_with(Path(path).parent)
+            lock.return_value.__enter__.assert_called_once_with()
+            lock.return_value.__exit__.assert_not_called()
+            return MagicMock()
+
+        with (
+            patch("winml.modelkit.session.session._artifact_lock") as lock,
+            patch("winml.modelkit.session.session.ort.InferenceSession", side_effect=open_model),
+        ):
+            if deferred:
+                session = WinMLSession(simple_matmul_onnx, device="cpu")
+                lock.assert_not_called()
+                session.compile()
+            else:
+                session = WinMLSession(simple_matmul_onnx, ep_device=cpu_ep_device)
+            lock.return_value.__exit__.assert_called_once()
+            session.compile()
+            lock.assert_called_once()
+
     def test_session_init_with_npu_device(
         self, simple_matmul_onnx: Path, qnn_npu_ep_device: EPDeviceTarget, fake_ort_npu: MagicMock
     ):
