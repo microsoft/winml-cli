@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import _build_workspace, run_build_stages
+from .common import _build_workspace, _check_build_paths, run_build_stages
 from .hf import BuildResult
 
 
@@ -83,12 +83,7 @@ def build_onnx_model(
     # =========================================================================
     # [0] VALIDATE & SETUP
     # =========================================================================
-    if not onnx_path.exists():
-        raise FileNotFoundError(f"ONNX file not found: {onnx_path}")
-    if not onnx_path.is_file():
-        raise ValueError(f"ONNX path is not a file: {onnx_path}")
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+    _check_build_paths(output_dir, onnx_path)
 
     try:
         config.validate()
@@ -96,7 +91,6 @@ def build_onnx_model(
         raise ValueError(f"Config validation failed before build: {e}") from e
 
     start_time = time.monotonic()
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     prefix = f"{cache_key}_" if cache_key else ""
     final_path = output_dir / f"{prefix}model.onnx"

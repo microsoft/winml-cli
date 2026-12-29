@@ -205,6 +205,67 @@ def test_first_build_only_publishes_complete_stages(tmp_path: Path, failure: boo
         assert final.is_file()
 
 
+def test_concurrent_build_waits_for_stage_to_restore_cwd(tmp_path: Path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import chdir
+    from threading import Event
+
+    from winml.modelkit.build import common
+    from winml.modelkit.onnx import load_onnx
+
+    # Signal actual contention so the test never relies on thread timing.
+    waiting = Event()
+    guard = common._BUILD_CWD_LOCK
+
+    class ObservedLock:
+        def __enter__(self):
+            if not guard.acquire(blocking=False):
+                waiting.set()
+                guard.acquire()
+
+        def __exit__(self, *exc):
+            guard.release()
+
+    monkeypatch.setattr(common, "_BUILD_CWD_LOCK", ObservedLock())
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "source.onnx"
+    _save_graph(source)
+    expected = onnx.load(source)
+    config = _config()
+    config.compile = None
+    first = tmp_path / "first"
+    first.mkdir()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with (
+            common._build_workspace(
+                first, prefix="", stage_prefix="", config=config, rebuild=True
+            ) as stage,
+            chdir(stage),  # Export and quantization can temporarily change the process CWD.
+        ):
+            _save_graph(Path("model.onnx"))
+            # A normal reader can still run while another build is staging.
+            assert pool.submit(load_onnx, source, validate=False).result(timeout=5) == expected
+            other = pool.submit(
+                build_onnx_model,
+                Path(source.name),
+                config=config,
+                output_dir=Path("second"),
+                rebuild=True,
+                skip_optimize=True,
+            )
+            other.add_done_callback(lambda _: waiting.set())
+            assert waiting.wait(timeout=5)
+            if other.done():
+                other.result()
+                pytest.fail("The second build completed inside another stage's working directory")
+            assert not (stage / "second").exists()
+        result = other.result(timeout=10)
+    assert Path.cwd() == tmp_path
+    assert (first / "model.onnx").is_file()
+    assert result.final_onnx_path.absolute() == tmp_path / "second" / "model.onnx"
+    assert onnx.load(result.final_onnx_path) == expected
+
+
 def test_first_build_rejects_an_existing_unowned_stage(tmp_path: Path) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source)
@@ -673,6 +734,41 @@ def test_rebuild_only_refreshes_its_own_auxiliary_files(
                 rebuild=True,
             )
         assert auxiliary.read_bytes() == untouched
+
+
+def test_rebuild_preserves_auxiliary_files_shared_across_cache_keys(tmp_path: Path) -> None:
+    source = tmp_path / "input.onnx"
+    _save_graph(source)
+    output = tmp_path / "out"
+
+    def rebuild(key: str) -> None:
+        build_onnx_model(
+            source,
+            config=_config(),
+            output_dir=output,
+            cache_key=key,
+            skip_optimize=True,
+            rebuild=True,
+        )
+
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
+        rebuild("first")
+        rebuild("second")
+        rebuild("first")  # Reusing identical bytes remains safe.
+        original = {p: p.read_bytes() for p in output.rglob("*") if p.is_file()}
+        model = onnx.load(source)
+        model.doc_string = source.name
+        onnx.save_model(model, source)
+        with pytest.raises(ValueError, match="shared"):
+            rebuild("first")
+        assert {p: p.read_bytes() for p in output.rglob("*") if p.is_file()} == original
+
+        # A leftover manifest alone cannot reserve a provider filename forever.
+        (output / "second_model.onnx").unlink()
+        rebuild("first")
+        assert (output / _PROVIDER_FILES[-1]).read_bytes() == (
+            output / "first_optimized.onnx"
+        ).read_bytes()
 
 
 def test_optional_copy_cannot_replace_concurrent_cache_entry(tmp_path: Path) -> None:

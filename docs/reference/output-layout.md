@@ -256,6 +256,14 @@ the same model pattern more than once.
   readers that do not participate in the lock must finish loading before you
   rebuild the directory.
 
+### Using a read-only home directory
+
+If the default lock directory is unavailable, set `WINML_ARTIFACT_LOCK_DIR`
+to an absolute, writable local directory outside model outputs. Set the same
+value for every reader and builder sharing those outputs. Stop those processes
+before changing it. A lock setup failure stops the operation with a diagnostic
+to avoid a silent switch to a different lock.
+
 ### Recovering space after an interrupted build
 
 A forced process exit may leave a `.winml-rebuild-*` folder in the output

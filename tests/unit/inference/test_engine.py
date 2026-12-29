@@ -536,6 +536,29 @@ class TestSanitizeNumpy:
 
 
 class TestFindBuildArtifacts:
+    def test_ownership_only_manifest_accepts_explicit_task(self, tmp_path: Any) -> None:
+        import json
+
+        import pytest
+
+        plain = tmp_path / "model.onnx"
+        plain.touch()
+        manifest = tmp_path / "build_manifest.json"
+        metadata = {"source": "onnx", "final_artifact": plain.name, "published_artifacts": {}}
+        manifest.write_text(json.dumps(metadata), encoding="utf-8")
+        task = "image-classification"
+        assert _find_build_artifacts(tmp_path, task=task) == (plain, metadata)
+
+        exact = tmp_path / "variant_model.onnx"
+        exact.touch()
+        (tmp_path / "variant_build_manifest.json").write_text(
+            json.dumps({"task": task}), encoding="utf-8"
+        )
+        assert _find_build_artifacts(tmp_path, task=task)[0] == exact
+        manifest.write_text(json.dumps({**metadata, "task": task}), encoding="utf-8")
+        with pytest.raises(FileNotFoundError):
+            _find_build_artifacts(tmp_path, task="feature-extraction")
+
     def test_plain_layout(self, tmp_path: Any) -> None:
         import json
 

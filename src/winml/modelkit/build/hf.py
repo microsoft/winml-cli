@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from ..export import export_onnx
 from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import StagesResult, _build_workspace, run_build_stages
+from .common import StagesResult, _build_workspace, _check_build_paths, run_build_stages
 
 
 if TYPE_CHECKING:
@@ -160,15 +160,12 @@ def build_hf_model(
     # =========================================================================
     if model_id is not None and not model_id.strip():
         raise ValueError("model_id cannot be an empty string")
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+    _check_build_paths(output_dir)
 
     try:
         config.validate()
     except ValueError as e:
         raise ValueError(f"Config validation failed before build: {e}") from e
-
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     prefix = f"{cache_key}_" if cache_key else ""
     final_path = output_dir / f"{prefix}model.onnx"

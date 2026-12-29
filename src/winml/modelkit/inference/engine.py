@@ -156,8 +156,8 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     (``{cache_key}_model.onnx``) so that ``InferenceEngine.load()`` can load
     directly from ``~/.cache/winml/artifacts/{slug}/`` without a full rebuild.
 
-    When *task* is provided, only returns artifacts whose manifest ``task``
-    matches.  A cache directory may contain multiple task variants (e.g.
+    When *task* is provided, prefer a matching manifest over an unkeyed
+    artifact with an unknown task. A cache can contain multiple variants (e.g.
     ``feat_*`` for feature-extraction and ``txtcls_*`` for text-classification);
     using the wrong ONNX (different output head) would produce garbage results.
 
@@ -171,10 +171,14 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     # Try plain layout first (bare build output)
     plain_onnx = build_dir / "model.onnx"
     plain_manifest = build_dir / MANIFEST_FILENAME
+    unkeyed = None
     if plain_onnx.exists():
         manifest = json.loads(plain_manifest.read_text()) if plain_manifest.exists() else None
         if task is None or manifest is None or manifest.get("task") == task:
             return plain_onnx, manifest
+        # A standalone CLI build can record file ownership without a task.
+        if not manifest.get("task") and not manifest.get("cache_key"):
+            unkeyed = (plain_onnx, manifest)
 
     # Cache-key-prefixed layout: {cache_key}_model.onnx
     # Scan all candidates and match by task when specified.
@@ -188,6 +192,9 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
                 return onnx_path, manifest
         else:
             candidates.append((onnx_path, manifest))
+
+    if unkeyed is not None:
+        return unkeyed
 
     if candidates:
         # task=None: if all variants share the same task, pick the first.

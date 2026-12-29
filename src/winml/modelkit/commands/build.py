@@ -1650,7 +1650,6 @@ def _run_single_build(
             converter = CGCExporter(options)
         from ..build.common import _build_workspace
 
-        resolved_dir.mkdir(parents=True, exist_ok=True)
         source_path = Path(model_id) if _is_onnx and model_id else None
         stage_prefix = f"{source_path.stem}_" if source_path else prefix
         conversion_path = final_path.with_suffix(".mlir")

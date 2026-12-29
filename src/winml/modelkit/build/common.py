@@ -17,9 +17,11 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +38,7 @@ from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest, _artifact_lock
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
     from ..config import WinMLBuildConfig
 
@@ -208,7 +210,39 @@ def _surviving_dependencies(
     return dependencies
 
 
+# ONNX saving and quantization can each change the process working directory.
+# Only builders in this process share this guard. Readers and other processes
+# continue to coordinate separately through the artifact publication lock.
+_BUILD_CWD_LOCK = threading.RLock()
+
+
+def _check_build_paths(output_dir: Path, source: Path | None = None) -> None:
+    """Check relative paths before config validation while the working directory is stable."""
+    with _BUILD_CWD_LOCK, _artifact_lock(output_dir):
+        if source is not None:
+            if not source.exists():
+                raise FileNotFoundError(f"ONNX file not found: {source}")
+            if not source.is_file():
+                raise ValueError(f"ONNX path is not a file: {source}")
+        if output_dir.exists() and not output_dir.is_dir():
+            raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+
+
+def _serialize_workspaces[**P](
+    workspace: Callable[P, Iterator[Path]],
+) -> Callable[P, Iterator[Path]]:
+    """Guard the yielded stages as well as workspace setup and cleanup."""
+
+    @wraps(workspace)
+    def locked(*args: P.args, **kwargs: P.kwargs) -> Iterator[Path]:
+        with _BUILD_CWD_LOCK:
+            yield from workspace(*args, **kwargs)
+
+    return locked
+
+
 @contextmanager
+@_serialize_workspaces
 def _build_workspace(
     output_dir: Path,
     *,
@@ -227,6 +261,7 @@ def _build_workspace(
     Remove stale artifacts only for this build. Compilers can choose additional
     filenames at runtime, so defer all changes until their full bundle is known.
     """
+    output_dir.mkdir(parents=True, exist_ok=True)
     optimized = output_dir / f"{stage_prefix}optimized.onnx"
     quantized = output_dir / f"{stage_prefix}quantized.onnx"
     compiled = output_dir / f"{stage_prefix}compiled.onnx"
@@ -526,11 +561,28 @@ class _StagedRebuild:
                 # A competing build may have published a graph since preflight.
                 excluded = {p for p in self.stale & targets if p.suffix.lower() == ".onnx"}
                 owned = set(reserved or ())
+                claims: dict[Path, set[str]] = {}
                 for graph, dependencies in _surviving_dependencies(self.output_dir, set()).items():
                     if graph in excluded:
                         owned.update(dependencies)
-                    else:
-                        self.protected.update(dependencies)
+                        continue
+                    self.protected.update(dependencies)
+                    # Only a surviving final graph can claim a provider file that
+                    # is absent from the graph itself, such as a schematic.
+                    if graph.parent != self.output_dir or not graph.name.endswith("model.onnx"):
+                        continue
+                    prefix = graph.name.removesuffix("model.onnx")
+                    peer = graph.with_name(prefix + MANIFEST_FILENAME)
+                    if peer == manifest_path or not peer.is_file(follow_symlinks=False):
+                        continue
+                    other = WinMLManifest._try_load(peer)
+                    if other is None or other.final_artifact != graph.name:
+                        continue
+                    recorded = other.extras.get("published_artifacts")
+                    if isinstance(recorded, dict):
+                        for name, digest in recorded.items():
+                            if isinstance(digest, str):
+                                claims.setdefault(Path(name), set()).add(digest)
                 previous: dict[str, Any] = {}
                 if (
                     manifest is not None
@@ -552,6 +604,19 @@ class _StagedRebuild:
                 # Only trust entries matching a staged target and its prior bytes.
                 # Never use manifest paths to choose files for cleanup.
                 if reserved is not None:
+                    for target in targets.copy():
+                        relative = target.relative_to(self.output_dir)
+                        digests = claims.get(relative)
+                        if not digests or not target.is_file():
+                            continue
+                        current = _file_digest(target)
+                        if current not in digests:
+                            continue
+                        if target in files and artifacts.get(relative.as_posix()) != current:
+                            raise ValueError(f"Build would overwrite a shared file: {target}")
+                        # Reuse the existing bytes but keep this build's manifest entry.
+                        files.pop(target, None)
+                        targets.remove(target)
                     for target in list(files):
                         if target in owned or target.resolve() in owned or not target.exists():
                             continue

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -39,6 +40,12 @@ _active_lock = threading.local()
 
 def _artifact_lock_path() -> Path:
     """Use persistent coordination state separate from user-controlled output names."""
+    override = os.environ.get("WINML_ARTIFACT_LOCK_DIR")
+    if override:
+        root = Path(override)
+        if not root.is_absolute():
+            raise ValueError("WINML_ARTIFACT_LOCK_DIR must be an absolute directory")
+        return root / "publication.sqlite3"
     return Path.home() / ".cache" / "winml" / "artifact-locks" / "publication.sqlite3"
 
 
@@ -58,9 +65,17 @@ def _artifact_lock(directory: Path, *, publish: bool = False) -> Iterator[None]:
 
     # The same graph may be opened via a symlink, or use weights in another
     # output tree. One reader/writer lock avoids lock ordering across paths.
-    path = _artifact_lock_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock = ReadWriteLock(path, is_singleton=False)
+    import sqlite3
+
+    try:
+        path = _artifact_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = ReadWriteLock(path, is_singleton=False)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        raise RuntimeError(
+            "Cannot initialize model locking. Set WINML_ARTIFACT_LOCK_DIR to the same "
+            "writable local directory for all readers and builders."
+        ) from exc
     try:
         acquire = lock.acquire_write if publish else lock.acquire_read
         try:

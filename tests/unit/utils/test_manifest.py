@@ -22,6 +22,24 @@ from winml.modelkit.utils.manifest import (
 )
 
 
+def test_lock_directory_override_works_without_a_home(tmp_path, monkeypatch):
+    from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
+
+    def no_home():
+        raise RuntimeError("home unavailable")
+
+    monkeypatch.setattr("winml.modelkit.utils.manifest.Path.home", no_home)
+    monkeypatch.delenv("WINML_ARTIFACT_LOCK_DIR", raising=False)
+    with pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR"), _artifact_lock(tmp_path):
+        pytest.fail("missing lock namespace must prevent access")
+
+    root = tmp_path / "locks"
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(root))
+    with _artifact_lock(tmp_path / "models"):
+        assert _artifact_lock_path().parent == root
+        assert _artifact_lock_path().is_file()
+
+
 class TestManifestStage:
     """ManifestStage construction and serialisation."""
 
