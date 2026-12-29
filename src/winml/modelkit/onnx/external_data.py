@@ -30,6 +30,7 @@ from onnx import external_data_helper
 from .persistence import (
     ONNXSaveError,
     _cleanup_partial_save,
+    _graph_path,
     _model_tensors,
     _raise_save_error,
     load_onnx,
@@ -227,11 +228,6 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
     return hash_obj.hexdigest()[:16]
 
 
-def _external_data_dir(src: Path) -> Path:
-    """Match ONNX's lexical normalization of .. without following symlinks."""
-    return Path(os.path.abspath(src)).parent  # noqa: PTH100
-
-
 def copy_onnx_model(
     src: str | Path,
     dst: str | Path,
@@ -250,8 +246,8 @@ def copy_onnx_model(
     Raises:
         ONNXSaveError: A destination overlaps a source file or the copy fails.
     """
-    # Keep the original traversal for opening the graph. ONNX normalizes only the weights path.
-    src = Path(src).absolute()
+    lexical_parent = Path(os.path.abspath(src)).parent  # noqa: PTH100
+    src = _graph_path(src)
     dst = Path(dst).resolve()
 
     try:
@@ -263,11 +259,17 @@ def copy_onnx_model(
     # Check before entering the cleanup handler. A failed self-copy must not
     # cause an original model or external weight to be treated as a partial save.
     dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
-    data_dir = _external_data_dir(src)
-    inputs = [src, *(data_dir / name for name in external_files)]
+    inputs = [src, *(src.parent / name for name in external_files)]
     for path in inputs:
         if not path.is_file():
             raise ONNXSaveError(f"Copy input is not a file: {path}", path=path)
+    # Direct ONNX callers using the original spelling can still depend on a
+    # different sidecar. Protect it from overwrite without copying its bytes.
+    if lexical_parent != src.parent:
+        for name in external_files:
+            alternate = lexical_parent / name
+            if alternate.is_file():
+                inputs.append(alternate)
     for target in (dst, dst_data):
         if target is None or not target.exists():
             continue
@@ -319,7 +321,7 @@ def _copy_single_external(
     Copies the .data file directly (no memory load of weights),
     then patches the .onnx protobuf to point to the new data filename.
     """
-    src_data = _external_data_dir(src) / data_filename
+    src_data = src.parent / data_filename
     dst_data_name = f"{dst.name}.data"
     dst_data = dst.parent / dst_data_name
 

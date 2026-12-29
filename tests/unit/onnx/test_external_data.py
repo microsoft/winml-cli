@@ -16,7 +16,7 @@ import onnx
 import pytest
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 
-from winml.modelkit.onnx import ONNXSaveError
+from winml.modelkit.onnx import ONNXSaveError, load_onnx, save_onnx
 from winml.modelkit.onnx.external_data import (
     copy_onnx_model,
     get_external_data_files,
@@ -210,7 +210,7 @@ class TestCopyOnnxModel:
         assert onnx.load(src) == original
 
     @pytest.mark.parametrize("overlap", [True, False])
-    def test_copy_uses_onnx_weights_after_symlink_parent_traversal(
+    def test_external_round_trip_after_symlink_parent_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool
     ) -> None:
         graphs = tmp_path / "graphs"
@@ -218,23 +218,22 @@ class TestCopyOnnxModel:
         inner.mkdir(parents=True)
         graph = graphs / "model.onnx"
         weights = tmp_path / "out.onnx.data"
-        for path, value in ((graph, 1.0), (tmp_path / "other.onnx", 2.0)):
-            onnx.save_model(
-                _make_filled_model(value, (4, 4)),
-                path,
-                save_as_external_data=True,
-                location=weights.name,
-                size_threshold=0,
-            )
+        save_onnx(
+            _make_filled_model(2.0, (512,)),
+            tmp_path / "other.onnx",
+            location=weights.name,
+            threshold_size=0,
+        )
+        original_weights = weights.read_bytes()
 
         if os.name == "nt":
             # Windows collapses .. before opening files. Simulate the POSIX split
             # between the graph opened by the OS and the path ONNX normalizes.
-            src = graph
+            src = inner / ".." / graph.name
             abspath = os.path.abspath
 
             def graph_abspath(path):
-                if os.fspath(path) == str(graph):
+                if os.fspath(path) == str(src):
                     return str(tmp_path / graph.name)
                 return abspath(path)
 
@@ -244,8 +243,12 @@ class TestCopyOnnxModel:
             link.symlink_to(inner, target_is_directory=True)
             src = link / ".." / graph.name
 
-        original = onnx.load(src)
-        original_weights = weights.read_bytes()
+        model = _make_filled_model(1.0, (512,))
+        expected = model.graph.initializer[0].raw_data
+        save_onnx(model, src, location=weights.name, threshold_size=0)
+        assert (graphs / weights.name).read_bytes() == expected
+        original = load_onnx(src)
+        assert original.graph.initializer[0].raw_data == expected
         if overlap:
             dst = tmp_path / "out.onnx"
             with pytest.raises(ONNXSaveError, match="overlaps"):

@@ -16,6 +16,7 @@ import errno
 import logging
 import os
 import stat
+import sys
 import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -125,6 +126,16 @@ def _raise_save_error(error: OSError, path: Path) -> NoReturn:
     raise ONNXSaveError(message, path=path, disk_full=disk_full, errno_code=error.errno) from error
 
 
+def _graph_path(path: str | Path) -> Path:
+    """Resolve the directory before ONNX can collapse '..' across a symlink.
+
+    Keep the final filename intact. A graph link uses weights beside the link
+    and saving replaces the link itself.
+    """
+    path = Path(path)
+    return path.parent.resolve() / path.name
+
+
 def load_onnx(
     path: str | Path,
     *,
@@ -148,7 +159,7 @@ def load_onnx(
         onnx.checker.ValidationError: If *validate* is True and the model
             fails validation.
     """
-    path = Path(path)
+    path = _graph_path(path)
     if not path.exists():
         msg = f"ONNX model not found: {path}"
         raise FileNotFoundError(msg)
@@ -220,42 +231,97 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
     """Serialize edits inline without losing the source locations on a later save."""
     # Save only metadata. Even a plain ONNX save writes marked raw tensors to old offsets.
     markers = [(tensor, list(tensor.external_data)) for tensor in tensors]
-    for tensor, _ in markers:
-        tensor.ClearField("data_location")
-        tensor.ClearField("external_data")
     try:
+        for tensor, _ in markers:
+            tensor.ClearField("data_location")
+            tensor.ClearField("external_data")
         yield
     finally:
         for tensor, entries in markers:
             tensor.data_location = onnx.TensorProto.EXTERNAL
+            tensor.ClearField("external_data")
             tensor.external_data.extend(entries)
 
 
-def _publish_graph(sibling: Path, path: Path) -> None:
-    """Keep the destination DACL on Windows without following a destination link."""
-    if os.name == "nt":
-        from ctypes import WinDLL, WinError, get_last_error, wintypes
+if sys.platform == "win32":
 
-        try:
-            mode = path.lstat().st_mode
-        except FileNotFoundError:
-            mode = None
-        if mode is not None and stat.S_ISREG(mode):
-            replace = WinDLL("kernel32", use_last_error=True).ReplaceFileW
-            replace.argtypes = [
-                wintypes.LPCWSTR,
-                wintypes.LPCWSTR,
-                wintypes.LPCWSTR,
-                wintypes.DWORD,
-                wintypes.LPVOID,
-                wintypes.LPVOID,
+    def _create_graph_with_dacl(path: Path, candidate: Path) -> int:
+        """Create a sibling with the existing graph's access rules from its first open."""
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        class SecurityAttributes(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
             ]
-            replace.restype = wintypes.BOOL
-            # Do not ignore failures to merge the original file's permissions.
-            if not replace(str(path), str(sibling), None, 0, None, None):
-                raise WinError(get_last_error())
-            return
-    sibling.replace(path)
+
+        security = ctypes.WinDLL("advapi32", use_last_error=True).GetFileSecurityW
+        security.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPDWORD,
+        ]
+        security.restype = wintypes.BOOL
+        dacl_information = 4
+        size = wintypes.DWORD()
+        security(str(path), dacl_information, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        descriptor = ctypes.create_string_buffer(size.value)
+        if not security(str(path), dacl_information, descriptor, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        attributes = SecurityAttributes(
+            ctypes.sizeof(SecurityAttributes), ctypes.addressof(descriptor), False
+        )
+        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+        create.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(SecurityAttributes),
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        create.restype = wintypes.HANDLE
+        # GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, CREATE_NEW.
+        handle = create(str(candidate), 0x40000000, 3, ctypes.byref(attributes), 1, 0, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        except BaseException:
+            ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(handle))
+            _cleanup_partial_save(candidate)
+            raise
+
+
+else:
+
+    def _copy_graph_permissions(path: Path, fd: int, original: os.stat_result) -> None:
+        """Restore the access ACL before widening the temporary file's group mask."""
+        current = os.fstat(fd)
+        if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
+            os.fchown(fd, original.st_uid, original.st_gid)
+        if sys.platform == "linux":
+            key = "system.posix_acl_access"
+            try:
+                acl = os.getxattr(path, key, follow_symlinks=False)
+            except OSError as error:
+                if error.errno == errno.ENODATA:
+                    if key in os.listxattr(fd):
+                        os.removexattr(fd, key)
+                elif error.errno != errno.ENOTSUP:
+                    raise
+            else:
+                os.setxattr(fd, key, acl)
+        os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
 class _GraphFile(os.PathLike[str]):
@@ -270,17 +336,28 @@ class _GraphFile(os.PathLike[str]):
     def staged(path: Path) -> Iterator[_GraphFile]:
         sibling = None
         try:
-            # Exclusive creation applies the normal umask to a new graph.
             candidate = path.with_name(f".{uuid4().hex}{path.suffix}")
-            with candidate.open("xb") as stream:
+            original = None
+            with suppress(FileNotFoundError):
+                original = path.lstat()
+            if original is None or not stat.S_ISREG(original.st_mode):
+                # Apply the normal umask for a new graph. Never follow a final link.
+                stream = candidate.open("xb")
+            elif sys.platform == "win32":
+                stream = os.fdopen(_create_graph_with_dacl(path, candidate), "wb")
+            else:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                stream = os.fdopen(fd, "wb")
+            with stream:
                 sibling = candidate
-                if os.name == "posix":
-                    with suppress(FileNotFoundError):
-                        mode = path.lstat().st_mode
-                        if stat.S_ISREG(mode):
-                            os.fchmod(stream.fileno(), stat.S_IMODE(mode))
+                if (
+                    sys.platform != "win32"
+                    and original is not None
+                    and stat.S_ISREG(original.st_mode)
+                ):
+                    _copy_graph_permissions(path, stream.fileno(), original)
                 yield _GraphFile(sibling, stream.write)
-            _publish_graph(sibling, path)
+            sibling.replace(path)
         except BaseException:
             _cleanup_partial_save(sibling)
             raise
@@ -394,11 +471,7 @@ def save_onnx(
     Raises:
         ONNXSaveError: The graph destination overlaps external weights or a write fails.
     """
-    path = Path(path)
-
-    # Resolve directory links and parent segments once. The final name is a
-    # replacement target and must not be followed if it is itself a link.
-    path = path.parent.resolve() / path.name
+    path = _graph_path(path)
     ext_location = location or f"{path.name}.data"
     if Path(ext_location).anchor:
         raise ONNXSaveError("The external data location must be relative", path=path)

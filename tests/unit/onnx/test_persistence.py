@@ -536,6 +536,34 @@ class TestSaveOnnx:
         save_onnx(_make_model_with_initializer(), path, threshold_size=0)
         assert get_external_data_files(path) == [path.name + ".data"]
 
+    def test_interrupted_inline_setup_restores_external_markers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        path = tmp_path / "model.onnx"
+        weights = [tensor.raw_data for tensor in model.graph.initializer]
+        save_onnx(model, path, threshold_size=0)
+        sidecar = path.with_suffix(".onnx.data")
+        original = sidecar.read_bytes()
+        for tensor, data in zip(model.graph.initializer, weights, strict=True):
+            tensor.raw_data = data
+        before = model.SerializeToString()
+        clear = TensorProto.ClearField
+
+        def interrupt(tensor, field):
+            clear(tensor, field)
+            if field == "data_location":
+                raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TensorProto, "ClearField", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                save_onnx(model, path, use_external_data=False)
+
+        assert model.SerializeToString() == before
+        save_onnx(model, path, use_external_data=False)
+        assert sidecar.read_bytes() == original
+
     def test_repeated_inline_saves_restore_function_metadata(self, tmp_path: Path) -> None:
         model = _make_model_with_initializer()
         tensor = model.graph.initializer[0]
@@ -1330,11 +1358,31 @@ class TestSaveOnnxDiskFull:
             assert load_onnx(path) == model
         assert other.read_bytes() == before
 
+    def test_failed_graph_replacement_restores_both_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pathlib import Path
+
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        replace = Path.replace
+
+        def fail_publication(sibling, destination):
+            if destination == path:
+                raise PermissionError(errno.EACCES, "graph in use")
+            return replace(sibling, destination)
+
+        monkeypatch.setattr(Path, "replace", fail_publication)
+        with pytest.raises(ONNXSaveError, match="graph in use"):
+            save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
     @pytest.mark.parametrize("existing", [False, True])
     def test_interrupt_after_publication_keeps_new_weights(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
     ) -> None:
-        from winml.modelkit.onnx.persistence import _publish_graph
+        from pathlib import Path
 
         path = tmp_path / "model.onnx"
         if existing:
@@ -1342,13 +1390,15 @@ class TestSaveOnnxDiskFull:
         model = _make_model_with_two_initializers()
         expected = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
 
-        def publish_then_interrupt(sibling, destination):
-            _publish_graph(sibling, destination)
-            raise KeyboardInterrupt
+        replace = Path.replace
 
-        monkeypatch.setattr(
-            "winml.modelkit.onnx.persistence._publish_graph", publish_then_interrupt
-        )
+        def publish_then_interrupt(sibling, destination):
+            result = replace(sibling, destination)
+            if destination == path:
+                raise KeyboardInterrupt
+            return result
+
+        monkeypatch.setattr(Path, "replace", publish_then_interrupt)
         with pytest.raises(KeyboardInterrupt):
             save_onnx(model, path, threshold_size=0)
 
@@ -1439,33 +1489,47 @@ class TestSaveOnnxDiskFull:
         assert not model_path.exists()
 
 
-def test_graph_publication_preserves_permissions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("custom", [False, True])
+def test_graph_publication_preserves_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: bool
+) -> None:
     import os
     import stat
 
     path = tmp_path / "model.onnx"
     save_onnx(_make_tiny_model(), path)
 
-    def permissions(*options: str) -> bytes | int:
+    def permissions(target: Path, *options: str) -> bytes | int:
         if os.name == "nt":
             import subprocess
             from pathlib import Path
 
             tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
-            return subprocess.check_output([tool, path, *options])  # noqa: S603
-        return stat.S_IMODE(path.stat().st_mode)
+            acl = subprocess.check_output([tool, target, *options])  # noqa: S603
+            return b" ".join(acl.replace(os.fsencode(target), b"").split())
+        return stat.S_IMODE(target.stat().st_mode)
 
     if os.name == "nt":
         # Make inherited entries explicit on this test graph only.
-        permissions("/inheritance:d")
+        if custom:
+            permissions(path, "/inheritance:d")
     else:
         reference = tmp_path / "reference"
         reference.touch()
-        assert permissions() == stat.S_IMODE(reference.stat().st_mode)
-        path.chmod(0o640)
+        assert permissions(path) == stat.S_IMODE(reference.stat().st_mode)
+        if custom:
+            path.chmod(0o640)
 
-    original = permissions()
+    original = permissions(path)
+    save = onnx.save_model
+
+    def inspect_staged(model, graph):
+        assert graph.path != path
+        assert permissions(graph.path) == original
+        save(model, graph)
+
+    monkeypatch.setattr(onnx, "save_model", inspect_staged)
     updated = _make_model_with_initializer()
     save_onnx(updated, path)
     assert load_onnx(path) == updated
-    assert permissions() == original
+    assert permissions(path) == original
