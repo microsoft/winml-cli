@@ -15,16 +15,19 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import stat
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
+from uuid import uuid4
 
 import onnx
 from google.protobuf.message import EncodeError, Message
 from onnx.external_data_helper import (
     ExternalDataInfo,
     _get_all_tensors,
+    convert_model_to_external_data,
     set_external_data,
     uses_external_data,
 )
@@ -228,6 +231,34 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
             tensor.external_data.extend(entries)
 
 
+def _publish_graph(sibling: Path, path: Path) -> None:
+    """Keep the destination DACL on Windows without following a destination link."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            mode = None
+        if mode is not None and stat.S_ISREG(mode):
+            replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+            replace.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.LPVOID,
+                wintypes.LPVOID,
+            ]
+            replace.restype = wintypes.BOOL
+            # Do not ignore failures to merge the original file's permissions.
+            if not replace(str(path), str(sibling), None, 0, None, None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return
+    sibling.replace(path)
+
+
 class _GraphFile(os.PathLike[str]):
     """Write through an exclusive sibling handle so ONNX resolves sidecars beside the graph."""
 
@@ -240,12 +271,17 @@ class _GraphFile(os.PathLike[str]):
     def staged(path: Path) -> Iterator[_GraphFile]:
         sibling = None
         try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=path.parent, suffix=path.suffix, delete=False
-            ) as stream:
-                sibling = Path(stream.name)
+            # Exclusive creation applies the normal umask to a new graph.
+            candidate = path.with_name(f".{uuid4().hex}{path.suffix}")
+            with candidate.open("xb") as stream:
+                sibling = candidate
+                if os.name == "posix":
+                    with suppress(FileNotFoundError):
+                        mode = path.lstat().st_mode
+                        if stat.S_ISREG(mode):
+                            os.fchmod(stream.fileno(), stat.S_IMODE(mode))
                 yield _GraphFile(sibling, stream.write)
-            sibling.replace(path)
+            _publish_graph(sibling, path)
         except BaseException:
             _cleanup_partial_save(sibling)
             raise
@@ -262,8 +298,8 @@ class _GraphFile(os.PathLike[str]):
 
 
 @contextmanager
-def _external_write(model: onnx.ModelProto, sidecar: Path) -> Iterator[None]:
-    """Keep only metadata in memory. Recover cleared raw bytes from the new sidecar."""
+def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterator[_GraphFile]:
+    """Commit the new weights when their graph replaces the destination."""
     markers = {
         id(t): (t, t.data_location if t.HasField("data_location") else None, list(t.external_data))
         for t in _get_all_tensors(model)
@@ -273,11 +309,28 @@ def _external_write(model: onnx.ModelProto, sidecar: Path) -> Iterator[None]:
     if sidecar.is_file():
         # ONNX requires a new path. Keep an existing sidecar until serialization succeeds.
         backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
+    staged = None
+    published = False
     try:
         if backup is not None:
             sidecar.replace(backup)
-        yield
+        with _GraphFile.staged(path) as graph:
+            staged = graph.path.stat()
+            yield graph
+        published = True
     except BaseException as failure:
+        # An interrupt can arrive after the rename succeeds but before Python
+        # observes its return. Only roll back weights for an unpublished graph.
+        if staged is not None:
+            try:
+                published = os.path.samestat(staged, path.stat(follow_symlinks=False))
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                failure.add_note(f"Cannot verify publication of {path}: {error}. Backup: {backup}")
+                raise failure from error
+        if published:
+            raise
         try:
             for tensor, location, entries in markers.values():
                 if not tensor.HasField("raw_data"):
@@ -301,9 +354,10 @@ def _external_write(model: onnx.ModelProto, sidecar: Path) -> Iterator[None]:
                     backup.replace(sidecar)
                 backup.parent.rmdir()
         raise
-    if backup is not None:
-        backup.unlink()
-        backup.parent.rmdir()
+    finally:
+        if published and backup is not None:
+            backup.unlink()
+            backup.parent.rmdir()
 
 
 def save_onnx(
@@ -342,7 +396,12 @@ def save_onnx(
     """
     path = Path(path)
 
+    # Resolve directory links and parent segments once. The final name is a
+    # replacement target and must not be followed if it is itself a link.
+    path = path.parent.resolve() / path.name
     ext_location = location or f"{path.name}.data"
+    if Path(ext_location).anchor:
+        raise ONNXSaveError("The external data location must be relative", path=path)
     ext_path = path.parent / ext_location
     loaded, locations, inline_edits = _prepare_external_data(model)
     # Reject aliases before modifying any sidecar or entering partial-save cleanup.
@@ -407,28 +466,18 @@ def save_onnx(
             return
 
         with (
-            _external_write(model, ext_path),
-            _GraphFile.staged(path) as graph,
+            _external_write(model, ext_path, path) as graph,
             _inline_tensor_edits(inline_edits),
         ):
-            # ONNX's cutoff skips small tensors, including previously marked ones.
-            for tensor in loaded:
-                set_external_data(tensor, location=ext_location)
-            # ONNX 1.20 checks sidecar existence relative to the process CWD.
-            original_cwd = Path.cwd()
-            try:
-                os.chdir(path.parent)
-                onnx.save_model(
-                    model,
-                    graph,
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location=ext_location,
-                    size_threshold=1024,
-                    convert_attribute=mixed,
-                )
-            finally:
-                os.chdir(original_cwd)
+            # Let ONNX select tensors using its normal cutoff. Supplying a
+            # location during selection checks the process CWD in ONNX 1.20.
+            # Set our destination only after selection, including small edits
+            # already marked external. save_model writes beside the staged graph.
+            convert_model_to_external_data(model, size_threshold=1024, convert_attribute=mixed)
+            for tensor in _get_all_tensors(model):
+                if tensor.HasField("raw_data") and uses_external_data(tensor):
+                    set_external_data(tensor, location=ext_location)
+            onnx.save_model(model, graph)
     except (EncodeError, ValueError) as error:
         raise ONNXSaveError(
             f"Cannot serialize ONNX model to {path}: {error}. "

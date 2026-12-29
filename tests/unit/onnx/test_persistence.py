@@ -964,12 +964,44 @@ class TestSaveOnnx:
         # Must not raise FileExistsError despite stale file in CWD.
         # _make_model_with_initializer() is used because an initializer tensor
         # is required to trigger the external-data code path with threshold_size=0.
-        save_onnx(model, model_path, threshold_size=0)
+        with monkeypatch.context() as guard:
+            guard.setattr(
+                "os.chdir", lambda _: pytest.fail("saving must not change the process CWD")
+            )
+            save_onnx(model, model_path, threshold_size=0)
 
         assert model_path.exists()
         assert (output_dir / "export.onnx.data").exists()
         # Stale file in CWD must be untouched
         assert stale_data.exists()
+
+    def test_alias_parent_and_sidecar_rollback_use_one_directory(self, tmp_path, monkeypatch):
+        actual = tmp_path / "actual"
+        child = actual / "child"
+        child.mkdir(parents=True)
+        link = tmp_path / "alias"
+        try:
+            link.symlink_to(child, target_is_directory=True)
+        except OSError as error:
+            if getattr(error, "winerror", None) != 1314:
+                raise
+            link = child
+        destination = link / ".." / "model.onnx"
+        parent = destination.parent.resolve()
+        before = set(tmp_path.rglob("*"))
+        model = _make_model_with_initializer()
+        original = model.SerializeToString()
+        serialize = onnx.ModelProto.SerializeToString
+
+        def fail_after_external_write(proto):
+            assert (parent / (destination.name + ".data")).is_file()
+            raise EncodeError("interrupted after external write")
+
+        monkeypatch.setattr(onnx.ModelProto, "SerializeToString", fail_after_external_write)
+        with pytest.raises(ONNXSaveError):
+            save_onnx(model, destination, threshold_size=0)
+        assert serialize(model) == original
+        assert set(tmp_path.rglob("*")) == before
 
 
 # ============================================================================
@@ -1298,6 +1330,34 @@ class TestSaveOnnxDiskFull:
             assert load_onnx(path) == model
         assert other.read_bytes() == before
 
+    @pytest.mark.parametrize("existing", [False, True])
+    def test_interrupt_after_publication_keeps_new_weights(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool
+    ) -> None:
+        from winml.modelkit.onnx.persistence import _publish_graph
+
+        path = tmp_path / "model.onnx"
+        if existing:
+            save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        model = _make_model_with_two_initializers()
+        expected = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+
+        def publish_then_interrupt(sibling, destination):
+            _publish_graph(sibling, destination)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(
+            "winml.modelkit.onnx.persistence._publish_graph", publish_then_interrupt
+        )
+        with pytest.raises(KeyboardInterrupt):
+            save_onnx(model, path, threshold_size=0)
+
+        assert set(tmp_path.iterdir()) == {path, path.with_suffix(".onnx.data")}
+        assert load_onnx(path, load_weights=False) == model
+        saved = load_onnx(path)
+        for tensor, values in zip(saved.graph.initializer, expected, strict=True):
+            np.testing.assert_array_equal(numpy_helper.to_array(tensor), values)
+
     @pytest.mark.parametrize("read_failure", [False, True])
     def test_interrupted_save_restores_backup_even_if_tensor_recovery_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_failure: bool
@@ -1377,3 +1437,36 @@ class TestSaveOnnxDiskFull:
         assert err.errno == errno.EACCES  # non-disk-full errno is preserved too
         assert "Failed to write ONNX model" in str(err)
         assert not model_path.exists()
+
+
+def test_graph_publication_preserves_permissions(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    path = tmp_path / "model.onnx"
+    save_onnx(_make_tiny_model(), path)
+    if os.name == "nt":
+        import subprocess
+        from pathlib import Path
+
+        def acl(*options: str) -> bytes:
+            tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+            return subprocess.check_output([tool, path, *options])  # noqa: S603
+
+        # Make inherited entries explicit on this test graph only.
+        acl("/inheritance:d")
+        original_acl = acl()
+    else:
+        reference = tmp_path / "reference"
+        reference.touch()
+        assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+        path.chmod(0o640)
+        original_mode = stat.S_IMODE(path.stat().st_mode)
+
+    updated = _make_model_with_initializer()
+    save_onnx(updated, path)
+    assert load_onnx(path) == updated
+    if os.name == "nt":
+        assert acl() == original_acl
+    else:
+        assert stat.S_IMODE(path.stat().st_mode) == original_mode
