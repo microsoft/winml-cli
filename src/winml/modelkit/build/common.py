@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec
 
 from google.protobuf.message import DecodeError, Message
 from onnx import NodeProto, SparseTensorProto, TensorProto, external_data_helper
@@ -214,6 +214,7 @@ def _surviving_dependencies(
 # Only builders in this process share this guard. Readers and other processes
 # continue to coordinate separately through the artifact publication lock.
 _BUILD_CWD_LOCK = threading.RLock()
+_P = ParamSpec("_P")
 
 
 def _check_build_paths(output_dir: Path, source: Path | None = None) -> None:
@@ -228,13 +229,13 @@ def _check_build_paths(output_dir: Path, source: Path | None = None) -> None:
             raise ValueError(f"Output path exists but is not a directory: {output_dir}")
 
 
-def _serialize_workspaces[**P](
-    workspace: Callable[P, Iterator[Path]],
-) -> Callable[P, Iterator[Path]]:
+def _serialize_workspaces(
+    workspace: Callable[_P, Iterator[Path]],
+) -> Callable[_P, Iterator[Path]]:
     """Guard the yielded stages as well as workspace setup and cleanup."""
 
     @wraps(workspace)
-    def locked(*args: P.args, **kwargs: P.kwargs) -> Iterator[Path]:
+    def locked(*args: _P.args, **kwargs: _P.kwargs) -> Iterator[Path]:
         with _BUILD_CWD_LOCK:
             yield from workspace(*args, **kwargs)
 
