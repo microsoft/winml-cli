@@ -30,7 +30,13 @@ from dataclasses import dataclass
 import onnx
 import pytest
 
-from winml.modelkit.optim.pipes import GRAPH_CAPABILITIES, ORTGraphPipe, ORTGraphPipeConfig
+from winml.modelkit.optim.pipes import (
+    GRAPH_CAPABILITIES,
+    ORTFusionPipe,
+    ORTFusionPipeConfig,
+    ORTGraphPipe,
+    ORTGraphPipeConfig,
+)
 
 from ..conftest import verify_capability_effect
 
@@ -406,6 +412,34 @@ class TestORTGraphPipeProcess:
 # =============================================================================
 # BASIC PROCESS TESTS (from original file)
 # =============================================================================
+
+
+@pytest.mark.parametrize(
+    ("pipe", "config"),
+    [
+        pytest.param(ORTGraphPipe(), ORTGraphPipeConfig(), id="graph"),
+        pytest.param(ORTFusionPipe(), ORTFusionPipeConfig(enable_layer_norm=True), id="fusion"),
+    ],
+)
+def test_process_with_loaded_external_weights(
+    pipe, config, model_with_normal_constants, tmp_path, monkeypatch
+) -> None:
+    """Temporary inputs must accept loaded weights marked relative to another directory."""
+    model = model_with_normal_constants
+    model.ir_version = 8
+    tensor = model.graph.initializer[0]
+    expected = tensor.raw_data
+    onnx.external_data_helper.set_external_data(tensor, location="source.data")
+    onnx.external_data_helper.save_external_data(tensor, str(tmp_path))
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(work))
+
+    result = pipe.process(model, config)
+
+    assert result.graph.initializer[0].raw_data == expected
+    assert (tmp_path / "source.data").read_bytes() == expected
+    assert not list(work.iterdir())
 
 
 class TestORTGraphPipeBasic:

@@ -145,9 +145,9 @@ def get_external_data_files(model_path: str | Path) -> list[str]:
     model = load_onnx(model_path, load_weights=False, validate=False)
     for tensor in _model_tensors(model):
         if external_data_helper.uses_external_data(tensor):
-            file_names.add(
-                external_data_helper.ExternalDataInfo(tensor).location,
-            )
+            # Both exporter scans must agree on equivalent relative spellings.
+            location = external_data_helper.ExternalDataInfo(tensor).location
+            file_names.add(Path(location).as_posix())
     return sorted(file_names)
 
 

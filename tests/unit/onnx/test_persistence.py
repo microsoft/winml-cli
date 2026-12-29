@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import onnx
 import pytest
+from google.protobuf.message import EncodeError
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 from onnx.external_data_helper import _get_all_tensors, uses_external_data
 
@@ -483,7 +484,10 @@ class TestSaveOnnx:
         assert load_onnx(source, load_weights=False).functions == model.functions
         assert get_external_data_files(source) == [sidecar.name]
 
-    def test_shared_sparse_sidecar_survives_dense_inlining(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("prefix", ["", "./"])
+    def test_shared_sparse_sidecar_survives_dense_inlining(
+        self, tmp_path: Path, prefix: str
+    ) -> None:
         model = _make_model_with_two_initializers()
         source = tmp_path / "shared.onnx"
         sidecar = source.with_suffix(".onnx.data")
@@ -491,7 +495,7 @@ class TestSaveOnnx:
         values = numpy_helper.to_array(weight).copy()
         indices = np.flatnonzero(values).astype(np.int64)
         sparse = helper.make_sparse_tensor(weight, numpy_helper.from_array(indices), values.shape)
-        external_data_helper.set_external_data(sparse.values, location=sidecar.name)
+        external_data_helper.set_external_data(sparse.values, location=prefix + sidecar.name)
         external_data_helper.save_external_data(sparse.values, str(tmp_path))
         sparse.values.ClearField("raw_data")
         model.graph.sparse_initializer.append(sparse)
@@ -516,6 +520,21 @@ class TestSaveOnnx:
         copy_onnx_model(source, copied)
         assert get_external_data_files(copied) == [f"{copied.name}.data"]
         assert copied.with_suffix(".onnx.data").read_bytes() == original
+
+    def test_discovery_without_repeated_descriptor_flag(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        fields = onnx.GraphProto.ListFields
+
+        def legacy_fields(graph):
+            return [(SimpleNamespace(message_type=f.message_type), v) for f, v in fields(graph)]
+
+        monkeypatch.setattr(onnx.GraphProto, "ListFields", legacy_fields)
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        assert get_external_data_files(path) == [path.name + ".data"]
 
     def test_repeated_inline_saves_restore_function_metadata(self, tmp_path: Path) -> None:
         model = _make_model_with_initializer()
@@ -800,6 +819,64 @@ class TestSaveOnnx:
         assert reloaded.doc_string == graph_only.doc_string
         actual = numpy_helper.to_array(reloaded.graph.initializer[0])
         np.testing.assert_array_equal(actual, expected)
+
+    def test_regular_inline_save_does_not_measure_the_proto_twice(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        model = _make_model_with_initializer()
+        path = tmp_path / "model.onnx"
+        monkeypatch.setattr(onnx.ModelProto, "ByteSize", lambda _: pytest.fail("extra size pass"))
+        save_onnx(model, path)
+        assert load_onnx(path) == model
+
+    def test_graph_size_limit_restores_existing_sidecar(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        model = load_onnx(path)
+        tensor = model.graph.initializer[1]
+        tensor.raw_data = (numpy_helper.to_array(tensor) * 2).tobytes()
+        snapshot = model.SerializeToString()
+        monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", path.stat().st_size)
+        with pytest.raises(ONNXSaveError, match="protobuf size limit"):
+            save_onnx(model, path, threshold_size=0)
+        assert model.SerializeToString() == snapshot
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+    @pytest.mark.parametrize("error_type", [ValueError, EncodeError])
+    @pytest.mark.parametrize("external", [False, True])
+    def test_serialization_error_preserves_graph_and_mixed_edits(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error_type, external: bool
+    ) -> None:
+        model = _make_model_with_two_initializers()
+        first, second = [numpy_helper.to_array(t).copy() for t in model.graph.initializer]
+        path = tmp_path / "model.onnx"
+        save_onnx(model, path, threshold_size=0)
+        model.graph.initializer[0].float_data.extend((first * 2).tolist())
+        model.graph.initializer[1].raw_data = (second * 2).tobytes()
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        snapshot = model.SerializeToString()
+        serialize = onnx.ModelProto.SerializeToString
+
+        def limited(proto):
+            data = serialize(proto)
+            if len(data) > first.nbytes:
+                raise error_type("inline data too large")
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(onnx.ModelProto, "SerializeToString", limited)
+            with pytest.raises(ONNXSaveError) as failure:
+                save_onnx(
+                    model, path, threshold_size=0, location="fresh.bin", use_external_data=external
+                )
+
+        assert failure.value.path == path
+        assert isinstance(failure.value.__cause__, error_type)
+        assert model.SerializeToString() == snapshot
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
 
     @pytest.mark.parametrize("destination", ["model.onnx", "copy/model.onnx"])
     def test_graph_only_resave_with_one_loaded_weight(

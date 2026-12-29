@@ -15,20 +15,25 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 import onnx
-from onnx.external_data_helper import _get_all_tensors, set_external_data, uses_external_data
+from google.protobuf.message import EncodeError, Message
+from onnx.external_data_helper import (
+    ExternalDataInfo,
+    _get_all_tensors,
+    set_external_data,
+    uses_external_data,
+)
 
 from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from google.protobuf.message import Message
 
 
 logger = logging.getLogger(__name__)
@@ -170,7 +175,7 @@ def _model_tensors(model: onnx.ModelProto) -> Iterator[onnx.TensorProto]:
             continue
         for field, value in item.ListFields():
             if field.message_type is not None:
-                pending.extend(value if field.is_repeated else (value,))
+                pending.extend((value,) if isinstance(value, Message) else value)
 
 
 def _prepare_external_data(
@@ -221,6 +226,59 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
         for tensor, entries in markers:
             tensor.data_location = onnx.TensorProto.EXTERNAL
             tensor.external_data.extend(entries)
+
+
+class _GraphFile(os.PathLike[str]):
+    """Let ONNX resolve sidecars by path but check the serialized bytes before opening it."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def __fspath__(self) -> str:
+        return str(self.path)
+
+    def write(self, data: bytes) -> int:
+        if len(data) >= onnx.checker.MAXIMUM_PROTOBUF:
+            raise EncodeError("Model exceeds the protobuf size limit")
+        return self.path.write_bytes(data)
+
+
+@contextmanager
+def _external_write(model: onnx.ModelProto, sidecar: Path) -> Iterator[None]:
+    """Keep only metadata in memory. Recover cleared raw bytes from the new sidecar."""
+    markers = {
+        id(t): (t, t.data_location if t.HasField("data_location") else None, list(t.external_data))
+        for t in _get_all_tensors(model)
+        if t.HasField("raw_data")
+    }
+    backup = None
+    if sidecar.is_file():
+        # ONNX requires a new path. Keep an existing sidecar until serialization succeeds.
+        backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
+        sidecar.replace(backup)
+    try:
+        yield
+    except (EncodeError, ValueError, OSError):
+        for tensor, location, entries in markers.values():
+            if not tensor.HasField("raw_data"):
+                info = ExternalDataInfo(tensor)
+                with sidecar.open("rb") as stream:
+                    stream.seek(info.offset or 0)
+                    tensor.raw_data = stream.read(info.length)
+            tensor.ClearField("data_location")
+            if location is not None:
+                tensor.data_location = location
+            tensor.ClearField("external_data")
+            tensor.external_data.extend(entries)
+        if backup is None:
+            _cleanup_partial_save(sidecar)
+        else:
+            backup.replace(sidecar)
+            backup.parent.rmdir()
+        raise
+    if backup is not None:
+        backup.unlink()
+        backup.parent.rmdir()
 
 
 def save_onnx(
@@ -314,65 +372,44 @@ def save_onnx(
             threshold_size <= 0 or get_model_size(model) >= threshold_size
         )
 
-    if save_external:
-        # Delete any pre-existing sidecar so onnx.save_model doesn't raise
-        # FileExistsError (e.g. when ORT quantize() already wrote the file).
-        if not mixed and not loaded and ext_path.exists():
-            ext_path.unlink()
-            logger.debug("Removed existing external data sidecar: %s", ext_path)
-        # ONNX's size cutoff skips small tensors, including previously marked ones.
-        for tensor in loaded:
-            set_external_data(tensor, location=ext_location)
-        logger.debug(
-            "Saving ONNX model with external data to %s (location=%s)",
-            path,
-            ext_location,
-        )
-        # Temporarily change CWD to the output directory so that the ONNX
-        # library's CWD-relative existence check (external_data_helper.py)
-        # resolves against the correct output directory rather than the
-        # process CWD.  This avoids a false-positive FileExistsError when a
-        # stale .data sidecar exists in the process CWD from a previous build
-        # but the actual output directory is clean.
-        # path.parent is guaranteed to exist: mkdir() was called above.
-        original_cwd = Path.cwd()
-        try:
+    if save_external and ext_path.resolve() == destination:
+        raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
+
+    try:
+        if not save_external:
+            with _inline_tensor_edits(inline_edits + loaded):
+                onnx.save_model(model, _GraphFile(path))
+            return
+
+        with _external_write(model, ext_path), _inline_tensor_edits(inline_edits):
+            # ONNX's cutoff skips small tensors, including previously marked ones.
+            for tensor in loaded:
+                set_external_data(tensor, location=ext_location)
+            # ONNX 1.20 checks sidecar existence relative to the process CWD.
+            original_cwd = Path.cwd()
             try:
                 os.chdir(path.parent)
-                with _inline_tensor_edits(inline_edits):
-                    onnx.save_model(
-                        model,
-                        path.name,
-                        save_as_external_data=True,
-                        all_tensors_to_one_file=True,
-                        location=ext_location,
-                        size_threshold=1024,
-                        convert_attribute=mixed,
-                    )
+                onnx.save_model(
+                    model,
+                    _GraphFile(Path(path.name)),
+                    save_as_external_data=True,
+                    all_tensors_to_one_file=True,
+                    location=ext_location,
+                    size_threshold=1024,
+                    convert_attribute=mixed,
+                )
             finally:
                 os.chdir(original_cwd)
-        except OSError as e:
-            # A failed external-data write can leave a truncated .onnx and/or
-            # .data sidecar behind; remove them so a later stage never loads a
-            # corrupt model and reports a misleading error.
-            _cleanup_partial_save(path, ext_path)
-            _raise_save_error(e, path)
-    else:
-        logger.debug("Saving ONNX model without writing sidecars to %s", path)
-        with _inline_tensor_edits(inline_edits + loaded):
-            # Measure the complete inline protobuf before partial-save cleanup can run.
-            if model.ByteSize() >= onnx.checker.MAXIMUM_PROTOBUF:
-                raise ONNXSaveError(
-                    f"Inline model exceeds the protobuf size limit for {path}. "
-                    "Set use_external_data=True, threshold_size=0 and choose an unused sidecar "
-                    "location.",
-                    path=path,
-                )
-            try:
-                onnx.save_model(model, str(path))
-            except OSError as e:
-                _cleanup_partial_save(path)
-                _raise_save_error(e, path)
+    except (EncodeError, ValueError) as error:
+        raise ONNXSaveError(
+            f"Cannot serialize ONNX model to {path}: {error}. "
+            "For large tensors, use raw data and choose an unused sidecar location.",
+            path=path,
+        ) from error
+    except OSError as error:
+        if not replacing:
+            _cleanup_partial_save(path)
+        _raise_save_error(error, path)
 
 
 def cleanup_onnx(path: str | Path) -> list[Path]:

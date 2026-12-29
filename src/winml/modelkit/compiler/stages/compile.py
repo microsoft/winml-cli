@@ -260,12 +260,11 @@ class CompileStage(BaseStage):
             if context.work_dir:
                 model_path = context.work_dir / "model_to_compile.onnx"
             else:
-                # Use temp file
+                # Remove only our placeholder so save_onnx sees a new graph path.
                 fd, path = tempfile.mkstemp(suffix=".onnx")
-                import os
-
                 os.close(fd)
                 model_path = Path(path)
+                model_path.unlink()
 
             save_onnx(context.model, model_path)
             return model_path

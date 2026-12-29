@@ -269,28 +269,27 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
         fusion_opts.enable_bias_add = config.enable_bias_add
 
         # ORT optimizer requires file path
-        input_path = None
         try:
-            with tempfile.NamedTemporaryFile(suffix=".onnx", delete=False) as f:
-                input_path = f.name
+            with tempfile.TemporaryDirectory(prefix="winmlcli_ort_fusion_") as temp_dir:
+                input_path = Path(temp_dir) / "input.onnx"
                 save_onnx(model, input_path)
 
-            # Run optimizer
-            optimized = optimizer.optimize_model(
-                input_path,
-                model_type=config.model_type,
-                optimization_options=fusion_opts,
-                opt_level=0,  # We handle graph opt in GraphPipe
-            )
+                # Run optimizer
+                optimized = optimizer.optimize_model(
+                    str(input_path),
+                    model_type=config.model_type,
+                    optimization_options=fusion_opts,
+                    opt_level=0,  # We handle graph opt in GraphPipe
+                )
 
-            # Custom fusions — applied on the same OnnxModel instance
-            # after ORT built-in fusions, using ORT Fusion base class
-            if getattr(config, "fuse_rmsnorm", False):
-                from ..fusions import FusionRMSNorm
+                # Custom fusions — applied on the same OnnxModel instance
+                # after ORT built-in fusions, using ORT Fusion base class
+                if getattr(config, "fuse_rmsnorm", False):
+                    from ..fusions import FusionRMSNorm
 
-                FusionRMSNorm(optimized).apply()
+                    FusionRMSNorm(optimized).apply()
 
-            return cast("onnx.ModelProto", optimized.model)
+                return cast("onnx.ModelProto", optimized.model)
 
         except Exception as e:
             raise OptimizationError(
@@ -299,10 +298,3 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
                 model_info={"model_type": config.model_type},
                 cause=e,
             ) from e
-
-        finally:
-            # Clean up temporary file and its external data sidecar
-            if input_path:
-                p = Path(input_path)
-                p.unlink(missing_ok=True)
-                (p.parent / f"{p.name}.data").unlink(missing_ok=True)

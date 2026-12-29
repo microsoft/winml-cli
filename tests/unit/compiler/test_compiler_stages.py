@@ -358,6 +358,31 @@ def create_epcontext_onnx(
 
 
 class TestCompileStageProcess:
+    def test_ensure_model_file_with_loaded_external_weights(self, tmp_path, monkeypatch):
+        """A modified model without a work directory must survive the temporary save."""
+        import numpy as np
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        source = tmp_path / "model.onnx"
+        create_simple_model(source)
+        model = onnx.load(source)
+        value = model.graph.input.pop()
+        shape = [dim.dim_value for dim in value.type.tensor_type.shape.dim]
+        weight = onnx.numpy_helper.from_array(np.ones(shape, dtype=np.float32), name=value.name)
+        onnx.external_data_helper.set_external_data(weight, location="source.data")
+        onnx.external_data_helper.save_external_data(weight, str(tmp_path))
+        model.graph.initializer.append(weight)
+        context = CompileContext(model_path=source, model=model, config={})
+        work = tmp_path / "work"
+        work.mkdir()
+        monkeypatch.setattr("tempfile.tempdir", str(work))
+
+        path = CompileStage()._ensure_model_file(context)
+
+        assert onnx.load(path).graph.initializer[0].raw_data == weight.raw_data
+        assert (tmp_path / "source.data").read_bytes() == weight.raw_data
+
     def test_ort_session_uses_inference_session_path(self, tmp_path):
         """The public ort_session compiler selects the dedicated ORT session path."""
         from unittest.mock import MagicMock, patch
