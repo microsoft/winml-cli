@@ -22,10 +22,7 @@ import pytest
 import torch
 from transformers.modeling_outputs import BaseModelOutput
 
-from winml.modelkit.models.winml.composite_model import (
-    COMPOSITE_MODEL_REGISTRY,
-    WinMLCompositeModel,
-)
+from winml.modelkit.models.winml import COMPOSITE_MODEL_REGISTRY, WinMLCompositeModel
 
 
 class _StubComposite(WinMLCompositeModel):
@@ -581,6 +578,231 @@ def test_decoder_only_accepts_resolved_device() -> None:
     )
 
     assert model._device == "gpu"
+
+
+@pytest.mark.parametrize("legacy_mask", [False, True], ids=["default", "legacy_mask"])
+@pytest.mark.parametrize(
+    ("cache_name", "prefill_width", "prefix_len", "prompt_len", "expected_calls"),
+    [
+        ("WinMLSlidingWindowCache", 4, 0, 6, (2, 0)),
+        ("WinMLSlidingWindowCache", 4, 1, 6, (2, 0)),
+        ("WinMLSlidingWindowCache", 64, 1, 63, (1, 0)),
+        ("WinMLSlidingWindowCache", 4, 5, 3, (0, 3)),
+        ("WinMLSlidingWindowCache", 4, 0, 9, (2, 1)),
+        ("WinMLStaticCache", 4, 0, 6, (2, 0)),
+        ("WinMLStaticCache", 4, 1, 6, (2, 0)),
+        ("WinMLStaticCache", 64, 1, 63, (1, 0)),
+        ("WinMLStaticCache", 4, 5, 3, (0, 3)),
+    ],
+)
+def test_decoder_only_partial_prefill_matches_token_generation(
+    cache_name: str,
+    prefill_width: int,
+    prefix_len: int,
+    prompt_len: int,
+    expected_calls: tuple[int, int],
+    legacy_mask: bool,
+) -> None:
+    from transformers import PretrainedConfig
+
+    import winml.modelkit.models.winml as winml_models
+
+    cache_cls = getattr(winml_models, cache_name)
+    mask_lengths: list[int] = []
+    if legacy_mask:
+
+        class _LegacyCache(cache_cls):
+            def build_decoder_mask(self, max_len: int, num_new_tokens: int = 1) -> torch.Tensor:
+                mask_lengths.append(num_new_tokens)
+                return super().build_decoder_mask(max_len, num_new_tokens)
+
+        cache_cls = _LegacyCache
+
+    config = PretrainedConfig(num_hidden_layers=1)
+    shape = [1, 1, 2 * prefill_width, 1]
+
+    class _Decoder:
+        def __init__(self, width: int) -> None:
+            self.calls = 0
+            self.io_config = {
+                "input_names": ["input_ids", "past_0_key"],
+                "input_shapes": [[1, width], shape],
+                "input_types": [np.int64, np.float32],
+            }
+
+        def __call__(self, input_ids, position_ids, attention_mask, past_0_key, past_0_value):
+            # Like the exported graph, update all slots in the fixed-width input.
+            self.calls += 1
+            width = self.io_config["input_shapes"][0][1]
+            assert input_ids.shape[1] == width
+            cache = cache_cls.create(config, shape, torch.float32)
+            cache.layers[0].keys = past_0_key.clone()
+            cache.layers[0].values = past_0_value.clone()
+            cache.step = int(position_ids[0, 0])
+            query = cache.get_query_cache_position(shape[2], width)
+            # Nonzero padding values expose accidentally unmasked padding.
+            current = (input_ids + position_ids + 1).float()[:, None, :, None]
+            _, values = cache.update(current, current, 0, cache_kwargs={"cache_position": query})
+            # Causal prefix sums expose missing history at every real query position.
+            sums = (values[:, 0, :, 0] * attention_mask).cumsum(dim=1)
+            return {
+                "logits": sums[:, query, None],
+                "present_0_key": current,
+                "present_0_value": current,
+            }
+
+    prefill, gen = _Decoder(prefill_width), _Decoder(1)
+    model = winml_models.WinMLDecoderOnlyModel(
+        {"decoder_prefill": prefill, "decoder_gen": gen}, config
+    )
+    tokens = torch.arange(1, prefix_len + prompt_len + 1).unsqueeze(0)
+    reference = cache_cls.create(config, shape, torch.float32)
+    expected = torch.cat(
+        [model(input_ids=token, past_key_values=reference).logits for token in tokens.split(1, 1)],
+        dim=1,
+    )
+    cache = cache_cls.create(config, shape, torch.float32)
+    if prefix_len:
+        model(input_ids=tokens[:, :prefix_len], past_key_values=cache)
+    prefill.calls = gen.calls = 0
+    mask_lengths.clear()
+    result = model(input_ids=tokens[:, prefix_len:], past_key_values=cache)
+
+    assert (prefill.calls, gen.calls) == expected_calls
+    if legacy_mask:
+        assert sum(mask_lengths) == prompt_len
+    torch.testing.assert_close(result.logits, expected[:, prefix_len:])
+    assert cache.step == reference.step
+    torch.testing.assert_close(cache.layers[0].keys, reference.layers[0].keys)
+    torch.testing.assert_close(cache.layers[0].values, reference.layers[0].values)
+
+
+@pytest.mark.parametrize(("prefix_len", "append_len"), [(5, 4), (8, 1)])
+def test_decoder_only_static_overflow_is_rejected_before_writing(
+    prefix_len: int, append_len: int
+) -> None:
+    from transformers import PretrainedConfig
+
+    from winml.modelkit.models.winml import WinMLDecoderOnlyModel, WinMLStaticCache
+
+    config = PretrainedConfig(num_hidden_layers=1)
+    shape = [1, 1, 8, 1]
+    cache = WinMLStaticCache.create(config, shape, torch.float32)
+    cache.step = prefix_len
+    decoder = MagicMock(
+        io_config={
+            "input_names": ["input_ids", "past_0_key"],
+            "input_shapes": [[1, 4], shape],
+            "input_types": [np.int64, np.float32],
+        },
+        side_effect=AssertionError("The decoder ran before the request was validated"),
+    )
+    model = WinMLDecoderOnlyModel({"decoder_prefill": decoder, "decoder_gen": decoder}, config)
+
+    with pytest.raises(ValueError, match="capacity"):
+        model(input_ids=torch.arange(append_len).unsqueeze(0), past_key_values=cache)
+    assert cache.step == prefix_len
+    decoder.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("chunks", "use_onnx"),
+    [((6,), False), ((1, 9), False), ((1, 3, 6), True)],
+    ids=["partial-first", "overflow", "onnx-padded-continuation-and-overflow"],
+)
+@torch.inference_mode()
+def test_qwen_prefill_matches_token_generation(chunks: tuple[int, ...], use_onnx: bool) -> None:
+    """Compare each chunk and its cache against eager token-by-token attention."""
+    import onnxruntime as ort
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from winml.modelkit.models.hf import MODEL_CLASS_MAPPING
+    from winml.modelkit.models.hf.qwen import QwenGenIOConfig, QwenPrefillIOConfig
+    from winml.modelkit.models.winml import WinMLDecoderOnlyModel, WinMLSlidingWindowCache
+
+    config = Qwen3Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        decoder = Qwen3ForCausalLM(config).eval()
+        tokens = torch.randint(config.vocab_size, (1, sum(chunks)))
+    shape = [1, config.num_key_value_heads, 8, config.head_dim]
+    wrapper = MODEL_CLASS_MAPPING[config.model_type, "feature-extraction"](
+        decoder, config.num_hidden_layers
+    ).eval()
+
+    class _Session:
+        """Adapt the eager wrapper or its exported graph to the named session interface."""
+
+        def __init__(
+            self, io: QwenPrefillIOConfig | QwenGenIOConfig, width: int, *, export: bool = False
+        ) -> None:
+            self.io_config = {
+                "input_names": list(io.inputs),
+                "input_shapes": [[1, width], [1, shape[2]], [1, width]]
+                + [shape] * (2 * config.num_hidden_layers),
+                "input_types": [np.int64] * 3 + [np.float32] * (2 * config.num_hidden_layers),
+            }
+            self.inputs = io.inputs
+            self.outputs = io.outputs
+            self.session = None
+            if export:
+                args = (
+                    tokens[:, :width],
+                    (torch.arange(shape[2]) >= shape[2] - width).long().unsqueeze(0),
+                    torch.arange(width).unsqueeze(0),
+                    *(torch.zeros(shape) for _ in range(2 * config.num_hidden_layers)),
+                )
+                program = torch.onnx.export(
+                    wrapper,
+                    args,
+                    input_names=list(self.inputs),
+                    output_names=list(self.outputs),
+                    opset_version=18,
+                    dynamo=True,
+                )
+                self.session = ort.InferenceSession(
+                    program.model_proto.SerializeToString(), providers=["CPUExecutionProvider"]
+                )
+
+        def __call__(self, **feeds: torch.Tensor) -> dict[str, torch.Tensor]:
+            if self.session is not None:
+                values = self.session.run(None, {k: v.numpy() for k, v in feeds.items()})
+                return dict(zip(self.outputs, map(torch.from_numpy, values), strict=True))
+            outputs = wrapper(*(feeds[name] for name in self.inputs))
+            return dict(zip(self.outputs, outputs, strict=True))
+
+    def create_model(*, export: bool) -> WinMLDecoderOnlyModel:
+        return WinMLDecoderOnlyModel(
+            {
+                "decoder_prefill": _Session(QwenPrefillIOConfig(config), 4, export=export),
+                "decoder_gen": _Session(QwenGenIOConfig(config), 1, export=export),
+            },
+            config,
+        )
+
+    eager = create_model(export=False)
+    model = create_model(export=True) if use_onnx else eager
+    cache = WinMLSlidingWindowCache.create(config, shape, torch.float32)
+    reference = WinMLSlidingWindowCache.create(config, shape, torch.float32)
+    for chunk in tokens.split(chunks, dim=1):
+        expected = torch.cat(
+            [eager(input_ids=t, past_key_values=reference).logits for t in chunk.split(1, 1)],
+            dim=1,
+        )
+        actual = model(input_ids=chunk, past_key_values=cache)
+        torch.testing.assert_close(actual.logits, expected)
+        assert cache.step == reference.step
+        for layer, expected_layer in zip(cache.layers, reference.layers, strict=True):
+            torch.testing.assert_close(layer.keys, expected_layer.keys)
+            torch.testing.assert_close(layer.values, expected_layer.values)
 
 
 def test_zero_shot_image_classification_accepts_resolved_device() -> None:

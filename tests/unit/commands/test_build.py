@@ -2529,9 +2529,17 @@ class TestBuildPipelineStageControls:
         assert (output_dir / "model.onnx").is_file()
 
     @pytest.mark.parametrize("quant_mode", ["fp16", "static"])
-    @pytest.mark.parametrize("flags", [(), ("--no-optimize",)], ids=["default", "cli-skip"])
+    @pytest.mark.parametrize(
+        ("flags", "config_skip"),
+        [
+            pytest.param((), False, id="default"),
+            pytest.param(("--no-optimize",), False, id="cli-skip"),
+            pytest.param((), True, id="config-skip"),
+            pytest.param(("--optimize",), True, id="config-skip-with-cli-optimize"),
+        ],
+    )
     def test_composite_controls_reach_every_actual_hf_sink(
-        self, tmp_path: Path, payloads, quant_mode, flags
+        self, tmp_path: Path, payloads, quant_mode, flags, config_skip
     ) -> None:
         from winml.modelkit.config import WinMLBuildConfig
 
@@ -2549,10 +2557,13 @@ class TestBuildPipelineStageControls:
             ),
             patch("winml.modelkit.config.generate_build_config", side_effect=component_config),
         ):
-            output_dir = self._invoke_pipeline(tmp_path, payloads, "hf", quant_mode, flags)
+            output_dir = self._invoke_pipeline(
+                tmp_path, payloads, "hf", quant_mode, flags, config_skip=config_skip
+            )
 
-        assert payloads["optimize"].call_count == (0 if flags else 2)
-        assert payloads["analyze"].call_count == (0 if flags else 4)
+        skip = config_skip or "--no-optimize" in flags
+        assert payloads["optimize"].call_count == (0 if skip else len(components))
+        assert payloads["analyze"].call_count == (0 if skip else 2 * len(components))
         for stage in ("load", "export", "quantize", "compile"):
             assert payloads[stage].call_count == len(components)
         quant_configs = [call.kwargs["config"] for call in payloads["quantize"].call_args_list]
@@ -3828,3 +3839,16 @@ class TestBuildSubmodel:
         assert result.exit_code != 0
         assert "--submodel is not supported for module mode" in result.output
         mock_build_modules.assert_not_called()
+
+
+def test_load_config_oserror_raises_usage_error(tmp_path):
+    import click
+
+    from winml.modelkit.commands.build import _load_config
+
+    missing = tmp_path / "missing.json"
+    with pytest.raises(click.UsageError, match="Cannot read config file"):
+        _load_config(str(missing), no_quant=False, no_compile=None)
+
+    with pytest.raises(click.UsageError, match="Cannot read config file"):
+        _load_config(str(tmp_path), no_quant=False, no_compile=None)

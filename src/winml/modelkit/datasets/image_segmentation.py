@@ -167,59 +167,30 @@ class ImageSegmentationDataset(BaseTaskDataset):
         self._image_col = ""
         self._mask_col = ""
 
-        # Detect columns using proper type checking and naming patterns
-        image_candidates = []
-        mask_candidates = []
+        image_features = [col for col, feat in features.items() if isinstance(feat, Image)]
+        # A bare target is never a photo, but a target prefix can describe either role.
+        targets = [col for col in image_features if col.lower() == "target"]
+        mask_names = ("annotation", "mask", "label", "segmentation", "gt")
+        mask_candidates = [
+            col for col in image_features if any(key in col.lower() for key in mask_names)
+        ]
+        if not mask_candidates:
+            mask_candidates = targets or [col for col in image_features if "target" in col.lower()]
 
-        for col_name, feature in features.items():
-            if isinstance(feature, Image):
-                # Check for mask/annotation patterns
-                if any(
-                    keyword in col_name.lower()
-                    for keyword in ["annotation", "mask", "label", "segmentation", "target", "gt"]
-                ):
-                    mask_candidates.append(col_name)
-                # Check for image patterns
-                elif (
-                    any(
-                        keyword in col_name.lower()
-                        for keyword in ["image", "img", "photo", "picture"]
-                    )
-                    or col_name.lower() == "image"
-                ):
-                    image_candidates.append(col_name)
-                else:
-                    # Fallback: if no clear pattern, add to both for later decision
-                    image_candidates.append(col_name)
-
-        # Assign columns based on patterns and fallbacks
-        if not image_candidates:
-            # Look for any Image feature as potential image column
-            for col_name, feature in features.items():
-                if isinstance(feature, Image):
-                    image_candidates.append(col_name)
-
-        # Prioritize column assignment
+        image_candidates = [
+            col for col in image_features if col not in mask_candidates and col not in targets
+        ]
         if image_candidates:
-            # Prefer 'image' if available, otherwise use first candidate
             self._image_col = next(
                 (col for col in image_candidates if col.lower() == "image"), image_candidates[0]
             )
-
         if mask_candidates:
-            # Prefer common mask names, otherwise use first candidate
-            preferred_mask_names = ["label", "annotation", "mask", "segmentation"]
             self._mask_col = next(
-                (col for col in mask_candidates if col.lower() in preferred_mask_names),
-                mask_candidates[0],
+                (col for col in mask_candidates if col.lower() in mask_names), mask_candidates[0]
             )
-
-        # Handle case where image was classified as mask (if only 2 Image columns)
-        image_features = [col for col, feat in features.items() if isinstance(feat, Image)]
-        if len(image_features) == 2 and not self._mask_col:
-            # Assume first is image, second is mask
-            self._image_col = image_features[0]
-            self._mask_col = image_features[1]
+        elif len(image_features) == 2:
+            # Preserve the two-column convention for unnamed pairs.
+            self._mask_col = next(col for col in image_features if col != self._image_col)
 
         # Ensure required columns were found
         if not self._image_col:

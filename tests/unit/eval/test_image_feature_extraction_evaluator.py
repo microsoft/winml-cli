@@ -50,7 +50,7 @@ def make_evaluator(columns_mapping=None):
 
     with (
         patch("datasets.load_dataset", return_value=mock_ds),
-        patch("transformers.pipeline", return_value=mock_pipe),
+        patch("winml.modelkit.inference.pipeline.create_pipeline", return_value=mock_pipe),
     ):
         return WinMLImageFeatureExtractionEvaluator(config, model)
 
@@ -61,6 +61,35 @@ def make_evaluator(columns_mapping=None):
 
 
 class TestKNNAccuracyMetric:
+    @pytest.mark.parametrize(
+        "dtype,scale",
+        [
+            (np.float16, 1e4),
+            (np.float16, 1e-4),
+            (np.float32, 1e30),
+            (np.float32, 1e-30),
+            (np.float64, 1e200),
+            (np.float64, 1e-200),
+        ],
+    )
+    def test_accuracy_is_invariant_to_finite_embedding_scale(self, dtype, scale):
+        embeddings = np.repeat(np.eye(3, dtype=dtype), 2, axis=0)
+        labels = np.repeat(np.arange(3), 2)
+        metric = KNNAccuracyMetric(k=1)
+        expected = metric.compute(embeddings, labels)
+        scaled = embeddings * dtype(scale)
+        before = scaled.copy()
+        with np.errstate(over="raise", invalid="raise", divide="raise", under="ignore"):
+            assert metric.compute(scaled, labels) == expected
+        np.testing.assert_array_equal(scaled, before)
+
+    def test_zero_float16_embeddings_remain_finite(self):
+        embeddings = np.zeros((4, 3), dtype=np.float16)
+        labels = np.arange(len(embeddings))
+        with np.errstate(invalid="raise", divide="raise"):
+            result = KNNAccuracyMetric(k=1).compute(embeddings, labels)
+        assert all(np.isfinite(value) and 0 <= value <= 100 for value in result.values())
+
     def test_perfect_clusters(self):
         """Embeddings from the same class are identical -> 100% accuracy."""
         metric = KNNAccuracyMetric(k=3)
@@ -129,6 +158,19 @@ class TestKNNAccuracyMetric:
         result = metric.compute(embeddings, labels)
         # With only 1 neighbor each, both predict the other's label
         assert result["knn_top1_accuracy"] == 0.0
+
+    @pytest.mark.parametrize("shape", [(4, 1), (1, 4), (), (3,), (5,)])
+    def test_labels_must_match_sample_axis(self, shape):
+        embeddings = np.ones((4, 2))
+        labels = np.zeros(shape, dtype=np.int64)
+        with pytest.raises(ValueError, match="labels"):
+            KNNAccuracyMetric(k=1).compute(embeddings, labels)
+
+    @pytest.mark.parametrize("shape", [(), (4,), (4, 2, 1), (4, 0)])
+    def test_embeddings_must_be_a_nonempty_feature_matrix(self, shape):
+        embeddings = np.ones(shape)
+        with pytest.raises(ValueError, match="embeddings"):
+            KNNAccuracyMetric(k=1).compute(embeddings, np.zeros(4, dtype=np.int64))
 
 
 # ---------------------------------------------------------------------------

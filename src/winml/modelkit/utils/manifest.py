@@ -218,7 +218,7 @@ class WinMLManifest:
 
     def save(self, path: Path) -> None:
         """Write the manifest as indented JSON to *path*."""
-        path.write_text(json.dumps(self.to_dict(), indent=2, default=str))
+        path.write_text(json.dumps(self.to_dict(), indent=2, default=str), encoding="utf-8")
         logger.debug("Manifest persisted: %s", path)
 
     # ------------------------------------------------------------------
@@ -228,7 +228,7 @@ class WinMLManifest:
     @classmethod
     def load(cls, path: Path) -> WinMLManifest:
         """Deserialise from a JSON file on disk."""
-        return cls.from_dict(json.loads(path.read_text()))
+        return cls.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WinMLManifest:

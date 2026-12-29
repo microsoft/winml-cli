@@ -109,6 +109,47 @@ def test_cleanup_preserves_nested_output(tmp_path: Path) -> None:
     assert marker.is_file()
 
 
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("fresh_child", [False, True])
+def test_cleanup_checks_nested_activity(tmp_path: Path, apply: bool, fresh_child: bool) -> None:
+    directory = tmp_path / "temp" / "workspace"
+    nested = directory / "nested"
+    nested.mkdir(parents=True)
+    log = nested / "running.log"
+    log.write_text("still active", encoding="utf-8")
+    now = time.time()
+    old = now - 10 * 86400
+    for path in (log, nested, directory):
+        os.utime(path, (old, old))
+    if fresh_child:
+        os.utime(log, (now, now))
+    cleanup = MODULE["run_bounded_temp_cleanup"](
+        tmp_path, apply=apply, now_epoch=now, max_age_days=7
+    )
+    expected = [] if fresh_child else ["temp/workspace"]
+    assert cleanup["staleCandidates"] == expected
+    assert cleanup["removed"] == (expected if apply else [])
+    assert log.exists() is (fresh_child or not apply)
+
+
+def test_cleanup_preserves_unreadable_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    directory = tmp_path / "temp" / "workspace"
+    directory.mkdir(parents=True)
+    old = time.time() - 10 * 86400
+    os.utime(directory, (old, old))
+    original = Path.iterdir
+
+    def iterdir(path):
+        if path == directory:
+            raise PermissionError("Cannot inspect workspace")
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    cleanup = MODULE["run_bounded_temp_cleanup"](tmp_path, apply=True)
+    assert cleanup["staleCandidates"] == cleanup["removed"] == []
+    assert directory.is_dir()
+
+
 def test_maintenance_triage_aggregates_receipts_and_is_idempotent(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     receipts = tmp_path / "receipts"
@@ -206,7 +247,7 @@ def test_bounded_temp_cleanup_respects_dry_run_and_age_threshold(tmp_path: Path)
 def test_triage_matches_run_and_attempt(tmp_path: Path) -> None:
     artifacts = tmp_path / "reports"
     artifacts.mkdir()
-    identity = {"runId": "12", "runAttempt": "1", "group": "commands"}
+    identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
     (artifacts / "run.json").write_text(json.dumps(identity), encoding="utf-8")
     (artifacts / "dependencies.json").write_text(
         json.dumps({**identity, "steps": [{"outcome": "network"}, {"outcome": "success"}]}),
@@ -218,6 +259,29 @@ def test_triage_matches_run_and_attempt(tmp_path: Path) -> None:
     matched = aggregate(artifacts, "12", "1")["testRuns"]
     assert len(matched) == 1
     assert matched[0]["dependencyOutcomes"] == ["network", "success"]
+
+
+@pytest.mark.parametrize("field", ["runId", "runAttempt", "group", "workflowSha"])
+@pytest.mark.parametrize("invalid", ["other", None, "", 1])
+def test_triage_requires_dependency_identity(tmp_path: Path, field: str, invalid: object):
+    identity = {"runId": "12", "runAttempt": "1", "group": "commands", "workflowSha": "merge"}
+    parent = tmp_path / "run.json"
+    dependencies = tmp_path / "dependencies.json"
+    parent.write_text(json.dumps(identity), encoding="utf-8")
+    receipt = {**identity, field: invalid, "steps": [{"outcome": "success"}]}
+    dependencies.write_text(json.dumps(receipt), encoding="utf-8")
+    aggregate = MODULE["aggregate_ci_receipts"]
+    assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
+    if invalid != "other":
+        # Matching invalid values must not be mistaken for a verified identity.
+        parent.write_text(json.dumps({**identity, field: invalid}), encoding="utf-8")
+        assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
+    if invalid is None:
+        del receipt[field]
+        dependencies.write_text(json.dumps(receipt), encoding="utf-8")
+        without_field = {key: value for key, value in identity.items() if key != field}
+        parent.write_text(json.dumps(without_field), encoding="utf-8")
+        assert "dependencyOutcomes" not in aggregate(tmp_path)["testRuns"][0]
 
 
 def test_ci_maintenance_chain_workflow_contract() -> None:

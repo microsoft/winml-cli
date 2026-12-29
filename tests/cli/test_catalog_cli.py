@@ -169,6 +169,9 @@ class TestCatalogCliSurface:
         """Every documented flag appears in ``--help`` output."""
         assert flag in help_output
 
+    def test_help_lists_supported_ep_aliases(self, help_output: str) -> None:
+        assert "Aliases: qnn, openvino, vitisai" in " ".join(help_output.split())
+
     def test_no_filter_args_exits_zero(self, tmp_path: Path) -> None:
         """``winml catalog`` with no filters returns the full catalog."""
         models = _run_json(tmp_path / "all.json")

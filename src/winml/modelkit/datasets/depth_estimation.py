@@ -52,7 +52,8 @@ class DepthEstimationDataset(ImageDataset):
         """
         if self._dataset_name is None:
             self._dataset_name = DEFAULT_DEPTH_ESTIMATION_DATASET
-            self._data_split = DEFAULT_DEPTH_ESTIMATION_SPLIT
+            if self._data_split is None:
+                self._data_split = DEFAULT_DEPTH_ESTIMATION_SPLIT
             self._revision = DEFAULT_DEPTH_ESTIMATION_REVISION
 
     def _derive_overrides(self, io_config: dict[str, Any] | None) -> dict[str, Any]:
