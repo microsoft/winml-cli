@@ -53,9 +53,21 @@ The hosted PR review uses the base policy until the change lands.
   reasons. Retired rules are preserved for auditability and excluded from
   execution.
 - `scripts/ci/pr_review_loop.py` (invoked by `.github/workflows/pr-review-loop.yml`
-  on pull requests and a weekly schedule) evaluates changed files read-only
-  without executing PR code, deduplicates output by `(headSha, policySha)`, and
-  supports governed rule promotion and retirement.
+   on pull requests and a weekly schedule) reads Git blobs without executing PR
+   code. PRs compare the merge base and head under the same base policy. Each
+   rule, path and trimmed statement matches one occurrence, ignoring line shifts
+   and following Git-detected renames. `findings` lists new and existing head
+   matches; `resolvedFindings` lists unmatched baseline occurrences, including
+   deletions. Resolved means a rule no longer matches, not verified correctness.
+   If a matching file exceeds 512 KiB or either scan exceeds 50 findings, counts
+   are unavailable. Scheduled and manual runs remain full tracked-file scans.
+- `.github/workflows/pr-review-summary.yml` runs after a successful PR scan.
+   Only the publisher has PR write access. It runs default-branch code, checks
+   the associated PR, head and base policy digest, and updates a single bot
+   comment with counts and a run link. It never copies artifact text into the
+   comment. If the association is missing, the head is stale or commenting is
+   restricted, use the upstream job summary and `pr-review-loop-<run>-<attempt>`
+   artifact. Comments are advisory and do not replace required checks.
 - `.github/instructions/code-review.instructions.md` (`excludeAgent: "coding-agent"`)
   and `.github/workflows/pr-code-review.md` document the advisory-only review
   scope and point reviewers to `.github/skills/code-review/SKILL.md` and
