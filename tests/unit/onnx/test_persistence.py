@@ -1445,28 +1445,27 @@ def test_graph_publication_preserves_permissions(tmp_path: Path) -> None:
 
     path = tmp_path / "model.onnx"
     save_onnx(_make_tiny_model(), path)
-    if os.name == "nt":
-        import subprocess
-        from pathlib import Path
 
-        def acl(*options: str) -> bytes:
+    def permissions(*options: str) -> bytes | int:
+        if os.name == "nt":
+            import subprocess
+            from pathlib import Path
+
             tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
             return subprocess.check_output([tool, path, *options])  # noqa: S603
+        return stat.S_IMODE(path.stat().st_mode)
 
+    if os.name == "nt":
         # Make inherited entries explicit on this test graph only.
-        acl("/inheritance:d")
-        original_acl = acl()
+        permissions("/inheritance:d")
     else:
         reference = tmp_path / "reference"
         reference.touch()
-        assert stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(reference.stat().st_mode)
+        assert permissions() == stat.S_IMODE(reference.stat().st_mode)
         path.chmod(0o640)
-        original_mode = stat.S_IMODE(path.stat().st_mode)
 
+    original = permissions()
     updated = _make_model_with_initializer()
     save_onnx(updated, path)
     assert load_onnx(path) == updated
-    if os.name == "nt":
-        assert acl() == original_acl
-    else:
-        assert stat.S_IMODE(path.stat().st_mode) == original_mode
+    assert permissions() == original

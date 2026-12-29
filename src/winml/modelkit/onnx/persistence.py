@@ -234,15 +234,14 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
 def _publish_graph(sibling: Path, path: Path) -> None:
     """Keep the destination DACL on Windows without following a destination link."""
     if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
+        from ctypes import WinDLL, WinError, get_last_error, wintypes
 
         try:
             mode = path.lstat().st_mode
         except FileNotFoundError:
             mode = None
         if mode is not None and stat.S_ISREG(mode):
-            replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
+            replace = WinDLL("kernel32", use_last_error=True).ReplaceFileW
             replace.argtypes = [
                 wintypes.LPCWSTR,
                 wintypes.LPCWSTR,
@@ -254,7 +253,7 @@ def _publish_graph(sibling: Path, path: Path) -> None:
             replace.restype = wintypes.BOOL
             # Do not ignore failures to merge the original file's permissions.
             if not replace(str(path), str(sibling), None, 0, None, None):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise WinError(get_last_error())
             return
     sibling.replace(path)
 
@@ -325,7 +324,8 @@ def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterat
             try:
                 published = os.path.samestat(staged, path.stat(follow_symlinks=False))
             except FileNotFoundError:
-                pass
+                # No graph is present, so the sidecar must still roll back.
+                published = False
             except OSError as error:
                 failure.add_note(f"Cannot verify publication of {path}: {error}. Backup: {backup}")
                 raise failure from error
