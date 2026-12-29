@@ -154,6 +154,49 @@ def test_racing_release_preserves_replacement_timer_and_refcount(
     asyncio.run(exercise())
 
 
+def test_cancelled_queued_prediction_releases_slot_without_running(monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release_worker = threading.Event()
+        submitted = asyncio.Event()
+        submit = loop.run_in_executor
+        busy = submit(None, release_worker.wait, 10)
+
+        def enqueue(*args):
+            future = submit(*args)
+            submitted.set()
+            return future
+
+        slots = manager.ModelSlotManager(idle_timeout_sec=0)
+        slot = manager.ModelSlot("a", Mock(user_input_schema=None))
+        slots._publish_slot(slot)
+        app = create_app(model_path=None, mode="multi")
+        app.state.manager = slots
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+            monkeypatch.setattr(loop, "run_in_executor", enqueue)
+            pending = asyncio.create_task(client.post("/v1/predict", json={"inputs": {}}))
+            try:
+                await asyncio.wait_for(submitted.wait(), timeout=3)
+                assert slot.lock.locked()
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(pending), timeout=2)
+                assert not slot.lock.locked()
+                assert slot.refcount == 0
+            finally:
+                release_worker.set()
+                await busy
+        await submit(None, lambda: None)
+        slot.engine.predict.assert_not_called()
+        slots.shutdown()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("endpoint", ["/v1/predict", "/v1/predict/file"])
 @pytest.mark.parametrize("worker_fails", [False, True])
 def test_cancelled_prediction_holds_displaced_slot_until_worker_finishes(

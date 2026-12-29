@@ -27,6 +27,7 @@ import binascii
 import importlib.resources
 import json
 import logging
+import threading
 import time
 from collections import deque
 from contextlib import asynccontextmanager
@@ -817,17 +818,31 @@ async def _predict(
     engine: InferenceEngine, inputs: dict[str, Any], task: str | None, params: dict[str, Any]
 ) -> PredictionResult:
     """Keep the engine borrowed and locked until the prediction thread exits."""
-    worker = asyncio.get_running_loop().run_in_executor(
-        None, lambda: engine.predict(inputs=inputs, task=task, **params)
-    )
+    gate = threading.Lock()
+    started = False
+    cancelled: asyncio.CancelledError | None = None
+
+    def predict() -> PredictionResult:
+        nonlocal started
+        with gate:
+            if cancelled is not None:
+                raise asyncio.CancelledError
+            started = True
+        return engine.predict(inputs=inputs, task=task, **params)
+
+    worker = asyncio.get_running_loop().run_in_executor(None, predict)
     # asyncio.wait leaves the worker future intact when the request is cancelled.
     # Defer even repeated cancellations until it is safe to release the slot.
-    cancelled = None
     while not worker.done():
         try:
             await asyncio.wait([worker])
         except asyncio.CancelledError as exc:
-            cancelled = exc
+            with gate:
+                cancelled = exc
+                if not started:
+                    # The worker cannot enter predict after we release the lease.
+                    worker.cancel()
+                    raise
     if cancelled is not None:
         if not worker.cancelled() and (error := worker.exception()) is not None:
             logger.error("Prediction failed after request cancellation", exc_info=error)
