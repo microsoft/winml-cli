@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import onnx
 import pytest
-from filelock import FileLock
+from filelock import ReadWriteLock
 
 from winml.modelkit.build import build_onnx_model
 from winml.modelkit.build.common import run_optimize_analyze_loop
@@ -229,8 +229,8 @@ def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
     dependency = output / ".winml-rebuild.lock"
     _save_graph(output / "neighbor.onnx", dependency.name)
     before = dependency.read_bytes()
-    with pytest.raises(ValueError, match="lock conflicts"):
-        build_onnx_model(source, config=_config(), output_dir=output)
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
+        build_onnx_model(source, config=_config(), output_dir=output, skip_optimize=True)
     assert dependency.read_bytes() == before
 
 
@@ -312,10 +312,7 @@ def test_prior_model_cannot_lose_lock_named_weights(tmp_path: Path) -> None:
     weight = out / ".winml-rebuild.lock"
     _save_graph(out / "model.onnx", weight.name)
     before = weight.read_bytes()
-    with (
-        patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
-        pytest.raises(ValueError, match="lock conflicts"),
-    ):
+    with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
         build_onnx_model(source, config=_config(), output_dir=out, rebuild=True, skip_optimize=True)
     assert weight.read_bytes() == before
 
@@ -355,18 +352,21 @@ def test_snapshot_holds_directory_lock_but_releases_it_for_compilation(tmp_path:
     source = tmp_path / "source.onnx"
     _save_graph(source, "weights.bin")
 
-    lock = _artifact_lock_path(tmp_path)
-    plan = _StagedRebuild(tmp_path, set(), set(), set(), tmp_path / ".winml-rebuild.lock", source)
+    lock = _artifact_lock_path()
+    plan = _StagedRebuild(tmp_path, set(), set(), set(), True, source)
 
     def snapshot(path: Path, stage: Path, directory: Path, reserved: set[Path]):
-        with pytest.raises(Timeout), FileLock(lock).acquire(timeout=0):
+        with (
+            pytest.raises(Timeout),
+            ReadWriteLock(lock, is_singleton=False).acquire_write(timeout=0),
+        ):
             pytest.fail("a second publisher acquired the lock during snapshot")
         return _stage_input(path, stage, directory, reserved)
 
     with (
         patch("winml.modelkit.build.common._stage_input", side_effect=snapshot),
         plan.stage() as stage,
-        FileLock(lock).acquire(timeout=0),
+        ReadWriteLock(lock, is_singleton=False).acquire_write(timeout=0),
     ):
         assert onnx.load(stage.parent / "input" / source.name) == onnx.load(source)
 
@@ -425,7 +425,9 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
 
     from winml.modelkit.utils.manifest import _artifact_lock
 
-    def publication_lock(path: Path):
+    def publication_lock(path: Path, *, publish: bool = False):
+        if not publish:
+            return _artifact_lock(path)
         # Complete a different build after preflight but before acquiring the lock.
         locks.append(path)
         if len(locks) == 1:
@@ -438,7 +440,7 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
                     skip_optimize=True,
                     rebuild=other_rebuild,
                 )
-        return _artifact_lock(path)
+        return _artifact_lock(path, publish=True)
 
     with (
         patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
@@ -625,31 +627,40 @@ def test_input_replacement_during_snapshot_cannot_mix_graph_and_weights(tmp_path
             weights.replace(source.parent / weights.name)
         return result
 
-    plan = _StagedRebuild(out, set(), {final}, set(), out / ".winml-rebuild.lock", source)
+    plan = _StagedRebuild(out, set(), {final}, set(), True, source)
     with patch.object(shutil, "copyfile", side_effect=replace_after_copy), plan.stage() as stage:
         onnx.save_model(onnx.load(stage.parent / "input" / source.name), stage / final.name)
     assert onnx.load(final) == expected
 
 
-def test_rebuild_only_refreshes_its_own_auxiliary_files(tmp_path: Path) -> None:
+@pytest.mark.parametrize("compiles", [(True, True), (True, False, True)])
+def test_rebuild_only_refreshes_its_own_auxiliary_files(
+    tmp_path: Path, compiles: tuple[bool, ...]
+) -> None:
     source = tmp_path / "input.onnx"
     _save_graph(source)
     output = tmp_path / "out"
     auxiliary = output / _PROVIDER_FILES[-1]
     with patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle):
-        for index in range(2):
+        for index, compiling in enumerate(compiles):
+            config = _config()
+            if not compiling:
+                config.compile = None
             model = onnx.load(source)
             model.doc_string = str(index)
             onnx.save_model(model, source)
             build_onnx_model(
                 source,
-                config=_config(),
+                config=config,
                 output_dir=output,
                 cache_key="first",
                 skip_optimize=True,
                 rebuild=True,
             )
-            assert auxiliary.read_bytes() == (output / "first_optimized.onnx").read_bytes()
+            if compiling:
+                expected = (output / "first_optimized.onnx").read_bytes()
+            for name in _PROVIDER_FILES:
+                assert (output / name).read_bytes() == expected
         untouched = auxiliary.read_bytes()[::-1]
         auxiliary.write_bytes(untouched)
         with pytest.raises(ValueError, match="unrelated file"):
@@ -707,16 +718,17 @@ def test_publication_lock_is_independent_of_the_worker_temp_dir(
 
     from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
 
-    original = _artifact_lock_path(tmp_path)
+    original = _artifact_lock_path()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(scratch))
     with _artifact_lock(tmp_path):
-        assert _artifact_lock_path(tmp_path) == original
+        assert _artifact_lock_path() == original
     assert not list(scratch.iterdir())
 
 
-def test_model_reader_waits_for_complete_publication(tmp_path: Path) -> None:
+@pytest.mark.parametrize("alias", [False, True])
+def test_model_reader_waits_for_complete_publication(tmp_path: Path, alias: bool) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -724,17 +736,46 @@ def test_model_reader_waits_for_complete_publication(tmp_path: Path) -> None:
     from winml.modelkit.utils.manifest import _artifact_lock
 
     final = tmp_path / "model.onnx"
+    source = final
+    if alias:
+        source = tmp_path / "subdir" / "alias.onnx"
+        source.parent.mkdir()
+        source.symlink_to(final)
     ready = Event()
 
     def read():
         ready.set()
-        return load_onnx(final, validate=False)
+        return load_onnx(source, validate=False)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with _artifact_lock(tmp_path):
+        with _artifact_lock(tmp_path, publish=True):
             future = pool.submit(read)
             assert ready.wait(timeout=5)
             assert not future.done()
-            _save_graph(final, "weights.bin")
+            _save_graph(final, None if alias else "weights.bin")
             expected = load_onnx(final, validate=False)
         assert future.result(timeout=10) == expected
+
+
+def test_publication_excludes_nested_writers_but_permits_concurrent_readers(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    ready = Event()
+
+    def acquire(publish: bool) -> None:
+        ready.set()
+        with _artifact_lock(tmp_path / "nested", publish=publish):
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with _artifact_lock(tmp_path):
+            pool.submit(acquire, False).result(timeout=5)
+        ready.clear()
+        with _artifact_lock(tmp_path, publish=True):
+            future = pool.submit(acquire, True)
+            assert ready.wait(timeout=5)
+            assert not future.done()
+        future.result(timeout=10)

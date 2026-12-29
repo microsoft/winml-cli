@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -33,35 +34,48 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _artifact_lock_path(directory: Path) -> Path:
-    """Use a common lock namespace outside the model directory."""
-    import hashlib
-    import os
+_active_lock = threading.local()
 
-    # Model filenames are user-controlled, including names ending in .lock.
-    # A worker-specific temp or model-cache override must not split the lock.
-    key = hashlib.sha256(os.fsencode(os.path.normcase(directory.resolve()))).hexdigest()
-    return Path.home() / ".cache" / "winml" / "artifact-locks" / f"{key}.lock"
+
+def _artifact_lock_path() -> Path:
+    """Use persistent coordination state separate from user-controlled output names."""
+    return Path.home() / ".cache" / "winml" / "artifact-locks" / "publication.sqlite3"
 
 
 @contextmanager
-def _artifact_lock(directory: Path) -> Iterator[None]:
-    """Keep a model and its files in one generation throughout a load or publish."""
-    from filelock import FileLock, Timeout
+def _artifact_lock(directory: Path, *, publish: bool = False) -> Iterator[None]:
+    """Allow parallel loads, but exclude publication across nested or aliased paths."""
+    from filelock import ReadWriteLock, Timeout
 
-    path = _artifact_lock_path(directory)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # A directory load can enter again while initializing the runtime session.
-    lock = FileLock(path, is_singleton=True)
-    try:
-        lock.acquire(timeout=0)
-    except Timeout:
-        logger.warning("Waiting for the active model operation in %s to finish", directory)
-        lock.acquire()
-    try:
+    # A load can open a session, and a cached conversion can read its own model.
+    # Never promote a reader in place as it could deadlock another reader.
+    held = getattr(_active_lock, "publishing", None)
+    if held is not None:
+        if publish and not held:
+            raise RuntimeError("Cannot publish while loading model artifacts")
         yield
+        return
+
+    # The same graph may be opened via a symlink, or use weights in another
+    # output tree. One reader/writer lock avoids lock ordering across paths.
+    path = _artifact_lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = ReadWriteLock(path, is_singleton=False)
+    try:
+        acquire = lock.acquire_write if publish else lock.acquire_read
+        try:
+            acquire(timeout=0)
+        except Timeout:
+            logger.warning("Waiting for model artifact access in %s", directory)
+            acquire()
+        _active_lock.publishing = publish
+        try:
+            yield
+        finally:
+            del _active_lock.publishing
+            lock.release()
     finally:
-        lock.release()
+        lock.close()
 
 
 MANIFEST_FILENAME = "build_manifest.json"

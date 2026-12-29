@@ -2166,6 +2166,8 @@ class TestBuildPipelineStageControls:
 
     @pytest.mark.parametrize("filename", ["model.mlir.data", ".winml-rebuild.lock"])
     def test_cached_conversion_preserves_external_source_dependencies(self, tmp_path, filename):
+        from contextlib import nullcontext
+
         import numpy as np
         from onnx import helper, numpy_helper, save_model
 
@@ -2192,7 +2194,11 @@ class TestBuildPipelineStageControls:
         )
         self._write_model(output / "model.onnx", "raw")
         before = target.read_bytes()
-        with patch.object(CGCExporter, "export_onnx") as convert, pytest.raises(ValueError):
+        conflict = filename == "model.mlir.data"
+        with (
+            patch.object(CGCExporter, "export_onnx") as convert,
+            pytest.raises(ValueError) if conflict else nullcontext(),
+        ):
             _run_single_build(
                 config=config,
                 config_file=None,
@@ -2205,7 +2211,7 @@ class TestBuildPipelineStageControls:
                 device=None,
                 extra_kwargs={},
             )
-        convert.assert_not_called()
+        assert convert.call_count == (0 if conflict else 1)
         assert target.read_bytes() == before
 
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
@@ -2288,7 +2294,7 @@ class TestBuildPipelineStageControls:
             assert model == cached
             from winml.modelkit.utils.manifest import _artifact_lock_path
 
-            assert _artifact_lock_path(tmp_path).exists()
+            assert _artifact_lock_path().exists()
             assert not (tmp_path / ".winml-rebuild.lock").exists()
             output_data_file.write_bytes(current)
             return current.hex()

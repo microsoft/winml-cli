@@ -28,6 +28,7 @@ from ..core.onnx_utils import get_io_config
 from ..onnx import get_onnx_model_hash, is_compiled_onnx
 from ..utils.manifest import _artifact_lock
 from ..utils.native_stderr import (
+    _session_warning_filter,
     get_win32_fd_handle,
     get_win32_std_handle,
     native_fd_redirect_lock,
@@ -151,10 +152,10 @@ def _suppress_native_output(log_path: str | Path | None = None) -> Iterator[None
     """Redirect native stdout to a log file (or devnull) for the block.
 
     QNN SDK's compiler writes progress via native C++ stdout that Python's
-    logging can't intercept. Only stdout — stderr is left alone so Rich
-    displays and Python logging still work.
+    logging can't intercept. Perf can also request warning filtering on
+    stderr for the duration of the native call.
     """
-    with native_fd_redirect_lock():
+    with _session_warning_filter(), native_fd_redirect_lock():
         fd: int | None = None
         old_stdout: int | None = None
         old_win32_stdout = get_win32_std_handle(1)
@@ -1283,7 +1284,8 @@ class WinMLSession:
 
     def _reset_runtime_state(self, *, cleanup_markerless: bool) -> None:
         """Release the native session and optionally its private EPContext artifacts."""
-        self._session = None
+        with _session_warning_filter():
+            self._session = None
         if cleanup_markerless:
             self._cleanup_markerless_epcontext_generations()
         self._running_model_path = None
@@ -1580,7 +1582,8 @@ class WinMLSession:
 
         def _restore_baseline() -> Exception | None:
             """Reconstruct the pre-perf session from snapshots, never retained objects."""
-            self._session = None
+            with _session_warning_filter():
+                self._session = None
             self._active_session_option_entries = saved_sess_entries
             self._provider_options = saved_prov
             self._ep = saved_ep

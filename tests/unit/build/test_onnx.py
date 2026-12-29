@@ -933,7 +933,7 @@ class TestBuildOnnxReuse:
         if change != "fresh_regenerated":
             target.write_bytes(context.read_bytes())
         final = output / "model.onnx"
-        plan = _StagedRebuild(output, set(), {final}, set(), output / ".winml-rebuild.lock", source)
+        plan = _StagedRebuild(output, set(), {final}, set(), True, source)
         with (
             pytest.raises(ValueError, match=r"context changed|input dependency"),
             plan.stage() as stage,

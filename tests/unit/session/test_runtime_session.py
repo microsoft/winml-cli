@@ -281,6 +281,26 @@ def test_stage_schema_falls_back_to_projection_interface() -> None:
 
 
 def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source" / "input.mlir"
+    lock = MagicMock()
+    monkeypatch.setattr("winml.modelkit.session.runtime_session._artifact_lock", lock)
+
+    def weight_options(path: Path):
+        assert path == source
+        lock.assert_called_once_with(source.parent)
+        lock.return_value.__enter__.assert_called_once_with()
+        lock.return_value.__exit__.assert_not_called()
+        return {}
+
+    monkeypatch.setattr(
+        "winml.modelkit.session.runtime_session._cgc_external_weight_options", weight_options
+    )
+
+    def compile_model(_model, path, **_kwargs):
+        lock.assert_called_once_with(source.parent)
+        lock.return_value.__exit__.assert_not_called()
+        Path(path).write_bytes(b"ML\xefRcompiled")
+
     source_schema = Mock()
     source_schema.inputs.return_value = [("float32", (0, 4))]
     source_schema.outputs.return_value = [("float32", (0, 4))]
@@ -295,9 +315,7 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monke
         create_options=Mock(return_value=options),
     )
     output = tmp_path / "output.mlir"
-    compiler.compile_to_file.side_effect = lambda _model, path, **_kwargs: Path(path).write_bytes(
-        b"ML\xefRcompiled"
-    )
+    compiler.compile_to_file.side_effect = compile_model
     target = Mock(model_compiler=Mock(return_value=compiler))
     resolved = _ResolvedRuntimeTarget(target, "gpu")
     stage = Mock(schema=Mock(return_value=compiled_schema))
@@ -318,15 +336,12 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monke
         "winml.modelkit.session.runtime_session._serialize_mlir_as_text",
         serialize_text,
     )
-    session = WinMLRuntimeSession(
-        tmp_path / "input.mlir",
-        backend="cgc",
-        device_luid=1,
-    )
+    session = WinMLRuntimeSession(source, backend="cgc", device_luid=1)
     monkeypatch.setattr(session, "_resolve_target", lambda _runtime, _wr: resolved)
 
     session.compile_to_file(output, output_format="text")
 
+    lock.return_value.__exit__.assert_called_once()
     assert output.read_text(encoding="utf-8") == "module { cgc.output }"
     assert options.form == "device-targeted"
     compiler.compile_to_file.assert_called_once_with(source_model, str(output), options=options)

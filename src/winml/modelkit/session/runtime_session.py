@@ -43,6 +43,7 @@ import click
 
 from ..export.cgc.artifacts import cgc_metadata_path
 from ..utils.manifest import _artifact_lock
+from ..utils.native_stderr import _session_warning_filter
 from ._runtime_import import import_runtime
 
 
@@ -868,29 +869,31 @@ class WinMLRuntimeSession:
         if self._built:
             return
 
-        wr = import_runtime()
-        runtime = wr.Runtime()
-        resolved_target = self._resolve_target(runtime, wr)
+        with _session_warning_filter():
+            wr = import_runtime()
+            runtime = wr.Runtime()
+            resolved_target = self._resolve_target(runtime, wr)
         try:
             # The Runtime can read model dependencies while building the stage.
             with _artifact_lock(self._model_path.parent):
-                if self._backend == "cgc":
-                    model, ort_schema, has_named_bindings = self._load_on_cgc(
-                        runtime, resolved_target
-                    )
-                else:
-                    model, ort_schema, has_named_bindings = self._load_onnx_on_ort(runtime)
-                builder = runtime.create_pipeline_builder()
-                with _translate_native_errors(
-                    "build",
-                    provider_name=resolved_target.provider_name,
-                    device_class=resolved_target.device_class,
-                ):
-                    stage = builder.add_model_stage(model, resolved_target.execution_target)
-                    pipeline = builder.build()
-                    stage_schema = _stage_schema(wr, stage)
-                    io_config = synth_io_config(stage_schema, ort_schema)
-                    _apply_io_metadata(io_config, self._model_path)
+                with _session_warning_filter():
+                    if self._backend == "cgc":
+                        model, ort_schema, has_named_bindings = self._load_on_cgc(
+                            runtime, resolved_target
+                        )
+                    else:
+                        model, ort_schema, has_named_bindings = self._load_onnx_on_ort(runtime)
+                    builder = runtime.create_pipeline_builder()
+                    with _translate_native_errors(
+                        "build",
+                        provider_name=resolved_target.provider_name,
+                        device_class=resolved_target.device_class,
+                    ):
+                        stage = builder.add_model_stage(model, resolved_target.execution_target)
+                        pipeline = builder.build()
+                        stage_schema = _stage_schema(wr, stage)
+                        io_config = synth_io_config(stage_schema, ort_schema)
+                _apply_io_metadata(io_config, self._model_path)
             selected_provider, is_pinned = _stage_diagnostics(wr, stage)
         except Exception:
             if resolved_target.adapter is not None:
@@ -1086,17 +1089,19 @@ class WinMLRuntimeSession:
         resolved_target = self._resolve_target(runtime, wr)
         source_model = compiled_model = builder = stage = pipeline = source_schema = None
         try:
-            with _translate_native_errors("load"):
-                source_model = runtime.load_model(
-                    str(self._model_path), **_cgc_external_weight_options(self._model_path)
+            # External weights may still be read while lowering the source model.
+            with _artifact_lock(self._model_path.parent):
+                with _translate_native_errors("load"):
+                    source_model = runtime.load_model(
+                        str(self._model_path), **_cgc_external_weight_options(self._model_path)
+                    )
+                    source_schema = source_model.schema()
+                _compile_runtime_model(
+                    source_model,
+                    resolved_target,
+                    destination,
+                    compiled_form=wr.CompiledModelForm.DEVICE_TARGETED,
                 )
-                source_schema = source_model.schema()
-            _compile_runtime_model(
-                source_model,
-                resolved_target,
-                destination,
-                compiled_form=wr.CompiledModelForm.DEVICE_TARGETED,
-            )
             if output_format == "text":
                 _serialize_mlir_as_text(destination)
             if not validate:
@@ -1195,7 +1200,7 @@ class WinMLRuntimeSession:
 
     def reset(self) -> None:
         """Release the pipeline so a later call can rebuild it."""
-        with self._lock:
+        with self._lock, _session_warning_filter():
             self._close_locked()
             self._wr = None
             self._io_config = None

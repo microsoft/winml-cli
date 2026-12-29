@@ -251,8 +251,8 @@ the same model pattern more than once.
   the build manifest. Auxiliary provider files carry content fingerprints. A
   rebuild can refresh its own unchanged aliases and schematics, but stops if
   another graph needs the files or an unrecognized file would be replaced.
-- WinML loaders and publishers running as the same user share locks under
-  `~/.cache/winml/artifact-locks/` during model loading and publication. External
+- WinML loaders and publishers running as the same user share a reader/writer lock under
+  `~/.cache/winml/artifact-locks/` so multiple models can load concurrently. Publication waits for active loads, including symlink aliases and nested directories. External
   readers that do not participate in the lock must finish loading before you
   rebuild the directory.
 
