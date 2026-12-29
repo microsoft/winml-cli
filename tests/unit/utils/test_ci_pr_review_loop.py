@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import runpy
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -139,6 +142,128 @@ def test_governed_rule_lifecycle_promote_consume_retire_exclude(tmp_path: Path) 
     assert len(report_retired["findings"]) == 0
     assert "no-raw-eval" in report_retired["retiredRuleIds"]
     assert report_retired["dedupMarker"] != report_active["dedupMarker"]
+
+
+def test_pr_diff_tracks_occurrences_across_commits(tmp_path: Path) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(  # noqa: S603
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.org", *args],  # noqa: S607
+            cwd=tmp_path,
+            check=True,
+        )
+
+    git("init")
+    folder = tmp_path / "tests" / "unit"
+    folder.mkdir(parents=True)
+    sample = folder / "test_sample.py"
+    removed = folder / "test_removed.py"
+    renamed = folder / "test_old.py"
+    violation = "@pytest.mark.skip\ndef test_a(): pass\n"
+    for path in (sample, removed, renamed):
+        path.write_text(violation, encoding="utf-8")
+    git("add", "tests")
+    git("commit", "-m", "base")
+    (folder / "data.bin").write_bytes(b"0" * (MODULE["MAX_FILE_BYTES"] + 1))
+    sample.write_text("\n" + violation * 2, encoding="utf-8")
+    removed.unlink()
+    renamed.rename(folder / "test_new.py")
+    git("add", "tests")
+    git("commit", "-m", "head")
+    sample.write_text("", encoding="utf-8")
+    options = {
+        "repo_root": tmp_path,
+        "rules_path": RULES_PATH,
+        "output_dir": tmp_path,
+        "base_ref": "HEAD~1",
+    }
+    report = run_review(**options)
+    assert report["counts"] == {"new": 1, "existing": 2, "resolved": 1}
+    assert report["resolvedFindings"][0]["path"] == "tests/unit/test_removed.py"
+    with pytest.raises(ValueError, match="head"):
+        run_review(**options, head_sha="0" * 40)
+    sample.write_text(violation * 51, encoding="utf-8")
+    git("commit", "-am", "limit")
+    report = run_review(**options)
+    assert report["counts"] is None and report["truncated"]
+    assert "incomplete" in (tmp_path / "review-summary.md").read_text(encoding="utf-8")
+
+
+def test_summary_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    publish = runpy.run_path(str(SCRIPT.with_name("publish_review_summary.py")))["publish"]
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/repo")
+    current = {
+        "number": 23,
+        "state": "open",
+        "head": {"sha": "a" * 40},
+        "base": {"ref": "main", "sha": "b" * 40},
+    }
+    run = {
+        "id": 17,
+        "run_attempt": 1,
+        "path": ".github/workflows/pr-review-loop.yml",
+        "head_sha": "a" * 40,
+        "pull_requests": [current],
+    }
+    rules = RULES_PATH.read_bytes()
+    report = {
+        "schemaVersion": 1,
+        "advisoryOnly": True,
+        "headSha": "a" * 40,
+        "policySha": hashlib.sha256(rules).hexdigest(),
+        "counts": {"new": 1, "existing": 0, "resolved": 0},
+        "findings": [{"excerpt": "@everyone"}],
+        "resolvedFindings": [],
+    }
+    comments = [{"user": {"login": "other"}, "body": "<!-- winml-review-loop:summary -->"}]
+    writes = []
+
+    def request(path, *, paginate=False, method="GET", body=None):
+        if path.startswith("contents/"):
+            return {"content": base64.b64encode(rules)}
+        if paginate:
+            return [[], comments]
+        if method == "GET":
+            return current
+        writes.append((method, path))
+        assert "@everyone" not in body
+        comments.append({"id": 42, "user": {"login": "github-actions[bot]"}, "body": body})
+        return None
+
+    publish(run, report, request)
+    publish(run, report, request)
+    assert writes == [("POST", "issues/23/comments")]
+    run["run_attempt"] = 2
+    publish(run, report | {"headSha": "wrong"}, request)
+    publish(run, report | {"policySha": "wrong"}, request)
+    publish(run, report | {"counts": {"new": "@everyone"}}, request)
+    publish(run | {"pull_requests": []}, report, request)
+    assert len(writes) == 1
+    publish(run, report, request)
+    assert writes[-1] == ("PATCH", "issues/comments/42")
+    run["pull_requests"] = [current.copy()]
+    current["head"] = {"sha": "c" * 40}
+    publish(run | {"id": 18}, report, request)
+    assert len(writes) == 2
+
+
+def test_summary_workflow_uses_default_branch_and_scoped_artifact() -> None:
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/pr-review-summary.yml").read_text(encoding="utf-8")
+    )
+    triggers = workflow.get("on") or workflow.get(True)
+    assert list(triggers) == ["workflow_run"]
+    assert triggers["workflow_run"]["workflows"] == ["Advisory PR Review Loop"]
+    job = workflow["jobs"]["publish"]
+    assert "event == 'pull_request'" in job["if"]
+    assert "conclusion == 'success'" in job["if"]
+    assert job["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "write"}
+    checkout, download, publish = job["steps"]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert download["with"]["run-id"] == "${{ github.event.workflow_run.id }}"
+    assert "workflow_run.run_attempt" in download["with"]["name"]
+    assert "runner.temp" in download["with"]["path"]
+    assert publish["run"] == "python3 -I scripts/ci/publish_review_summary.py"
 
 
 def test_scheduled_review_includes_tracked_workflows() -> None:
