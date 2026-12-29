@@ -929,8 +929,13 @@ class TestBuildOnnxReuse:
             for tensor, expected in ((weight.values, data[indices]), (weight.indices, indices)):
                 actual = onnx.numpy_helper.to_array(tensor, base_dir=str(path.parent))
                 np.testing.assert_array_equal(actual, expected)
-                location = onnx.external_data_helper.ExternalDataInfo(tensor).location
-                assert (path.parent / location).read_bytes() == expected.tobytes()
+                # Consolidation may inline sparse components. Check the actual
+                # serialized storage as well as the arrays read by the compiler.
+                if onnx.external_data_helper.uses_external_data(tensor):
+                    location = onnx.external_data_helper.ExternalDataInfo(tensor).location
+                    assert (path.parent / location).read_bytes() == expected.tobytes()
+                else:
+                    assert tensor.raw_data == expected.tobytes()
 
         def compile_model(*, model_path, output_path, **kwargs):
             check_weights(model_path)
@@ -948,6 +953,8 @@ class TestBuildOnnxReuse:
             )
         assert "compile" in result.stages_completed
         check_weights(result.final_onnx_path)
+        assert (tmp_path / "values.bin").read_bytes() == data[indices].tobytes()
+        assert (tmp_path / "indices.bin").read_bytes() == indices.tobytes()
 
     @pytest.mark.parametrize(
         "change", ["deleted", "replaced", "regenerated", "fresh_regenerated", "same_metadata"]
