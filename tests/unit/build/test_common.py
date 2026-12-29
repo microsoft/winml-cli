@@ -21,6 +21,12 @@ from winml.modelkit.compiler import CompileResult
 from winml.modelkit.config import WinMLBuildConfig
 
 
+@pytest.fixture
+def isolated_artifact_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep competing readers and writers local to a single test."""
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+
+
 def _config() -> WinMLBuildConfig:
     """Minimal config with autoconf enabled and no optim flags."""
     config = WinMLBuildConfig.from_dict(
@@ -205,6 +211,7 @@ def test_first_build_only_publishes_complete_stages(tmp_path: Path, failure: boo
         assert final.is_file()
 
 
+@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_concurrent_build_waits_for_stage_to_restore_cwd(tmp_path: Path, monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import chdir
@@ -404,6 +411,7 @@ def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path
     assert not (tmp_path / "nested" / "provider.lock").exists()
 
 
+@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_snapshot_holds_directory_lock_but_releases_it_for_compilation(tmp_path: Path) -> None:
     from filelock import Timeout
 
@@ -587,6 +595,41 @@ def test_staged_rebuild_rolls_back_failed_publication(
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
+@pytest.mark.parametrize("backup", [True, False])
+@pytest.mark.parametrize("committed", [True, False])
+def test_interruption_at_publication_rename(tmp_path: Path, backup: bool, committed: bool) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    target = tmp_path / "model.onnx"
+    staged = tmp_path / "candidate.onnx"
+    _save_graph(staged)
+    if backup:
+        _save_graph(target)
+    original = target.read_bytes() if backup else None
+    replace = Path.replace
+
+    def interrupt(path: Path, destination: Path) -> Path:
+        if path != (target if backup else staged):
+            return replace(path, destination)
+        if committed:
+            replace(path, destination)
+        elif not backup:
+            # A failed rename must not remove a file created by another writer.
+            destination.touch()
+        raise KeyboardInterrupt
+
+    plan = _StagedRebuild(tmp_path, set(), {target}, set())
+    with patch.object(Path, "replace", interrupt), pytest.raises(KeyboardInterrupt):
+        plan._publish({target: staged}, {target})
+    if backup:
+        assert target.read_bytes() == original
+    elif committed:
+        assert not target.exists()
+    else:
+        assert target.read_bytes() == b""
+    assert not list(tmp_path.glob(".winml-rebuild-backup-*"))
+
+
 def test_incomplete_rollback_keeps_recovery_files_and_restores_other_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -663,6 +706,38 @@ def test_backup_cleanup_failure_preserves_publication_outcome(tmp_path, caplog, 
     assert final.read_bytes() == expected
     (backup,) = tmp_path.glob(".winml-rebuild-backup-*")
     assert any(r.levelname == "WARNING" and str(backup) in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_publication_preserves_graph_and_sidecar_access(tmp_path: Path, custom: bool) -> None:
+    import os
+    import stat
+
+    from winml.modelkit.build.common import _StagedRebuild
+
+    final = tmp_path / "model.onnx"
+    _save_graph(final, "model.onnx.data")
+    targets = {final, final.with_suffix(".onnx.data")}
+
+    def access(path: Path, *options: str) -> bytes | int:
+        if os.name == "nt":
+            import subprocess
+            from pathlib import Path
+
+            tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+            return subprocess.check_output([tool, path, *options])  # noqa: S603
+        return stat.S_IMODE(path.stat().st_mode)
+
+    if custom:
+        for target in targets:
+            if os.name == "nt":
+                access(target, "/inheritance:d")
+            else:
+                target.chmod(0o600)
+    before = {t: access(t) for t in targets}
+    with _StagedRebuild(tmp_path, set(), targets, set()).stage() as stage:
+        _save_graph(stage / final.name, "model.onnx.data")
+    assert {t: access(t) for t in targets} == before
 
 
 def test_input_replacement_during_snapshot_cannot_mix_graph_and_weights(tmp_path: Path) -> None:
@@ -792,13 +867,25 @@ def test_optional_copy_cannot_replace_concurrent_cache_entry(tmp_path: Path) -> 
     assert not (output / "model.onnx").exists()
 
 
+@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_cleanup_failure_keeps_publication_result(tmp_path: Path, caplog) -> None:
+    from filelock import Timeout
+
     from winml.modelkit.build.common import _StagedRebuild
+    from winml.modelkit.utils.manifest import _artifact_lock_path
+
+    def fail_cleanup(path: str) -> None:
+        with (
+            pytest.raises(Timeout),
+            ReadWriteLock(_artifact_lock_path(), is_singleton=False).acquire_write(timeout=0),
+        ):
+            pytest.fail("a publisher acquired the lock during workspace cleanup")
+        raise PermissionError(path)
 
     final = tmp_path / "model.onnx"
-    plan = _StagedRebuild(tmp_path, set(), {final}, set())
+    plan = _StagedRebuild(tmp_path, set(), {final}, set(), coordinate=True)
     with (
-        patch("winml.modelkit.build.common.shutil.rmtree", side_effect=PermissionError),
+        patch("winml.modelkit.build.common.shutil.rmtree", side_effect=fail_cleanup),
         plan.stage() as stage,
     ):
         _save_graph(stage / final.name)
@@ -823,6 +910,7 @@ def test_publication_lock_is_independent_of_the_worker_temp_dir(
     assert not list(scratch.iterdir())
 
 
+@pytest.mark.usefixtures("isolated_artifact_lock")
 @pytest.mark.parametrize("alias", [False, True])
 def test_model_reader_waits_for_complete_publication(tmp_path: Path, alias: bool) -> None:
     from concurrent.futures import ThreadPoolExecutor
@@ -853,6 +941,7 @@ def test_model_reader_waits_for_complete_publication(tmp_path: Path, alias: bool
         assert future.result(timeout=10) == expected
 
 
+@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_publication_excludes_nested_writers_but_permits_concurrent_readers(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

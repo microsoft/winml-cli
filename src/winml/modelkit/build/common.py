@@ -16,6 +16,8 @@ import json
 import logging
 import os
 import shutil
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -95,6 +97,77 @@ def _same_contents(left: Path, right: Path) -> bool:
         return not staged.read(1)
 
 
+def _preserve_artifact_access(original: Path, staged: Path) -> None:
+    """Apply the original file's access controls while the replacement is private."""
+    before, after = original.stat(), staged.stat()
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        security = ctypes.WinDLL("advapi32", use_last_error=True)
+        get = security.GetFileSecurityW
+        get.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPDWORD,
+        ]
+        get.restype = wintypes.BOOL
+        apply = security.SetFileSecurityW
+        apply.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
+        apply.restype = wintypes.BOOL
+
+        def descriptor(path: Path, flags: int) -> bytes:
+            size = wintypes.DWORD()
+            get(str(path), flags, None, 0, ctypes.byref(size))
+            if not size.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            data = ctypes.create_string_buffer(size.value)
+            if not get(str(path), flags, data, size, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return data.raw
+
+        # Only request ownership changes when necessary. Fail closed if the
+        # filesystem cannot preserve the original owner, group or DACL.
+        for flags in (1, 2, 4):
+            baseline = descriptor(original, flags)
+            if baseline != descriptor(staged, flags):
+                update = flags
+                if flags == 4:
+                    # Preserve SE_DACL_PROTECTED when setting the access list.
+                    control = wintypes.WORD()
+                    revision = wintypes.DWORD()
+                    if not security.GetSecurityDescriptorControl(
+                        baseline, ctypes.byref(control), ctypes.byref(revision)
+                    ):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    update |= 0x80000000 if control.value & 0x1000 else 0x20000000
+                if not apply(str(staged), update, baseline):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                effective = descriptor(staged, flags)
+                # SetFileSecurity can clear SE_DACL_AUTO_INHERITED (0x0400).
+                # Compare all entries and protection bits, ignoring only that
+                # inheritance history bit in SECURITY_DESCRIPTOR.Control.
+                if effective != baseline and not (
+                    flags == 4
+                    and baseline[:3] == effective[:3]
+                    and baseline[3] ^ effective[3] == 0x04
+                    and baseline[4:] == effective[4:]
+                ):
+                    raise PermissionError(f"Cannot preserve access controls for {original}")
+    else:
+        if (before.st_uid, before.st_gid) != (after.st_uid, after.st_gid):
+            os.chown(staged, before.st_uid, before.st_gid)
+        if sys.platform == "linux":
+            key = "system.posix_acl_access"
+            if key in os.listxattr(original):
+                os.setxattr(staged, key, os.getxattr(original, key))
+            elif key in os.listxattr(staged):
+                os.removexattr(staged, key)
+        staged.chmod(stat.S_IMODE(before.st_mode))
+
+
 def _stage_input(
     source: Path, stage: Path, output_dir: Path, reserved: set[Path]
 ) -> tuple[set[Path], set[Path], set[str]]:
@@ -160,7 +233,11 @@ def _stage_input(
 
 
 def _surviving_dependencies(
-    output_dir: Path, excluded: set[Path], *, preflight: bool = False
+    output_dir: Path,
+    excluded: set[Path],
+    *,
+    preflight: bool = False,
+    converted: set[Path] | None = None,
 ) -> dict[Path, set[Path]]:
     """Protect surviving graphs, including nested aliases, relative to their own directory."""
     dependencies: dict[Path, set[Path]] = {}
@@ -190,6 +267,20 @@ def _surviving_dependencies(
         ]
         for name in files:
             graph = root / name
+            if converted and graph.suffix.lower() in {".mlir", ".mlirbc"}:
+                if graph not in converted and graph.is_file():
+                    from ..session.runtime_session import _cgc_external_tensors
+
+                    try:
+                        tensors = _cgc_external_tensors(graph)
+                    except Exception as error:
+                        raise ValueError(
+                            f"Cannot verify conversion dependencies of {graph}"
+                        ) from error
+                    dependencies[graph] = {
+                        (graph.parent / tensor.file).resolve() for tensor in tensors
+                    }
+                continue
             if graph.suffix.lower() != ".onnx" or graph in excluded or not graph.is_file():
                 continue
             resolved = graph.resolve()
@@ -282,7 +373,10 @@ def _build_workspace(
         cleanup.update(sidecars.values())
 
     compiling = not skip_build and config.compile is not None
-    if not rebuild and config.convert is None:
+    # Only CLI callers declare conversion outputs. A library config may also
+    # carry conversion options without actually running an exporter.
+    converting = any(path.suffix.lower() in {".mlir", ".mlirbc"} for path in metadata)
+    if not rebuild and not converting:
         with _artifact_lock(output_dir):
             if final.is_file():
                 yield output_dir
@@ -307,9 +401,10 @@ def _build_workspace(
             )
             prequantized = is_quantized_onnx(source)
 
-    if not rebuild and config.convert is not None:
-        with _artifact_lock(output_dir, publish=True):
-            if final.exists():
+    if not rebuild and converting:
+        with _artifact_lock(output_dir):
+            cached = final.is_file()
+            if cached:
                 for retained in _surviving_dependencies(output_dir, set()).values():
                     protected.update(retained)
                 for path in metadata:
@@ -317,8 +412,10 @@ def _build_workspace(
                         raise ValueError(f"Cannot overwrite a linked build destination: {path}")
                     if path.resolve() in protected:
                         raise ValueError(f"Conversion would overwrite a protected file: {path}")
-                yield output_dir
-                return
+        if cached:
+            # The converter takes its own snapshot and rechecks it at publication.
+            yield output_dir
+            return
 
     active = stages.copy()
     if skip_build:
@@ -386,7 +483,6 @@ def _build_workspace(
     with plan.stage(
         reserved=reserved,
         manifest_path=manifest_path if track_artifacts else None,
-        preserve_auxiliary=not compiling,
     ) as staging:
         # Preserve a first-build input copy only for standalone output directories.
         if source is not None and not rebuild and not prefix:
@@ -426,6 +522,7 @@ class _StagedRebuild:
     # A first build cannot claim a pre-existing stage by its name alone.
     new_final: Path | None = None
     input_copy: Path | None = None
+    verify_snapshot: bool = False
 
     def _check_target(self, target: Path) -> None:
         relative = target.relative_to(self.output_dir)
@@ -506,7 +603,6 @@ class _StagedRebuild:
         *,
         reserved: set[Path] | None = None,
         manifest_path: Path | None = None,
-        preserve_auxiliary: bool = False,
     ) -> Iterator[Path]:
         """Build privately on the destination volume and restore previous files on failure."""
         temporary = tempfile.mkdtemp(dir=self.output_dir, prefix=".winml-rebuild-")
@@ -550,6 +646,12 @@ class _StagedRebuild:
 
             # Different cache keys can publish the same provider-selected filename.
             with self._locked(publish=True):
+                if self.verify_snapshot and self.source is not None:
+                    inputs = stage.parent / "input"
+                    for snapshot in inputs.rglob("*"):
+                        live = self.source.parent / snapshot.relative_to(inputs)
+                        if snapshot.is_file() and not _same_contents(live, snapshot):
+                            raise ValueError(f"Cached model changed during conversion: {live}")
                 if self.input_copy is not None and self.input_copy.exists(follow_symlinks=False):
                     raise ValueError(
                         f"Build would overwrite a concurrent input copy: {self.input_copy}"
@@ -563,15 +665,22 @@ class _StagedRebuild:
                 excluded = {p for p in self.stale & targets if p.suffix.lower() == ".onnx"}
                 owned = set(reserved or ())
                 claims: dict[Path, set[str]] = {}
-                for graph, dependencies in _surviving_dependencies(self.output_dir, set()).items():
+                peers: list[Path] = []
+                converted = {t for t in targets if t.suffix.lower() in {".mlir", ".mlirbc"}}
+                surviving = _surviving_dependencies(self.output_dir, set(), converted=converted)
+                for graph, dependencies in surviving.items():
                     if graph in excluded:
                         owned.update(dependencies)
                         continue
                     self.protected.update(dependencies)
-                    # Only a surviving final graph can claim a provider file that
-                    # is absent from the graph itself, such as a schematic.
-                    if graph.parent != self.output_dir or not graph.name.endswith("model.onnx"):
-                        continue
+                    if graph.name.endswith("model.onnx"):
+                        peers.append(graph)
+                # A parent build can publish a nested provider file beside a child
+                # build. Only surviving final graphs can claim such files.
+                if reserved is not None and any(target.is_file() for target in targets):
+                    for parent in self.output_dir.resolve().parents:
+                        peers.extend(p for p in parent.glob("*model.onnx") if p.is_file())
+                for graph in peers:
                     prefix = graph.name.removesuffix("model.onnx")
                     peer = graph.with_name(prefix + MANIFEST_FILENAME)
                     if peer == manifest_path or not peer.is_file(follow_symlinks=False):
@@ -581,9 +690,15 @@ class _StagedRebuild:
                         continue
                     recorded = other.extras.get("published_artifacts")
                     if isinstance(recorded, dict):
+                        root = peer.parent.resolve()
                         for name, digest in recorded.items():
-                            if isinstance(digest, str):
-                                claims.setdefault(Path(name), set()).add(digest)
+                            path = Path(name)
+                            if (
+                                isinstance(digest, str)
+                                and not path.anchor
+                                and ".." not in path.parts
+                            ):
+                                claims.setdefault(root / path, set()).add(digest)
                 previous: dict[str, Any] = {}
                 if (
                     manifest is not None
@@ -596,18 +711,17 @@ class _StagedRebuild:
                         recorded = prior.extras.get("published_artifacts")
                         if isinstance(recorded, dict):
                             previous = recorded
-                if preserve_auxiliary:
-                    # A skipped compiler leaves its files in place. Recheck their
-                    # recorded digests only when a later build targets those files.
-                    for key, digest in previous.items():
-                        if isinstance(digest, str):
-                            artifacts.setdefault(key, digest)
+                # A different compiler can leave previous auxiliary files untouched.
+                # Check the live digest when a later build attempts to replace one.
+                for key, digest in previous.items():
+                    if isinstance(digest, str):
+                        artifacts.setdefault(key, digest)
                 # Only trust entries matching a staged target and its prior bytes.
                 # Never use manifest paths to choose files for cleanup.
                 if reserved is not None:
                     for target in targets.copy():
                         relative = target.relative_to(self.output_dir)
-                        digests = claims.get(relative)
+                        digests = claims.get(target.resolve())
                         if not digests or not target.is_file():
                             continue
                         current = _file_digest(target)
@@ -619,25 +733,30 @@ class _StagedRebuild:
                         files.pop(target, None)
                         targets.remove(target)
                     for target in list(files):
-                        if target in owned or target.resolve() in owned or not target.exists():
+                        if not target.exists():
+                            continue
+                        key = target.relative_to(self.output_dir).as_posix()
+                        digest = previous.get(key)
+                        if not digest and (target in owned or target.resolve() in owned):
                             continue
                         self._check_target(target)
-                        key = target.relative_to(self.output_dir).as_posix()
-                        if previous.get(key) and previous[key] == _file_digest(target):
+                        if digest and digest == _file_digest(target):
                             continue
                         if not _same_contents(target, files[target]):
                             raise ValueError(f"Build would overwrite an unrelated file: {target}")
                         del files[target]
                         targets.discard(target)
-                        artifacts.pop(key, None)
                 if manifest is not None and manifest_path is not None:
                     manifest.extras["published_artifacts"] = artifacts
                     manifest.save(files[manifest_path])
                 self._publish(files, targets)
         finally:
             try:
-                shutil.rmtree(temporary)
-            except OSError:
+                # Keep publisher scans out while the workspace marker disappears.
+                # A shared lock still allows model loads and other cleanups.
+                with self._locked():
+                    shutil.rmtree(temporary)
+            except (OSError, RuntimeError):
                 logger.warning("Could not clean build workspace %s", temporary, exc_info=True)
 
     def _publish(self, files: dict[Path, Path], targets: set[Path]) -> None:
@@ -646,6 +765,7 @@ class _StagedRebuild:
         # Staging is removed on every exit. Keep originals outside it until
         # publication or rollback completes, with paths intact for recovery.
         backup_dir: Path | None = None
+        cleanup_backups = False
         errors: list[str] = []
         undo: dict[Path, Path | None] = {}
         created: list[Path] = []
@@ -658,8 +778,9 @@ class _StagedRebuild:
                         )
                     saved = backup_dir / target.relative_to(self.output_dir)
                     saved.parent.mkdir(parents=True, exist_ok=True)
-                    target.replace(saved)
+                    # An interrupt can arrive after the rename but before Python resumes.
                     undo[target] = saved
+                    target.replace(saved)
             # Publish binaries and weights before the graphs that reference them.
             for target in sorted(files, key=lambda p: p.suffix.lower() == ".onnx"):
                 for relative in reversed(target.relative_to(self.output_dir).parents):
@@ -667,15 +788,28 @@ class _StagedRebuild:
                     if not parent.exists():
                         parent.mkdir()
                         created.append(parent)
+                original = undo.setdefault(target, None)
+                if original is not None:
+                    _preserve_artifact_access(original, files[target])
                 files[target].replace(target)
-                undo.setdefault(target, None)
         except BaseException as failure:
             for target, original in reversed(undo.items()):
                 try:
                     if original is None:
-                        target.unlink(missing_ok=True)
+                        # Only an absent staged file means the new rename committed.
+                        try:
+                            files[target].lstat()
+                        except FileNotFoundError:
+                            target.unlink(missing_ok=True)
                     else:
-                        original.replace(target)
+                        try:
+                            original.lstat()
+                        except FileNotFoundError:
+                            # A failed backup rename left the original in place.
+                            if not target.is_file():
+                                raise
+                        else:
+                            original.replace(target)
                 except OSError as error:
                     action = f"restore {target} from {original}" if original else f"remove {target}"
                     errors.append(f"{action}: {error}")
@@ -686,11 +820,14 @@ class _StagedRebuild:
                     errors.append(f"remove {directory}: {error}")
             if errors:
                 raise OSError(f"{failure}, rollback incomplete: {', '.join(errors)}") from failure
+            cleanup_backups = True
             raise
+        else:
+            cleanup_backups = True
         finally:
             # Preserve originals when rollback is incomplete. A cleanup failure
             # after a successful swap or restoration must not change its result.
-            if backup_dir is not None and not errors:
+            if backup_dir is not None and cleanup_backups:
                 try:
                     shutil.rmtree(backup_dir)
                 except OSError:

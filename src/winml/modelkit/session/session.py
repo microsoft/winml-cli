@@ -13,7 +13,7 @@ import os
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -595,57 +595,52 @@ class WinMLSession:
         # redirect to log file to keep the console clean.
         compile_log = self._onnx_path.parent / "compile.log"
 
-        if is_compiled_onnx(self._onnx_path):
-            # Input model is already an EPContext — use it directly.
-            logger.info("Model already compiled (EPContext), skipping ModelCompiler")
-        else:
-            prepared_model = self._compile_epcontext_with_stable_source(compile_log)
+        # Pin the source before inspecting it or taking the cache lease. Keep it
+        # stable through the native open, including fallback to the original graph.
+        with _artifact_lock(self._onnx_path.parent):
+            if is_compiled_onnx(self._onnx_path):
+                # Input model is already an EPContext — use it directly.
+                logger.info("Model already compiled (EPContext), skipping ModelCompiler")
+            else:
+                prepared_model = self._compile_epcontext_with_stable_source(compile_log)
 
-        model_path = prepared_model.path
+            model_path = prepared_model.path
 
-        try:
-            # Create the runtime InferenceSession against the (possibly compiled) model.
-            runtime_so = _build_session_options(
-                self._ep_device,
-                self._ep_config,
-                None,
-                self._session_options_factory,
-                session_option_entries=self._active_session_option_entries,
-                provider_options=self._provider_options,
-            )
-            # A compiled generation is already pinned by its own cache lease.
-            # Never wait on the directory lock while holding that lease.
-            with (
-                prepared_model,
-                _artifact_lock(model_path.parent)
-                if prepared_model.lease is None
-                else nullcontext(),
-                _suppress_native_output(compile_log),
-            ):
-                session = ort.InferenceSession(str(model_path), sess_options=runtime_so)
+            try:
+                # Create the runtime InferenceSession against the (possibly compiled) model.
+                runtime_so = _build_session_options(
+                    self._ep_device,
+                    self._ep_config,
+                    None,
+                    self._session_options_factory,
+                    session_option_entries=self._active_session_option_entries,
+                    provider_options=self._provider_options,
+                )
+                with prepared_model, _suppress_native_output(compile_log):
+                    session = ort.InferenceSession(str(model_path), sess_options=runtime_so)
 
-            actual_providers = session.get_providers()
-            logger.info(
-                "Session created for device %s, providers: %s",
-                target_device,
-                actual_providers,
-            )
+                actual_providers = session.get_providers()
+                logger.info(
+                    "Session created for device %s, providers: %s",
+                    target_device,
+                    actual_providers,
+                )
 
-        except Exception as e:
-            prepared_model.release()
-            if prepared_model.markerless and model_path != self._onnx_path:
-                self._discard_epcontext_generation(model_path)
-            self._state = SessionState.ERROR
-            self._last_error = e
-            raise CompilationError(
-                message=f"Failed to compile for {target_device}",
-                context={
-                    "device": target_device,
-                    "onnx_path": str(self._onnx_path),
-                    "error": str(e),
-                },
-                suggestion=self._get_compile_suggestion(target_device, e),
-            ) from e
+            except Exception as e:
+                prepared_model.release()
+                if prepared_model.markerless and model_path != self._onnx_path:
+                    self._discard_epcontext_generation(model_path)
+                self._state = SessionState.ERROR
+                self._last_error = e
+                raise CompilationError(
+                    message=f"Failed to compile for {target_device}",
+                    context={
+                        "device": target_device,
+                        "onnx_path": str(self._onnx_path),
+                        "error": str(e),
+                    },
+                    suggestion=self._get_compile_suggestion(target_device, e),
+                ) from e
 
         self._session = session
         self._running_model_path = model_path

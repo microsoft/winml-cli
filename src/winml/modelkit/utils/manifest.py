@@ -22,7 +22,7 @@ import json
 import logging
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -67,30 +67,29 @@ def _artifact_lock(directory: Path, *, publish: bool = False) -> Iterator[None]:
     # output tree. One reader/writer lock avoids lock ordering across paths.
     import sqlite3
 
-    try:
-        path = _artifact_lock_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        lock = ReadWriteLock(path, is_singleton=False)
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
-        raise RuntimeError(
-            "Cannot initialize model locking. Set WINML_ARTIFACT_LOCK_DIR to the same "
-            "writable local directory for all readers and builders."
-        ) from exc
-    try:
-        acquire = lock.acquire_write if publish else lock.acquire_read
+    with ExitStack() as stack:
         try:
-            acquire(timeout=0)
-        except Timeout:
-            logger.warning("Waiting for model artifact access in %s", directory)
-            acquire()
+            path = _artifact_lock_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = ReadWriteLock(path, is_singleton=False)
+            stack.callback(lock.close)
+            acquire = lock.acquire_write if publish else lock.acquire_read
+            try:
+                hold = acquire(timeout=0)
+            except Timeout:
+                logger.warning("Waiting for model artifact access in %s", directory)
+                hold = acquire()
+            stack.enter_context(hold)
+        except (OSError, RuntimeError, sqlite3.Error) as exc:
+            raise RuntimeError(
+                "Cannot acquire model lock. Set WINML_ARTIFACT_LOCK_DIR to the same "
+                "writable local directory for all readers and builders."
+            ) from exc
         _active_lock.publishing = publish
         try:
             yield
         finally:
             del _active_lock.publishing
-            lock.release()
-    finally:
-        lock.close()
 
 
 MANIFEST_FILENAME = "build_manifest.json"

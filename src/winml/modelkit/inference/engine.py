@@ -174,10 +174,10 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     unkeyed = None
     if plain_onnx.exists():
         manifest = json.loads(plain_manifest.read_text()) if plain_manifest.exists() else None
-        if task is None or manifest is None or manifest.get("task") == task:
+        if task is None or (manifest is not None and manifest.get("task") == task):
             return plain_onnx, manifest
         # A standalone CLI build can record file ownership without a task.
-        if not manifest.get("task") and not manifest.get("cache_key"):
+        if manifest is None or (not manifest.get("task") and not manifest.get("cache_key")):
             unkeyed = (plain_onnx, manifest)
 
     # Cache-key-prefixed layout: {cache_key}_model.onnx
@@ -188,7 +188,9 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
         manifest_path = build_dir / f"{prefix}_{MANIFEST_FILENAME}"
         manifest = json.loads(manifest_path.read_text()) if manifest_path.exists() else None
         if task is not None:
-            if manifest is None or manifest.get("task") == task:
+            if manifest is None and unkeyed is None:
+                unkeyed = (onnx_path, None)
+            elif manifest is not None and manifest.get("task") == task:
                 return onnx_path, manifest
         else:
             candidates.append((onnx_path, manifest))

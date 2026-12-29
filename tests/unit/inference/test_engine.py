@@ -555,6 +555,10 @@ class TestFindBuildArtifacts:
             json.dumps({"task": task}), encoding="utf-8"
         )
         assert _find_build_artifacts(tmp_path, task=task)[0] == exact
+        manifest.unlink()
+        (tmp_path / "early_model.onnx").touch()
+        assert _find_build_artifacts(tmp_path, task=task)[0] == exact
+        (tmp_path / "early_model.onnx").unlink()
         manifest.write_text(json.dumps({**metadata, "task": task}), encoding="utf-8")
         with pytest.raises(FileNotFoundError):
             _find_build_artifacts(tmp_path, task="feature-extraction")

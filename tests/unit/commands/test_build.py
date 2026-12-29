@@ -71,7 +71,8 @@ def test_cli_convert_stage(tmp_path, is_onnx, reused, convert_enabled):
         convert.assert_called_once()
         workspace = tmp_path if reused else selected.call_args.kwargs["output_dir"]
         destination = convert.call_args.kwargs["output_path"]
-        assert convert.call_args.kwargs["model"] == workspace / "model.onnx"
+        expected_input = destination.parent.parent / "input" if reused else workspace
+        assert convert.call_args.kwargs["model"] == expected_input / "model.onnx"
         assert destination.name == "model.mlir"
         if reused:
             assert destination.parent != workspace
@@ -2291,9 +2292,10 @@ class TestBuildPipelineStageControls:
             path.write_bytes(original)
 
         def convert(model, *, output_data_file):
-            assert model == cached
-            from winml.modelkit.utils.manifest import _artifact_lock_path
+            assert model != cached and model.read_bytes() == current
+            from winml.modelkit.utils.manifest import _active_lock, _artifact_lock_path
 
+            assert getattr(_active_lock, "publishing", None) is None
             assert _artifact_lock_path().exists()
             assert not (tmp_path / ".winml-rebuild.lock").exists()
             output_data_file.write_bytes(current)
@@ -2374,7 +2376,8 @@ class TestBuildPipelineStageControls:
 
         def convert(*, model, output_path):
             assert output_path.parent != output
-            assert model == (output_path.parent / previous.name if rebuild else previous)
+            directory = output_path.parent if rebuild else output_path.parent.parent / "input"
+            assert model == directory / previous.name
             tensor = numpy_helper.from_array(values, name="weights")
             graph = helper.make_graph([], "neighbor", [], [], initializer=[tensor])
             save_model(
@@ -2407,6 +2410,52 @@ class TestBuildPipelineStageControls:
         assert previous.read_bytes() == original
         assert shared.read_bytes() == values.tobytes()
         assert not (output / "model.mlir").exists()
+
+    @pytest.mark.parametrize("conflict", ["mlir", "mlirbc", "unavailable", "snapshot"])
+    def test_cached_conversion_rejects_moved_or_shared_inputs(self, tmp_path, conflict):
+        from types import SimpleNamespace
+
+        from winml.modelkit.commands.build import _run_convert_stage
+        from winml.modelkit.export.cgc import CGCExporter, CGCOptions
+
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        output = source.with_suffix(".mlir")
+        weights = output.with_suffix(".mlir.data")
+        original = source.read_bytes()
+        weights.write_bytes(original)
+        converter = CGCExporter(CGCOptions(external_weights=True))
+
+        def convert(*, model, output_path):
+            assert model != source and model.read_bytes() == original
+            output_path.write_bytes(original)
+            output_path.with_name(weights.name).write_bytes(original)
+            if conflict == "snapshot":
+                self._write_model(source, "qdq")
+            else:
+                suffix = "mlirbc" if conflict == "mlirbc" else "mlir"
+                (tmp_path / f"other.{suffix}").write_bytes(original)
+
+        with (
+            patch.object(CGCExporter, "export_onnx", side_effect=convert),
+            patch(
+                "winml.modelkit.session.runtime_session._cgc_external_tensors",
+                return_value=[SimpleNamespace(file=weights.name)],
+                side_effect=ImportError if conflict == "unavailable" else None,
+            ),
+            pytest.raises(
+                ValueError, match=r"protected file|Cannot verify conversion|Cached model changed"
+            ),
+        ):
+            _run_convert_stage(
+                converter=converter,
+                current_path=source,
+                output_path=output,
+                stage_timings=[],
+                reused=True,
+            )
+        assert weights.read_bytes() == original
+        assert not output.exists()
 
     @pytest.mark.parametrize("input_kind", ["hf", "onnx"])
     def test_staged_rebuild_reports_published_artifacts(self, tmp_path, payloads, input_kind):

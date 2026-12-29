@@ -458,6 +458,54 @@ class TestBuildOnnxReuse:
             size_threshold=0,
         )
 
+    def _publish_provider_output(self, config, output, auxiliary, payload):
+        from winml.modelkit.build.common import _build_workspace
+
+        with _build_workspace(
+            output, prefix="", stage_prefix="", config=config, rebuild=True
+        ) as stage:
+            self._save_input(stage / "model.onnx")
+            if payload is not None:
+                target = stage / auxiliary.relative_to(output)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(payload)
+
+    @pytest.mark.parametrize("parent_first", [True, False])
+    def test_auxiliary_claims_span_nested_outputs(
+        self, tmp_path, sample_onnx_config, fake_onnx, parent_first
+    ):
+        parent = tmp_path / "out"
+        child = parent / "nested"
+        auxiliary = child / "partition_schematic.bin"
+        payload = fake_onnx.read_bytes()
+        first, second = (parent, child) if parent_first else (child, parent)
+        for output in (first, second):
+            self._publish_provider_output(sample_onnx_config, output, auxiliary, payload)
+
+        # The second build reused the bytes and has a claim of its own.
+        for output in (first, second):
+            with pytest.raises(ValueError, match="shared"):
+                self._publish_provider_output(sample_onnx_config, output, auxiliary, payload[::-1])
+            assert auxiliary.read_bytes() == payload
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_auxiliary_claim_survives_compiler_without_schematic(
+        self, tmp_path, sample_onnx_config, fake_onnx, edited
+    ):
+        output = tmp_path / "out"
+        auxiliary = output / "partition_schematic.bin"
+        payload = fake_onnx.read_bytes()
+        self._publish_provider_output(sample_onnx_config, output, auxiliary, payload)
+        self._publish_provider_output(sample_onnx_config, output, auxiliary, None)
+        if edited:
+            auxiliary.write_bytes(payload[:-1])
+            with pytest.raises(ValueError, match="unrelated file"):
+                self._publish_provider_output(sample_onnx_config, output, auxiliary, payload[::-1])
+            assert auxiliary.read_bytes() == payload[:-1]
+        else:
+            self._publish_provider_output(sample_onnx_config, output, auxiliary, payload[::-1])
+            assert auxiliary.read_bytes() == payload[::-1]
+
     @pytest.mark.parametrize("cache_key", [None, "variant"])
     @pytest.mark.parametrize("weight_collision", [False, True])
     def test_rebuild_preserves_input_and_unrelated_onnx_files(

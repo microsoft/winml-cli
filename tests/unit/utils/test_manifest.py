@@ -40,6 +40,39 @@ def test_lock_directory_override_works_without_a_home(tmp_path, monkeypatch):
         assert _artifact_lock_path().is_file()
 
 
+@pytest.mark.parametrize("publish", [False, True])
+def test_lock_database_errors_report_the_override_only_during_acquisition(
+    tmp_path, monkeypatch, publish
+):
+    import sqlite3
+    from unittest.mock import patch
+
+    from filelock import Timeout
+
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    error = sqlite3.OperationalError("readonly database")
+    with patch("filelock.ReadWriteLock") as factory:
+        lock = factory.return_value
+        acquire = lock.acquire_write if publish else lock.acquire_read
+        acquire.side_effect = [Timeout("busy"), error] if publish else error
+        with (
+            pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR") as failure,
+            _artifact_lock(tmp_path, publish=publish),
+        ):
+            pytest.fail("the database failed before access was granted")
+        assert failure.value.__cause__ is error
+        lock.close.assert_called_once_with()
+
+    with (
+        pytest.raises(sqlite3.OperationalError) as body_error,
+        _artifact_lock(tmp_path, publish=publish),
+    ):
+        raise error
+    assert body_error.value is error
+
+
 class TestManifestStage:
     """ManifestStage construction and serialisation."""
 

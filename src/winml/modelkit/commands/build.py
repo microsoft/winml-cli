@@ -2154,16 +2154,19 @@ def _run_convert_stage(
         if reused:
             from ..build.common import _StagedRebuild
 
-            # The workspace already holds the publication lock for the cached graph.
-            # Stage only the converted bundle so failed rollback retains its backups.
+            # Convert a private snapshot without holding the publication lock.
             plan = _StagedRebuild(
                 output_path.parent,
                 protected={current_path.resolve()},
                 stale=set(converter.output_artifacts(output_path)),
                 skip=set(),
+                coordinate=True,
+                source=current_path,
+                verify_snapshot=True,
             )
             with plan.stage() as stage:
-                converter.export_onnx(model=current_path, output_path=stage / output_path.name)
+                snapshot = stage.parent / "input" / current_path.name
+                converter.export_onnx(model=snapshot, output_path=stage / output_path.name)
         else:
             converter.export_onnx(model=current_path, output_path=output_path)
         elapsed = time.monotonic() - started

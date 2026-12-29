@@ -586,12 +586,12 @@ def _serialize_mlir_as_text(path: Path) -> None:
     path.write_text(read_mlir_text(path), encoding="utf-8", newline="\n")
 
 
-def _cgc_external_weight_options(path: Path) -> dict[str, Any]:
-    """Supply Runtime load options only when Input IR declares external weights."""
+def _cgc_external_tensors(path: Path) -> list[Any]:
+    """Inspect CGC dependencies without opening or mapping their data files."""
     from ..export.cgc.ir import is_output_ir
 
     if path.suffix.lower() not in {".mlir", ".mlirbc"} or is_output_ir(path):
-        return {}
+        return []
 
     from ..export.cgc import create_foundry_compiler
 
@@ -605,8 +605,12 @@ def _cgc_external_weight_options(path: Path) -> dict[str, Any]:
             else SerializationFormat.TEXT
         )
         with compiler.create_module_from_mlir(source, format=serialization_format) as module:
-            tensors = module.external_tensors()
+            return list(module.external_tensors())
 
+
+def _cgc_external_weight_options(path: Path) -> dict[str, Any]:
+    """Supply Runtime load options only when Input IR declares external weights."""
+    tensors = _cgc_external_tensors(path)
     mappings: dict[Path, mmap.mmap] = {}
     resources: dict[str, memoryview] = {}
     for tensor in tensors:

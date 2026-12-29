@@ -233,6 +233,44 @@ class TestWinMLSessionInstantiation:
 class TestWinMLSessionCompilation:
     """Test WinMLSession compilation (EPContext creation)."""
 
+    def test_compile_locks_source_before_cache_lease_and_native_reads(
+        self, simple_matmul_onnx: Path, qnn_npu_ep_device: WinMLEPDevice
+    ) -> None:
+        from winml.modelkit.session.session import _EPContextCacheLease
+
+        session = WinMLSession(
+            onnx_path=simple_matmul_onnx,
+            ep_device=qnn_npu_ep_device,
+            ep_config=EPConfig(provider="qnn", enable_ep_context=True),
+        )
+        acquire = _EPContextCacheLease.acquire
+
+        def check_lock(*args, **kwargs):
+            lock.assert_called_once_with(simple_matmul_onnx.parent)
+            lock.return_value.__enter__.assert_called_once_with()
+            lock.return_value.__exit__.assert_not_called()
+
+        def take_lease(*args, **kwargs):
+            check_lock()
+            return acquire(*args, **kwargs)
+
+        compiler = MagicMock()
+        compiler.return_value.compile_to_file.side_effect = check_lock
+        with (
+            patch("winml.modelkit.session.session._artifact_lock") as lock,
+            patch("winml.modelkit.session.session.is_compiled_onnx", side_effect=check_lock),
+            patch.object(_EPContextCacheLease, "acquire", side_effect=take_lease),
+            patch("winml.modelkit.session.session._build_session_options"),
+            patch("winml.modelkit.session.session.ort.ModelCompiler", compiler),
+            patch("winml.modelkit.session.session.ort.InferenceSession") as runtime,
+        ):
+            # A compiler that writes no generation falls back to the source graph.
+            runtime.side_effect = lambda *args, **kwargs: check_lock() or MagicMock()
+            session.compile()
+            compiler.return_value.compile_to_file.assert_called_once()
+            assert session.running_model_path == simple_matmul_onnx
+            lock.return_value.__exit__.assert_called_once()
+
     @pytest.mark.skip(reason="Lazy init design is not implemented in source code.")
     def test_compile_creates_epcontext(
         self, simple_matmul_onnx: Path, qnn_npu_ep_device: EPDeviceTarget, fake_ort_npu: MagicMock
