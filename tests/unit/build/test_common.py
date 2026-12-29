@@ -700,6 +700,22 @@ def test_cleanup_failure_keeps_publication_result(tmp_path: Path, caplog) -> Non
     assert str(stage.parent) in caplog.text
 
 
+def test_publication_lock_is_independent_of_the_worker_temp_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import tempfile
+
+    from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
+
+    original = _artifact_lock_path(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    with _artifact_lock(tmp_path):
+        assert _artifact_lock_path(tmp_path) == original
+    assert not list(scratch.iterdir())
+
+
 def test_model_reader_waits_for_complete_publication(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

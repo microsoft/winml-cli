@@ -37,12 +37,11 @@ def _artifact_lock_path(directory: Path) -> Path:
     """Use a common lock namespace outside the model directory."""
     import hashlib
     import os
-    import tempfile
 
     # Model filenames are user-controlled, including names ending in .lock.
-    # The lock must never open, truncate or delete a model dependency.
+    # A worker-specific temp or model-cache override must not split the lock.
     key = hashlib.sha256(os.fsencode(os.path.normcase(directory.resolve()))).hexdigest()
-    return Path(tempfile.gettempdir()) / "winml-artifact-locks" / f"{key}.lock"
+    return Path.home() / ".cache" / "winml" / "artifact-locks" / f"{key}.lock"
 
 
 @contextmanager
