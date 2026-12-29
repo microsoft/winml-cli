@@ -41,7 +41,7 @@ def test_lock_database_errors_report_the_override_only_during_acquisition(
     tmp_path, monkeypatch, publish
 ):
     import sqlite3
-    from unittest.mock import patch
+    from unittest.mock import Mock, patch
 
     from filelock import Timeout
 
@@ -61,11 +61,12 @@ def test_lock_database_errors_report_the_override_only_during_acquisition(
         assert failure.value.__cause__ is error
         lock.close.assert_called_once_with()
 
+    operation = Mock(side_effect=error)
     with (
         pytest.raises(sqlite3.OperationalError) as body_error,
         _artifact_lock(tmp_path, publish=publish),
     ):
-        raise error
+        operation()
     assert body_error.value is error
 
 
