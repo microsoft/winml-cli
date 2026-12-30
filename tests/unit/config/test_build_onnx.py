@@ -634,7 +634,7 @@ class TestGenerateBuildConfigOnnxPath:
             patch("winml.modelkit.onnx.is_compiled_onnx", return_value=True),
             patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
             patch(
-                "winml.modelkit.config.build.resolve_quant_compile_config",
+                "winml.modelkit.config.build._resolve_quant_compile_config",
             ) as mock_resolve,
         ):
             generate_onnx_build_config(str(onnx_file), device="npu")

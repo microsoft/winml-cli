@@ -3473,6 +3473,580 @@ class TestConfigOnnxAutoDetect:
         assert output_data["quant"] is not None
         assert output_data["compile"] is None
 
+    @staticmethod
+    def _run_sparse_onnx(
+        tmp_path, override, *, target=None, compiled=False, quantized=False, via_cli=True
+    ):
+        onnx_file = tmp_path / "model.onnx"
+        onnx_file.touch()
+        if target is None:
+            target = {"device": "npu", "ep": "qnn", "precision": "w8a16"}
+        quant, compile_config = resolve_quant_compile_config(**target)
+        if not via_cli:
+            with (
+                patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+                patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+            ):
+                generated = generate_onnx_build_config(onnx_file, override=override, **target)
+            return generated.to_dict(), quant, compile_config
+
+        override_file = tmp_path / "override.json"
+        override_file.write_text(json.dumps(override), encoding="utf-8")
+        output_file = tmp_path / "result.json"
+        args = ["-m", str(onnx_file), "-c", str(override_file), "-o", str(output_file), "--compile"]
+        for key, value in target.items():
+            args.extend([f"--{key}", value])
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=compiled),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=quantized),
+        ):
+            result = CliRunner().invoke(config_command, args)
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(output_file.read_text(encoding="utf-8"))
+        assert data["export"] is None
+        return data, quant, compile_config
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"optim": {"gelu_fusion": True}},
+            {"quant": {"samples": 3}},
+            {"compile": {"embed_context": True}},
+            {"quant": None},
+            {"compile": None},
+        ],
+    )
+    def test_sparse_onnx_override_keeps_explicit_target_settings(self, tmp_path, override) -> None:
+        data, quant, compile_config = self._run_sparse_onnx(tmp_path, override)
+        assert data["optim"] == override.get("optim", {})
+        for stage, resolved in (("quant", quant), ("compile", compile_config)):
+            patch_data = override.get(stage, {})
+            expected = None if patch_data is None else resolved.to_dict() | patch_data
+            assert data[stage] == expected
+
+    @pytest.mark.parametrize("precision", ["w8a16", "int4", "fp16", "fp32"])
+    def test_sparse_onnx_explicit_precision_preserves_other_settings(self, tmp_path, precision):
+        override = {
+            "quant": {
+                "mode": "dynamic",
+                "weight_type": "int16",
+                "activation_type": "uint8",
+                "rtn_bits": 8,
+                "samples": 3,
+            },
+            "compile": {"execution_provider": "openvino", "device": "gpu"},
+        }
+        with patch(
+            "winml.modelkit.config.build._resolve_policy_target",
+            return_value=("npu", "QNNExecutionProvider"),
+        ):
+            data, quant, _ = self._run_sparse_onnx(
+                tmp_path, override, target={"precision": precision}
+            )
+        assert data["quant"] == (quant.to_dict() | {"samples": 3} if quant else None)
+        assert data["compile"]["execution_provider"] == override["compile"]["execution_provider"]
+        assert data["compile"]["device"] == override["compile"]["device"]
+
+    @pytest.mark.parametrize("precision", [None, "auto"])
+    def test_sparse_onnx_policy_distinguishes_omitted_and_auto_precision(self, tmp_path, precision):
+        target = {"device": "npu", "ep": "qnn"}
+        if precision is not None:
+            target["precision"] = precision
+        override = {"quant": {"mode": "fp16", "samples": 3}}
+        data, quant, _ = self._run_sparse_onnx(tmp_path, override, target=target)
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+        ):
+            model = tmp_path / "model.onnx"
+            policy = generate_onnx_build_config(
+                model, override=override, policy_overrides_config=True, **target
+            )
+            direct = generate_onnx_build_config(model, override=override, **target)
+        assert data["quant"] == policy.to_dict()["quant"]
+        assert direct.quant.mode == override["quant"]["mode"]
+        expected = direct.quant if precision is None else quant
+        assert data["quant"] == expected.to_dict() | {"samples": 3}
+
+    @pytest.mark.parametrize("target", [{"ep": "qnn"}, {"device": "npu"}])
+    def test_sparse_onnx_explicit_target_preserves_json_precision(self, tmp_path, target):
+        override = {
+            "quant": {"mode": "fp16", "samples": 3},
+            "compile": {"ep_device": {"ep": "openvino", "device": "gpu"}, "embed_context": True},
+        }
+        with (
+            patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu"]),
+            patch("winml.modelkit.config.precision.default_ep_for_device", return_value="qnn"),
+        ):
+            data, _, resolved = self._run_sparse_onnx(tmp_path, override, target=target)
+        assert data["compile"] == resolved.to_dict() | {"embed_context": True}
+        assert data["quant"]["mode"] == override["quant"]["mode"]
+
+    @pytest.mark.parametrize("compiled", [False, True])
+    def test_sparse_onnx_target_respects_detected_model_stages(self, tmp_path, compiled):
+        override = {
+            "quant": {"samples": 3},
+            "compile": {"embed_context": True},
+            "skip_optimize": False,
+        }
+        data, _, resolved = self._run_sparse_onnx(
+            tmp_path, override, compiled=compiled, quantized=not compiled
+        )
+        assert data["quant"] is None
+        assert data["compile"] == (None if compiled else resolved.to_dict() | override["compile"])
+        if not compiled:
+            assert data["skip_optimize"] is True
+
+    @pytest.mark.parametrize("whole_config", [False, True])
+    @pytest.mark.parametrize("state", ["raw", "quantized", "compiled"])
+    def test_sparse_onnx_typed_sections_honor_target_policy(self, tmp_path, whole_config, state):
+        model = tmp_path / "model.onnx"
+        model.touch()
+        reader = MagicMock(spec=["get_next", "rewind"])
+        saved = WinMLBuildConfig(
+            quant=WinMLQuantizationConfig(mode="fp16", samples=37, calibration_data=reader),
+            compile=WinMLCompileConfig.for_openvino(device="gpu"),
+        )
+        override = saved if whole_config else {"quant": saved.quant, "compile": saved.compile}
+        target = {"device": "npu", "ep": "qnn", "precision": "w8a16"}
+        quant, compiler = resolve_quant_compile_config(**target)
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=state == "compiled"),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=state == "quantized"),
+        ):
+            result = generate_onnx_build_config(
+                model, override=override, policy_overrides_config=True, **target
+            )
+        if state == "raw":
+            assert result.quant.to_dict() == quant.to_dict() | {"samples": saved.quant.samples}
+            assert result.quant.calibration_data is reader
+        else:
+            assert result.quant is None
+        assert result.skip_optimize is (state == "quantized")
+        assert result.compile == (None if state == "compiled" else compiler)
+        assert saved.quant.mode == "fp16"
+        assert saved.compile.ep_config.device == "gpu"
+
+    @pytest.mark.parametrize(
+        "target,saved_ep,saved_device",
+        [({"ep": "qnn"}, "qnn", "gpu"), ({"device": "npu"}, "vitisai", "npu")],
+    )
+    def test_sparse_onnx_keep_compatible_omitted_target(
+        self, tmp_path, target, saved_ep, saved_device
+    ):
+        quant, saved = resolve_quant_compile_config(device=saved_device, ep=saved_ep)
+        with (
+            patch(
+                "winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu", "gpu"]
+            ),
+            patch("winml.modelkit.config.precision.default_ep_for_device", return_value="qnn"),
+        ):
+            data, _, _ = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target=target
+            )
+        assert data["compile"] == saved.to_dict()
+        assert data["quant"] == (quant.to_dict() if quant else None)
+
+    @pytest.mark.parametrize("device,ep", [("cpu", "cpu"), ("gpu", "openvino")])
+    def test_sparse_onnx_tuning_only_without_target(self, tmp_path, device, ep):
+        tuning = {"quant": {"samples": 50}}
+        with patch("winml.modelkit.config.build._resolve_policy_target", return_value=(device, ep)):
+            data, _, _ = self._run_sparse_onnx(tmp_path, tuning, target={})
+        assert data["quant"] == WinMLBuildConfig.from_dict(tuning).quant.to_dict()
+
+    def test_sparse_onnx_saved_device_precedes_host_discovery(self, tmp_path):
+        model = tmp_path / "model.onnx"
+        model.touch()
+        saved = WinMLCompileConfig.for_qnn(device="gpu")
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+            patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["cpu"]),
+        ):
+            result = generate_onnx_build_config(
+                model, ep="qnn", override={"compile": saved}, policy_overrides_config=True
+            )
+        assert result.compile == saved
+
+    def test_sparse_onnx_flat_auto_qnn_preserves_qairt(self, tmp_path):
+        saved = WinMLCompileConfig.for_qnn()
+        saved.ep_config.compiler = "qairt"
+        saved.ep_config.qnn_sdk_root = tmp_path
+        with patch(
+            "winml.modelkit.config.build._resolve_policy_target", return_value=("cpu", "cpu")
+        ):
+            data, _, _ = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target={"precision": "fp16"}
+            )
+        assert data["compile"] == saved.to_dict()
+
+    @pytest.mark.parametrize("target", [{}, {"precision": "auto"}])
+    @pytest.mark.parametrize(
+        "saved", [{"execution_provider": "cuda"}, {"ep_device": {"ep": "cuda", "device": "gpu"}}]
+    )
+    def test_sparse_onnx_saved_target_without_compiler(self, tmp_path, target, saved):
+        quant, compiler = resolve_quant_compile_config(device="gpu", ep="cuda")
+        with patch(
+            "winml.modelkit.config.build._resolve_policy_target", return_value=("npu", "qnn")
+        ):
+            data, initial_quant, initial_compiler = self._run_sparse_onnx(
+                tmp_path, {"compile": saved}, target=target
+            )
+        assert initial_quant is not None and initial_compiler is not None
+        assert data["compile"] is compiler is None
+        assert data["quant"] is quant is None
+
+    @pytest.mark.parametrize("saved_ep", ["openvino", "cuda"])
+    def test_sparse_onnx_explicit_flags_win_over_conflicting_json(self, tmp_path, saved_ep):
+        override = {
+            "quant": {"samples": 3, "activation_type": "uint8"},
+            "compile": {
+                "execution_provider": saved_ep,
+                "device": "gpu",
+                "provider_options": {"device_type": "GPU", "old_option": "value"},
+                "provider_option_file_keys": ["old_option"],
+                "validate": False,
+            },
+        }
+        data, quant, resolved = self._run_sparse_onnx(tmp_path, override)
+        assert data["quant"] == quant.to_dict() | {"samples": 3}
+        assert data["compile"] == resolved.to_dict() | {"validate": False}
+
+    @pytest.mark.parametrize(
+        "target,compiler",
+        [
+            ({"ep": "openvino"}, "qairt"),
+            ({"ep": "openvino"}, "ort_session"),
+            ({"ep": "qnn"}, "qairt"),
+            ({"ep": "qnn", "device": "gpu"}, "qairt"),
+            ({"ep": "qnn", "device": "gpu"}, "ort_session"),
+        ],
+    )
+    def test_sparse_onnx_explicit_ep_keeps_only_compatible_compiler_settings(
+        self, tmp_path, target, compiler
+    ):
+        saved = WinMLCompileConfig.for_qnn(device="npu")
+        saved.ep_config.compiler = compiler
+        saved.ep_config.qnn_sdk_root = tmp_path
+        saved.ep_config.embed_context = True
+        with patch(
+            "winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu", "gpu"]
+        ):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target=target
+            )
+        expected = resolved.to_dict() | {"embed_context": True}
+        same_target = (
+            resolved.ep_config.provider == saved.ep_config.provider
+            and resolved.ep_config.device == saved.ep_config.device
+        )
+        if same_target:
+            expected["qnn_sdk_root"] = str(tmp_path)
+        if same_target or compiler == "ort_session":
+            expected["compiler"] = compiler
+        assert data["compile"] == expected
+
+    def test_sparse_onnx_explicit_device_keeps_compatible_provider_options(self, tmp_path):
+        options = {"device_type": "GPU", "htp_performance_mode": "burst"}
+        data, _, resolved = self._run_sparse_onnx(
+            tmp_path, {"compile": {"provider_options": options}}
+        )
+        assert data["compile"]["provider_options"] == options | resolved.ep_config.provider_options
+
+    def test_sparse_onnx_samples_preserve_internal_quantization(self, tmp_path):
+        with patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["npu"]):
+            data, quant, resolved = self._run_sparse_onnx(
+                tmp_path, {"quant": {"samples": 3}}, target={"ep": "vitisai"}
+            )
+        assert data["compile"] == resolved.to_dict()
+        assert data["quant"] is quant is None
+
+    @pytest.mark.parametrize("saved_device", ["npu", "gpu"])
+    def test_sparse_onnx_device_only_keeps_compatible_saved_provider(self, tmp_path, saved_device):
+        saved = WinMLCompileConfig.for_qnn(device=saved_device).to_dict()
+        target = {"device": "npu"}
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=None):
+            data, _, resolved = self._run_sparse_onnx(tmp_path, {"compile": saved}, target=target)
+        assert resolved is None
+        assert data["compile"] == (saved if saved_device == target["device"] else None)
+
+    @pytest.mark.parametrize(
+        "device,local_ep", [("npu", None), ("cpu", None), ("npu", "QNNExecutionProvider")]
+    )
+    @pytest.mark.parametrize("bound", [False, True])
+    def test_sparse_onnx_saved_auto_device_requires_supported_target(
+        self, tmp_path, device, local_ep, bound
+    ):
+        from winml.modelkit.session import EPDeviceTarget
+
+        saved = WinMLCompileConfig.for_qnn()
+        saved.ep_config.provider_options["htp_performance_mode"] = "burst"
+        if bound:
+            saved.ep_device = EPDeviceTarget(ep="qnn", device="auto")
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=local_ep):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target={"device": device}
+            )
+        assert (resolved is None) == (local_ep is None)
+        if device == "cpu":
+            assert data["compile"] is None
+        else:
+            expected = WinMLCompileConfig.for_qnn(device=device)
+            expected.ep_config.provider_options.update(saved.ep_config.provider_options)
+            if bound:
+                expected.ep_device = EPDeviceTarget(ep="qnn", device=device)
+            assert data["compile"] == expected.to_dict()
+
+    @pytest.mark.parametrize(
+        "precision,quant",
+        [
+            (None, None),
+            (None, {"samples": 3}),
+            (None, {"mode": "fp16", "samples": 3}),
+            ("auto", {"samples": 3}),
+            ("w8a16", {"samples": 3}),
+            ("fp32", {"samples": 3}),
+        ],
+    )
+    def test_sparse_onnx_saved_provider_quantization_matches_explicit_ep(
+        self, tmp_path, precision, quant
+    ):
+        target = {"device": "npu"}
+        if precision is not None:
+            target["precision"] = precision
+        ep = "vitisai"
+        override = {"compile": {"execution_provider": ep, "device": target["device"]}}
+        if quant is not None:
+            override["quant"] = quant
+        control = tmp_path / "explicit"
+        control.mkdir()
+        with patch("winml.modelkit.config.precision.default_ep_for_device", return_value=None):
+            expected, _, _ = self._run_sparse_onnx(control, override, target=target | {"ep": ep})
+            actual, _, _ = self._run_sparse_onnx(tmp_path, override, target=target)
+        assert actual["compile"] == expected["compile"]
+        assert actual["quant"] == expected["quant"]
+
+    @pytest.mark.parametrize(
+        "host,ep,device",
+        [("qnn", "vitisai", "npu"), ("vitisai", "qnn", "npu"), ("qnn", "qnn", "gpu")],
+    )
+    @pytest.mark.parametrize("bound", [False, True])
+    def test_sparse_onnx_auto_precision_follows_saved_target(
+        self, tmp_path, host, ep, device, bound
+    ):
+        from winml.modelkit.session import EPDeviceTarget
+
+        quant, saved = resolve_quant_compile_config(device=device, ep=ep)
+        if bound:
+            saved = WinMLCompileConfig.for_provider(host, device="npu")
+            saved.ep_device = EPDeviceTarget(ep=ep, device=device)
+        override = {"compile": saved.to_dict(), "quant": {"samples": 3}}
+        with patch(
+            "winml.modelkit.config.build._resolve_policy_target", return_value=("npu", host)
+        ):
+            data, _, _ = self._run_sparse_onnx(tmp_path, override, target={"precision": "auto"})
+        assert data["compile"]["execution_provider"] == ep
+        assert data["compile"]["device"] == device
+        assert data["quant"] == (quant.to_dict() | override["quant"] if quant else None)
+
+    @pytest.mark.parametrize(
+        "host,ep",
+        [("qnn", "qnn"), ("openvino", "qnn"), ("dml", "qnn"), ("openvino", "openvino")],
+    )
+    @pytest.mark.parametrize("bound", [False, True])
+    def test_sparse_onnx_saved_auto_device_keeps_detected_gpu(self, tmp_path, bound, host, ep):
+        from winml.modelkit.session import EPDeviceTarget
+
+        saved = WinMLCompileConfig.for_provider(ep, device="auto" if host == ep else None)
+        if bound:
+            saved.ep_device = EPDeviceTarget(ep=ep, device="auto")
+        with (
+            patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=["gpu"]),
+            patch("winml.modelkit.config.build._resolve_policy_target", return_value=("gpu", host)),
+        ):
+            data, quant, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved.to_dict()}, target={"precision": "auto"}
+            )
+        assert data["quant"] is quant is None
+        assert data["compile"]["execution_provider"] == saved.to_dict()["execution_provider"]
+        if host == ep:
+            if bound:
+                resolved.ep_device = EPDeviceTarget(ep=ep, device=resolved.ep_config.device)
+            assert data["compile"] == resolved.to_dict()
+        elif bound:
+            assert data["compile"]["ep_device"] == EPDeviceTarget(ep=ep, device="gpu").to_dict()
+            assert data["compile"]["device"] == data["compile"]["ep_device"]["device"]
+        else:
+            assert data["compile"] == saved.to_dict()
+
+    @pytest.mark.parametrize("device,host", [("gpu", "openvino"), ("cpu", "cpu")])
+    @pytest.mark.parametrize(
+        "precision,quantized", [("auto", False), ("fp16", False), ("auto", True)]
+    )
+    def test_sparse_onnx_resolves_saved_binding_before_compile(
+        self, tmp_path, device, host, precision, quantized
+    ):
+        from winml.modelkit.config import resolve_precision
+        from winml.modelkit.session import EPDeviceTarget
+
+        binding = EPDeviceTarget(ep="qnn", device="auto", source="bundled")
+        saved = WinMLCompileConfig.for_ep_device(binding)
+        saved.ep_config.compiler = "qairt"
+        saved.ep_config.qnn_sdk_root = tmp_path
+        with (
+            patch("winml.modelkit.sysinfo.hardware.get_available_devices", return_value=[device]),
+            patch(
+                "winml.modelkit.config.build._resolve_policy_target", return_value=(device, host)
+            ),
+        ):
+            data, _, _ = self._run_sparse_onnx(
+                tmp_path,
+                {"compile": saved.to_dict()},
+                target={"precision": precision},
+                quantized=quantized,
+            )
+
+        policy = resolve_precision(
+            ep=binding.ep, available_devices=[device] if device == "gpu" else None
+        )
+        quant, expected = resolve_quant_compile_config(
+            ep=binding.ep, device=policy.device, precision=precision
+        )
+        expected.ep_device = EPDeviceTarget(
+            ep=binding.ep, device=policy.device, source=binding.source
+        )
+        if policy.device == "npu":
+            expected.ep_config.compiler = saved.ep_config.compiler
+            expected.ep_config.qnn_sdk_root = saved.ep_config.qnn_sdk_root
+        assert data["compile"] == expected.to_dict()
+        assert data["quant"] == (None if quantized or quant is None else quant.to_dict())
+
+    @pytest.mark.parametrize(
+        "ep", ["OpenVINOExecutionProvider", "QNNExecutionProvider", "DmlExecutionProvider"]
+    )
+    def test_sparse_onnx_detected_gpu_drops_qairt_settings(self, tmp_path, ep):
+        saved = {"compiler": "qairt", "qnn_sdk_root": str(tmp_path)}
+        with patch("winml.modelkit.config.build._resolve_policy_target", return_value=("gpu", ep)):
+            data, _, resolved = self._run_sparse_onnx(
+                tmp_path, {"compile": saved}, target={"precision": "fp16"}
+            )
+        assert data["compile"] == (resolved.to_dict() if resolved else None)
+
+    def test_sparse_onnx_typed_compile_checks_effective_binding(self, tmp_path):
+        from winml.modelkit.session import EPDeviceTarget
+
+        saved = WinMLCompileConfig.for_qnn(device="npu")
+        saved.ep_device = EPDeviceTarget(ep="qnn", device="gpu")
+        expected = saved.to_dict()
+        saved.ep_config.compiler = "qairt"
+        saved.ep_config.qnn_sdk_root = tmp_path
+        data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": saved}, via_cli=False)
+        for key in ("compiler", "qnn_sdk_root", "ep_device"):
+            assert data["compile"][key] == expected[key]
+        target = WinMLCompileConfig.for_ep_device(saved.ep_device)
+        assert data["compile"]["device"] == target.ep_config.device
+        assert data["compile"]["provider_options"] == target.ep_config.provider_options
+
+    def test_sparse_onnx_nested_ep_config_preserves_target(self, tmp_path):
+        options = {"embed_context": True, "compiler": "ort_session"}
+        data, _, resolved = self._run_sparse_onnx(
+            tmp_path, {"compile": {"ep_config": options}}, via_cli=False
+        )
+        assert data["compile"] == merge_config(resolved, {"ep_config": options}).to_dict()
+
+    @pytest.mark.parametrize(
+        "patch_data",
+        [
+            {"provider_options": {"htp_performance_mode": "burst"}},
+            {"execution_provider": "QNNExecutionProvider", "provider_options": {}},
+            {"provider_options": {"device_type": "GPU"}},
+        ],
+    )
+    def test_sparse_onnx_provider_options_merge_by_key(self, tmp_path, patch_data):
+        data, _, resolved = self._run_sparse_onnx(tmp_path, {"compile": patch_data}, via_cli=False)
+        defaults = resolved.ep_config.provider_options
+        assert "device_type" in defaults
+        assert data["compile"]["provider_options"] == defaults | patch_data["provider_options"]
+
+    @pytest.mark.parametrize(
+        "patch_data",
+        [
+            {"execution_provider": "vitisai"},
+            {"execution_provider": "vitisai", "provider_options": {"target": "custom"}},
+            {"device": "gpu", "provider_options": {"setting": "value"}},
+        ],
+    )
+    def test_sparse_onnx_changing_target_drops_old_options(self, tmp_path, patch_data):
+        data, _, old = self._run_sparse_onnx(tmp_path, {"compile": patch_data}, via_cli=False)
+        provider = patch_data.get("execution_provider", old.ep_config.provider)
+        new = WinMLCompileConfig.for_provider(provider, device=patch_data.get("device"))
+        expected = new.ep_config.provider_options | patch_data.get("provider_options", {})
+        assert data["compile"]["provider_options"] == expected
+
+    @pytest.mark.parametrize("initial_ep", ["qnn", "vitisai"])
+    def test_sparse_onnx_keeps_inherited_file_options(self, tmp_path, monkeypatch, initial_ep):
+        image = tmp_path / "voe-4.0-win_amd64" / "xclbins" / "phoenix" / "4x4.xclbin"
+        image.parent.mkdir(parents=True)
+        image.touch()
+        monkeypatch.setenv("RYZEN_AI_INSTALLATION_PATH", str(tmp_path))
+        defaults = WinMLCompileConfig.for_vitisai(device="npu").ep_config
+        assert defaults.provider_option_file_keys
+        saved = {
+            "execution_provider": defaults.provider,
+            "device": defaults.device,
+            "provider_options": {"target": "custom"},
+            "provider_option_file_keys": [],
+        }
+        data, _, _ = self._run_sparse_onnx(
+            tmp_path, {"compile": saved}, target={"device": "npu", "ep": initial_ep}, via_cli=False
+        )
+        options = data["compile"]
+        assert options["provider_options"] == defaults.provider_options | saved["provider_options"]
+        assert options["provider_option_file_keys"] == sorted(defaults.provider_option_file_keys)
+
+    @pytest.mark.parametrize("device", ["auto", "npu"])
+    def test_onnx_runtime_override_keeps_calibration_reader(self, tmp_path, device):
+        model = tmp_path / "model.onnx"
+        model.touch()
+        reader = MagicMock(spec=["get_next", "rewind"])
+        with (
+            patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
+            patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
+        ):
+            generated = generate_onnx_build_config(
+                model, device=device, override={"quant": {"calibration_data": reader}}
+            )
+        assert generated.quant.calibration_data is reader
+        assert "calibration_data" not in generated.to_dict()["quant"]
+
+    @pytest.mark.parametrize("device", ["npu", "gpu"])
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_sparse_onnx_ep_device_controls_inherited_options(self, tmp_path, device, typed):
+        from winml.modelkit.session import EPDeviceTarget
+
+        binding = EPDeviceTarget(ep="qnn", device=device)
+        override = {
+            "compile": {
+                "ep_device": binding if typed else binding.to_dict(),
+                "provider_options": {},
+            }
+        }
+        data, _, _ = self._run_sparse_onnx(tmp_path, override, via_cli=False)
+        expected = WinMLCompileConfig.for_ep_device(binding).ep_config.provider_options
+        assert data["compile"]["provider_options"] == expected
+        assert data["compile"]["device"] == device
+        assert data["compile"]["ep_device"] == binding.to_dict()
+
+    @pytest.mark.parametrize("device", [None, "gpu"])
+    def test_sparse_onnx_provider_change_resets_implicit_device(self, tmp_path, device):
+        patch_data = {"execution_provider": "nv_tensorrt_rtx"}
+        if device is not None:
+            patch_data["device"] = device
+        data, _, _ = self._run_sparse_onnx(tmp_path, {"compile": patch_data}, via_cli=False)
+        assert data["compile"]["device"] == (device or "auto")
+        assert data["compile"]["provider_options"] == {}
+
     def test_config_onnx_suffix_not_exists_uses_hf(
         self,
         tmp_path,
@@ -3977,7 +4551,7 @@ class TestGenerateBuildConfigOnnxPath:
             patch("winml.modelkit.onnx.is_compiled_onnx", return_value=True),
             patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
             patch(
-                "winml.modelkit.config.build.resolve_quant_compile_config",
+                "winml.modelkit.config.build._resolve_quant_compile_config",
             ) as mock_resolve,
         ):
             generate_onnx_build_config(str(onnx_file), device="npu")
