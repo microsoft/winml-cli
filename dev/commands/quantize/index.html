@@ -3066,11 +3066,18 @@ quantization-aware execution provider.</p>
 <td>HuggingFace model ID (e.g., <code>microsoft/resnet-50</code>) used to load the matching preprocessor/tokenizer for calibration. Only used when <code>--task</code> is provided.</td>
 </tr>
 <tr>
+<td><code>--config</code></td>
+<td><code>-c</code></td>
+<td>path</td>
+<td>—</td>
+<td>Read defaults from the <code>quant</code> section of a build configuration JSON file.</td>
+</tr>
+<tr>
 <td><code>--precision</code></td>
 <td><code>-p</code></td>
 <td>string</td>
-<td><code>None</code></td>
-<td>Precision shorthand: <code>int8</code>, <code>int16</code>, or mixed-precision like <code>w8a16</code>. Overridden by explicit <code>--weight-type</code> / <code>--activation-type</code>.</td>
+<td>—</td>
+<td>A single static preset such as <code>int8</code>, <code>int16</code>, or <code>w8a16</code> overrides both saved types. <code>int8</code> selects <code>uint8</code> for both weights and activations.</td>
 </tr>
 <tr>
 <td><code>--samples</code></td>
@@ -3091,14 +3098,14 @@ quantization-aware execution provider.</p>
 <td></td>
 <td>choice</td>
 <td>—</td>
-<td>Per-tensor type for weights: <code>uint8</code>, <code>int8</code>, <code>uint16</code>, or <code>int16</code>. Overrides <code>--precision</code>. When unset, defaults to <code>uint8</code> (or the type implied by <code>--precision</code>).</td>
+<td>Set the weight type to <code>uint8</code>, <code>int8</code>, <code>uint16</code>, or <code>int16</code>. Overrides the preset and saved weight type.</td>
 </tr>
 <tr>
 <td><code>--activation-type</code></td>
 <td></td>
 <td>choice</td>
 <td>—</td>
-<td>Per-tensor type for activations: <code>uint8</code>, <code>int8</code>, <code>uint16</code>, or <code>int16</code>. Overrides <code>--precision</code>. When unset, defaults to <code>uint8</code> (or the type implied by <code>--precision</code>).</td>
+<td>Set the activation type to <code>uint8</code>, <code>int8</code>, <code>uint16</code>, or <code>int16</code>. Overrides the preset and saved activation type.</td>
 </tr>
 <tr>
 <td><code>--per-channel/--no-per-channel</code></td>
@@ -3129,10 +3136,12 @@ ONNX Runtime quantization API. Calibration passes collect activation range
 statistics, which are used to compute scale and zero-point values baked into
 <code>QuantizeLinear</code> / <code>DequantizeLinear</code> node pairs around each eligible operator.
 The <code>--method</code> flag controls range estimation: <code>minmax</code> uses global observed
-extremes, <code>entropy</code> minimizes KL-divergence, and <code>percentile</code> clips outliers.
-Precision can be set at a coarse level with <code>--precision</code> or tuned per tensor
-type with <code>--weight-type</code> and <code>--activation-type</code>; explicit type flags always
-override <code>--precision</code>.</p>
+extremes, <code>entropy</code> minimizes KL-divergence, and <code>percentile</code> clips outliers.</p>
+<p>For a single static QDQ pass, <code>-p int8</code> selects unsigned 8-bit weights and
+activations even if the build configuration specifies signed <code>int8</code> for both.
+Each explicit type flag overrides only its own type. To keep the types saved in
+<code>--config</code>, omit <code>--precision</code> or use <code>-p auto</code>. Each unspecified type then
+defaults to <code>uint8</code>.</p>
 <p>Calibration data is selected from <code>--task</code> and <code>--model-id</code>. For a supported
 task, a built-in default calibration dataset is loaded and preprocessed through
 the model's own tokenizer or image processor, so the calibration tensors match
@@ -3163,8 +3172,11 @@ the model task is supported.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="c1"># Task-aware calibration: real samples preprocessed through the model's own image processor</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>winml<span class="w"> </span>quantize<span class="w"> </span>-m<span class="w"> </span>resnet50.onnx<span class="w"> </span>--task<span class="w"> </span>image-classification<span class="w"> </span>--model-id<span class="w"> </span>microsoft/resnet-50<span class="w"> </span>--samples<span class="w"> </span><span class="m">128</span>
 </span></code></pre></div>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># int8 precision shorthand (equivalent to --weight-type int8 --activation-type int8)</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># Use the unsigned preset for both weights and activations</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>winml<span class="w"> </span>quantize<span class="w"> </span>-m<span class="w"> </span>resnet50.onnx<span class="w"> </span>-p<span class="w"> </span>int8
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="c1"># Request signed int8 weights and activations explicitly</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>winml<span class="w"> </span>quantize<span class="w"> </span>-m<span class="w"> </span>resnet50.onnx<span class="w"> </span>--weight-type<span class="w"> </span>int8<span class="w"> </span>--activation-type<span class="w"> </span>int8
 </span></code></pre></div>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Mixed-precision: int8 weights, uint16 activations with entropy calibration</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>winml<span class="w"> </span>quantize<span class="w"> </span>-m<span class="w"> </span>bert-base-uncased.onnx<span class="w"> </span>--weight-type<span class="w"> </span>int8<span class="w"> </span>--activation-type<span class="w"> </span>uint16<span class="w"> </span>--method<span class="w"> </span>entropy<span class="w"> </span>--samples<span class="w"> </span><span class="m">64</span>
@@ -3178,7 +3190,7 @@ the model task is supported.</p>
 <h2 id="common-pitfalls">Common pitfalls<a class="headerlink" href="#common-pitfalls" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Calibration uses synthetic random data by default.</strong> Without <code>--task</code> and <code>--model-id</code>, scales and zero-points are computed from random tensors synthesized from the ONNX input specification — the model never sees realistic activations, so accuracy after quantization can degrade noticeably. Always pass <code>--task</code> and <code>--model-id</code> for supported tasks (e.g., <code>--task image-classification --model-id microsoft/resnet-50</code>) so calibration runs on real samples preprocessed through the model's own tokenizer or image processor.</li>
-<li><strong><code>--weight-type</code> / <code>--activation-type</code> silently override <code>--precision</code>.</strong> If you pass both, the explicit type flags win. Omit <code>--precision</code> when setting types explicitly to avoid confusion.</li>
+<li><strong>A single type flag changes only one side.</strong> For example, <code>-p int8 --weight-type int8</code> selects signed <code>int8</code> weights and unsigned <code>uint8</code> activations. Add <code>--activation-type int8</code> for signed activations as well.</li>
 <li><strong>Low sample counts can hurt accuracy.</strong> The default of 10 samples is sufficient for quick testing, but production models typically need 64–256 representative samples for good calibration.</li>
 <li><strong><code>--per-channel</code> increases model size.</strong> Per-channel quantization stores a separate scale and zero-point per output channel; this can noticeably inflate the model file size compared to per-tensor mode.</li>
 <li><strong>Output defaults to <code>{stem}_qdq.onnx</code> in the same directory as input.</strong> Always pass <code>-o</code> when writing to a specific location to avoid accidentally overwriting or cluttering the source directory.</li>
