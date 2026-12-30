@@ -31,7 +31,7 @@ dependencies = [
   # (Also avoids the Windows 24.0.0 crash 0xC0000005 when pyarrow's C extension
   # loads after the WinML/ORT EP DLLs — see _preload_bundled_onnxruntime_dll in
   # winml.modelkit.__init__.)
-  "pyarrow==23.0.1",
+  "pyarrow==26.0.1",
   "diffusers>=0.36",
   "evaluate>=0.4.6",
   "fastapi>=0.135.3",
