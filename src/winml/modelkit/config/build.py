@@ -916,14 +916,27 @@ def merge_export_overrides(
     export_overrides = dict(export_overrides)
     input_spec_patches = export_overrides.pop("input_tensors", None)
 
-    merged = merge_config(config, {"export": export_overrides}) if export_overrides else config
-
     if input_spec_patches is not None:
-        base_tensors = merged.export.input_tensors if merged.export is not None else None
-        patched = _patch_input_tensors(base_tensors, input_spec_patches)
-        merged = merge_config(merged, {"export": {"input_tensors": patched}})
+        base_tensors = config.export.input_tensors if config.export is not None else None
+        export_overrides["input_tensors"] = _patch_input_tensors(base_tensors, input_spec_patches)
+        if config.export is not None and config.export.dynamic_axes:
+            # Saved configs include inferred axes alongside explicit ones. Remove
+            # symbols from the old shapes before deriving axes from the new ones.
+            axes = copy.deepcopy(config.export.dynamic_axes)
+            for spec in base_tensors or []:
+                if not spec.name or spec.name not in axes:
+                    continue
+                for index, dim in enumerate(spec.shape or ()):
+                    if isinstance(dim, str) and axes[spec.name].get(index) == dim:
+                        del axes[spec.name][index]
+                if not axes[spec.name]:
+                    del axes[spec.name]
+            # Apply patched shapes and explicit axis overrides in the same merge.
+            # Otherwise an old explicit axis can reject its replacement prematurely.
+            export = replace(config.export, input_tensors=None, dynamic_axes=axes or None)
+            config = replace(config, export=export)
 
-    return merged
+    return merge_config(config, {"export": export_overrides}) if export_overrides else config
 
 
 def _compile_override_fields(override: WinMLCompileConfig | dict[str, Any]) -> dict[str, Any]:
