@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from winml.modelkit.cache.model import (
-    _parse_artifact_filename,
+from winml.modelkit.cache import (
+    get_artifact_path,
+    get_cache_key,
     get_model_dir,
     list_cached_models,
     model_id_to_slug,
 )
+from winml.modelkit.cache.model import _parse_artifact_filename
 
 
 # =============================================================================
@@ -102,6 +104,22 @@ class TestParseArtifactFilename:
 class TestListCachedModels:
     """Test directory scanning for cached models."""
 
+    def test_build_controls_preserve_task_and_config_hash(self, tmp_path: Path) -> None:
+        from winml.modelkit.config import WinMLBuildConfig
+
+        directory = get_model_dir("test/model", cache_dir=tmp_path)
+        directory.mkdir(parents=True)
+        task = "feat_ext"
+        digest = WinMLBuildConfig().generate_cache_key()
+        key = get_cache_key(task, digest, {"skip_optimize": True})
+        artifact = get_artifact_path(directory, key, "model")
+        artifact.touch()
+
+        (entry,) = list_cached_models(tmp_path)
+        assert entry["task_abbrev"] == task
+        assert entry["config_hash"] == digest
+        assert entry["path"] == str(artifact)
+
     def test_empty_cache(self, tmp_path: Path) -> None:
         result = list_cached_models(cache_dir=tmp_path)
         assert result == []
@@ -137,6 +155,8 @@ class TestListCachedModels:
         (model_dir / "model.onnx").write_text("bare")
         (model_dir / "random_file.onnx").write_text("random")
         (model_dir / "readme.txt").write_text("not onnx")
+        (model_dir / "imgcls_a1b2c3d4e5f67890_export.onnx").mkdir()
+        (model_dir / "imgclsXa1b2c3d4e5f67890_model.onnx").touch()
 
         result = list_cached_models(cache_dir=tmp_path)
         assert len(result) == 1
