@@ -2519,6 +2519,179 @@ class TestBuildPipelineStageControls:
         assert other.read_bytes() == original
         assert previous.read_bytes() == (tmp_path / "input.onnx").read_bytes()
 
+    @pytest.mark.parametrize(("warm", "convert"), [(False, False), (True, False), (True, True)])
+    def test_onnx_cache_rechecks_source_before_staging(
+        self, tmp_path, monkeypatch, payloads, warm, convert
+    ):
+        from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.export.cgc import CGCExporter
+
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
+        config = tmp_path / "config.json"
+        options = self._config("onnx", "fp16")
+        if convert:
+            options["convert"] = {"target": "cgir"}
+        config.write_text(json.dumps(options), encoding="utf-8")
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+
+        args = ["-c", str(config), "--use-cache", "--ep", "cpu", "-m", str(source)]
+        if warm:
+            with patch.object(CGCExporter, "export_onnx") as exporter:
+                initial = _invoke(args)
+            assert initial.exit_code == 0, initial.output
+            assert exporter.called == convert
+            payloads["compile"].reset_mock()
+        before = {p: p.read_bytes() for p in cache.rglob("*_model.onnx")}
+        assert bool(before) == warm
+
+        def switch_source(**kwargs):
+            self._write_model(source, "qdq")
+            _run_single_build(**kwargs)
+
+        with (
+            patch.object(CGCExporter, "export_onnx") as exporter,
+            patch("winml.modelkit.commands.build._run_single_build", side_effect=switch_source),
+        ):
+            result = _invoke(args)
+        exporter.assert_not_called()
+        assert result.exit_code != 0
+        assert "Source changed after configuration" in result.output
+        assert {p: p.read_bytes() for p in cache.rglob("*_model.onnx")} == before
+        payloads["compile"].assert_not_called()
+
+    def test_onnx_cache_rejects_source_change_during_policy(self, tmp_path, monkeypatch, payloads):
+        from winml.modelkit.onnx import is_quantized_onnx
+        from winml.modelkit.utils.manifest import _active_lock
+
+        monkeypatch.setenv("WINML_CACHE_DIR", str(tmp_path / "cache"))
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps(self._config("onnx", "fp16")), encoding="utf-8")
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+
+        def switch_after_check(path):
+            assert _active_lock.publishing is False
+            result = is_quantized_onnx(path)
+            self._write_model(source, "qdq")
+            return result
+
+        with patch("winml.modelkit.onnx.is_quantized_onnx", side_effect=switch_after_check):
+            result = _invoke(
+                [
+                    "-c",
+                    str(config),
+                    "--use-cache",
+                    "--ep",
+                    "cpu",
+                    "-m",
+                    str(source),
+                    "--precision",
+                    "fp16",
+                ]
+            )
+        assert "Source changed after configuration" in result.output
+        payloads["compile"].assert_not_called()
+
+    def test_onnx_cache_uses_weights_beside_graph_link(self, tmp_path, monkeypatch, payloads):
+        import numpy as np
+        import onnx
+
+        from winml.modelkit.cache import get_model_dir
+        from winml.modelkit.onnx import get_onnx_model_hash
+
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps(self._config("onnx", "fp16")), encoding="utf-8")
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        model = onnx.load(source)
+        values = np.arange(16, dtype=np.float32)
+        model.graph.initializer.append(onnx.numpy_helper.from_array(values, name="weights"))
+        onnx.save_model(
+            model, source, save_as_external_data=True, location="weights.bin", size_threshold=0
+        )
+        alias = tmp_path / "other" / source.name
+        alias.parent.mkdir()
+        alias.symlink_to(source)
+        values[::-1].tofile(alias.parent / "weights.bin")
+
+        args = ["-c", str(config), "--use-cache", "--ep", "cpu", "--no-optimize", "--no-quant"]
+        for path in (source, alias):
+            result = _invoke([*args, "-m", str(path)])
+            assert result.exit_code == 0, result.output
+            directory = get_model_dir(
+                f"onnx-{get_onnx_model_hash(path, strict=True)}", cache_dir=cache
+            )
+            (artifact,) = directory.glob("*_model.onnx")
+            assert onnx.load(artifact) == onnx.load(path)
+        assert payloads["compile"].call_count == 2
+        assert get_onnx_model_hash(source, strict=True) != get_onnx_model_hash(alias, strict=True)
+
+    @pytest.mark.parametrize("absolute", [False, True])
+    def test_onnx_cache_separates_controls_and_tasks(
+        self, tmp_path, payloads, monkeypatch, absolute
+    ):
+        from winml.modelkit.cache import get_model_dir
+        from winml.modelkit.inference.engine import _find_build_artifacts
+        from winml.modelkit.onnx import get_onnx_model_hash
+
+        monkeypatch.chdir(tmp_path)
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        config = tmp_path / "config.json"
+        options = self._config("onnx", "fp16")
+        config.write_text(json.dumps(options), encoding="utf-8")
+        model = str(source) if absolute else source.name
+        args = [
+            "-c",
+            str(config),
+            "-m",
+            model,
+            "--use-cache",
+            "--ep",
+            "cpu",
+            "--export-type",
+            "generic",
+        ]
+
+        for flags in (
+            ["--allow-unsupported-nodes"],
+            [],
+            ["--no-optimize"],
+            [],
+            ["--no-optimize", "--rebuild"],
+        ):
+            result = _invoke([*args, *flags])
+            assert result.exit_code == 0, result.output
+
+        assert payloads["quantize"].call_count == 4
+        directory = get_model_dir(
+            f"onnx-{get_onnx_model_hash(source, strict=True)}", cache_dir=cache
+        )
+        outputs = list(directory.glob("*_model.onnx"))
+        assert len(outputs) == 3
+        assert _find_build_artifacts(directory)[0] in outputs
+        for path in outputs:
+            prefix = path.name.removesuffix("model.onnx")
+            assert (path.parent / f"{prefix}winml_build_config.json").is_file()
+            assert (path.parent / f"{prefix}compiled.onnx").is_file()
+
+        first_task = options["loader"]["task"]
+        second_task = "text-classification"
+        options["loader"]["task"] = options["quant"]["task"] = second_task
+        config.write_text(json.dumps(options), encoding="utf-8")
+        result = _invoke(args)
+        assert result.exit_code == 0, result.output
+        assert _find_build_artifacts(directory, task=first_task)[0] in outputs
+        assert _find_build_artifacts(directory, task=second_task)[0] not in outputs
+        with pytest.raises(FileNotFoundError, match="Multiple task variants"):
+            _find_build_artifacts(directory)
+
     @pytest.mark.parametrize("graph_kind", ["qdq", "qoperator"])
     @pytest.mark.parametrize("quant_mode", ["fp16", "static"])
     @pytest.mark.parametrize(

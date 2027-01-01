@@ -920,7 +920,9 @@ class TestFromOnnxCacheDirAndKey:
         from winml.modelkit.cache import get_cache_key
 
         call_kwargs = mock_build.call_args.kwargs
-        assert call_kwargs["cache_key"] == get_cache_key("onnx", "feedfacefeedface")
+        assert call_kwargs["cache_key"] == get_cache_key(
+            "onnx", "feedfacefeedface", {"onnx_analysis": (True, "cpu", "cpu", False)}
+        )
 
     def test_build_controls_change_cache_key(self, fake_onnx: Path, tmp_path: Path):
         """Artifact-changing build controls must produce distinct shared-helper keys."""
@@ -965,12 +967,12 @@ class TestFromOnnxCacheDirAndKey:
         assert skip_opt_key == get_cache_key(
             task_abbrev,
             config_hash,
-            {"skip_optimize": True},
+            {"skip_optimize": True, "onnx_analysis": (True, "cpu", "cpu", False)},
         )
         assert no_analyze_key == get_cache_key(
             task_abbrev,
             config_hash,
-            {"hack_max_optim_iterations": 0},
+            {"hack_max_optim_iterations": 0, "onnx_analysis": (True, "cpu", "cpu", False)},
         )
         assert skip_opt_key != no_analyze_key
 

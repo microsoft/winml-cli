@@ -321,15 +321,20 @@ class WinMLAutoModel:
         from ..build import build_onnx_model
 
         cache_task = resolved_task or "onnx"
+        controls = _get_cache_build_controls(
+            skip_optimize=bool(kwargs.get("skip_optimize", False)),
+            hack_max_optim_iterations=cast("int | None", kwargs.get("hack_max_optim_iterations")),
+        )
+        controls["onnx_analysis"] = (
+            bool(config.auto),
+            _resolved_ep_short_name(ep_device).lower(),
+            ep_device.device.device_type.lower(),
+            bool(kwargs.get("allow_unsupported_nodes", False)),
+        )
         cache_key = get_cache_key(
             get_task_abbrev(cache_task),
             config.generate_cache_key(),
-            _get_cache_build_controls(
-                skip_optimize=bool(kwargs.get("skip_optimize", False)),
-                hack_max_optim_iterations=cast(
-                    "int | None", kwargs.get("hack_max_optim_iterations")
-                ),
-            ),
+            controls,
         )
         result = build_onnx_model(
             onnx_path=onnx_path,

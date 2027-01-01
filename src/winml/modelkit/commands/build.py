@@ -1050,6 +1050,47 @@ def build(
             runtime_ep_value = cast("EPNameOrAlias", resolved_target.ep)
             logger.info("Auto-resolved device=%s, EP=%s", runtime_device, runtime_ep_value)
 
+        model_is_onnx = model_input is not None and model_input.kind is ModelInputKind.ONNX_FILE
+        patch_device = cli_utils.is_cli_provided(ctx, "device") or cli_utils.is_cli_provided(
+            ctx, "precision"
+        )
+        source_hash = None
+        onnx_config = None
+        is_pre_quantized_onnx_input = False
+        # Read graph-dependent policy and cache identity from one generation.
+        # The workspace rechecks that identity before reuse or staging.
+        if model_is_onnx and model and (patch_device or config_file is None):
+            from ..onnx import get_onnx_model_hash, is_quantized_onnx
+            from ..utils.manifest import _artifact_lock
+
+            source = Path(model)
+            with _artifact_lock(source.parent, graph=source):
+                if use_cache:
+                    source_hash = get_onnx_model_hash(source, strict=True)
+                if patch_device:
+                    is_pre_quantized_onnx_input = is_quantized_onnx(source)
+                if config_file is None:
+                    from ..config import generate_build_config
+
+                    if export_overrides:
+                        raise click.UsageError(
+                            "--input-specs, --export-config, and --dynamic-axes are only "
+                            "supported when exporting HuggingFace model inputs, not "
+                            "pre-exported ONNX files."
+                        )
+                    if shape_overrides:
+                        raise click.UsageError(
+                            "--shape-config is only supported when exporting HuggingFace "
+                            "model inputs, not pre-exported ONNX files."
+                        )
+                    onnx_config = generate_build_config(
+                        onnx_path=model,
+                        device=runtime_device,
+                        precision=precision,
+                        ep=runtime_ep_value,
+                        backend=backend,
+                    )
+
         # Load or auto-generate config
         if config_file is not None:
             config_or_configs = _load_config(
@@ -1087,33 +1128,11 @@ def build(
         else:
             if not model:
                 raise click.UsageError("-m/--model is required when -c is not provided.")
-            from ..config import generate_build_config
-
-            # When ``model`` resolves to an .onnx file (either a local path or
-            # a Hub-hosted ONNX ref that was just downloaded by
-            # ``normalize_model_arg``), route to the ONNX config generator instead
-            # of treating the path as a HuggingFace repo id (which would try to
-            # load the .onnx file as a JSON config and crash).
-            if model_input is not None and model_input.kind is ModelInputKind.ONNX_FILE:
-                if export_overrides:
-                    raise click.UsageError(
-                        "--input-specs, --export-config, and --dynamic-axes are only "
-                        "supported when exporting HuggingFace model inputs, not "
-                        "pre-exported ONNX files."
-                    )
-                if shape_overrides:
-                    raise click.UsageError(
-                        "--shape-config is only supported when exporting HuggingFace "
-                        "model inputs, not pre-exported ONNX files."
-                    )
-                config_or_configs = generate_build_config(
-                    onnx_path=model,
-                    device=runtime_device,
-                    precision=precision,
-                    ep=runtime_ep_value,
-                    backend=backend,
-                )
+            if onnx_config is not None:
+                config_or_configs = onnx_config
             else:
+                from ..config import generate_build_config
+
                 config_or_configs = generate_build_config(
                     model,
                     trust_remote_code=trust_remote_code,
@@ -1136,16 +1155,8 @@ def build(
 
         # If --device or --precision was explicitly provided, patch quant/compile
         # to honor the requested policy. fp16/fp32 clear quant; npu/int8 etc set it.
-        if cli_utils.is_cli_provided(ctx, "device") or cli_utils.is_cli_provided(ctx, "precision"):
+        if patch_device:
             from ..compiler.configs import WinMLCompileConfig
-            from ..onnx import is_quantized_onnx
-
-            is_pre_quantized_onnx_input = (
-                model_input is not None
-                and model_input.kind is ModelInputKind.ONNX_FILE
-                and model is not None
-                and is_quantized_onnx(Path(model))
-            )
 
             def _patch_device(cfg: WinMLBuildConfig) -> None:
                 from ..config import resolve_quant_compile_config
@@ -1204,8 +1215,6 @@ def build(
                 _cfg.validate()
         except ValueError as e:
             raise click.UsageError(f"Config validation failed: {e}") from e
-
-        model_is_onnx = model_input is not None and model_input.kind is ModelInputKind.ONNX_FILE
 
         preloaded_hf_config = _validate_loader_tasks_for_model(
             model_id=model,
@@ -1348,19 +1357,39 @@ def build(
                 from ..loader import get_task_abbrev
 
                 task = config.loader.task if config.loader else None
-                resolved_dir = get_model_dir(
-                    model or "random-init",
-                    cache_dir=get_cache_dir(),
-                )
                 if not task:
                     raise click.UsageError(
                         "--use-cache requires loader.task in config. "
                         "The cache key is prefixed by the task abbreviation."
                     )
+                cache_id = model or "random-init"
+                if model_is_onnx and model and source_hash is None:
+                    # With a complete config there was no earlier graph-dependent
+                    # policy to pin. Validate the requested task before reading it.
+                    from ..onnx import get_onnx_model_hash
+                    from ..utils.manifest import _artifact_lock
+
+                    source = Path(model)
+                    with _artifact_lock(source.parent, graph=source):
+                        source_hash = get_onnx_model_hash(source, strict=True)
+                if source_hash is not None:
+                    cache_id = f"onnx-{source_hash}"
+                resolved_dir = get_model_dir(cache_id, cache_dir=get_cache_dir())
+                controls = extra_kwargs
+                if model_is_onnx:
+                    controls = {
+                        **extra_kwargs,
+                        "onnx_analysis": (
+                            bool(config.auto),
+                            str(runtime_ep_value).lower(),
+                            str(runtime_device or "").lower(),
+                            bool(allow_unsupported_nodes),
+                        ),
+                    }
                 cache_key = get_cache_key(
                     get_task_abbrev(task),
                     config.generate_cache_key(),
-                    extra_kwargs,
+                    controls,
                 )
             else:
                 # Guarded earlier (line ~381: `if not output_dir and not use_cache`).
@@ -1527,6 +1556,10 @@ def build(
                     _warn_partial_composite_build(completed, resolved_dir)
                     raise
             else:
+                if source_hash is not None:
+                    # Verify the identity inside the snapshot lock without making
+                    # it a second input to the build-options cache key.
+                    extra_kwargs["_expected_source_hash"] = source_hash
                 _run_single_build(
                     config=config,
                     config_file=config_file,
@@ -1640,7 +1673,7 @@ def _run_single_build(
     start_time = time.monotonic()
 
     try:
-        prefix = f"{cache_key}_" if cache_key and not _is_onnx else ""
+        prefix = f"{cache_key}_" if cache_key else ""
         final_path = resolved_dir / f"{prefix}model.onnx"
         converter = None
         if config.convert is not None:
@@ -1655,9 +1688,13 @@ def _run_single_build(
         from ..build.common import _build_workspace
 
         source_path = Path(model_id) if _is_onnx and model_id else None
-        stage_prefix = f"{source_path.stem}_" if source_path else prefix
+        stage_prefix = f"{source_path.stem}_" if source_path and not cache_key else prefix
         conversion_path = final_path.with_suffix(".mlir")
         metadata: tuple[Path, ...] = (resolved_dir / f"{prefix}winml_build_config.json",)
+        if source_path is not None and cache_key:
+            from ..utils import MANIFEST_FILENAME
+
+            metadata += (resolved_dir / f"{prefix}{MANIFEST_FILENAME}",)
         if converter:
             metadata += converter.output_artifacts(conversion_path)
         with _build_workspace(
@@ -1670,6 +1707,7 @@ def _run_single_build(
             metadata=metadata,
             skip_optimize=extra_kwargs.get("skip_optimize", False) or config.skip_optimize,
             max_iterations=extra_kwargs.get("hack_max_optim_iterations", 3),
+            expected_source_hash=extra_kwargs.get("_expected_source_hash"),
         ) as work:
             publish_dir = resolved_dir if work != resolved_dir else None
             if work == resolved_dir:
@@ -1696,6 +1734,7 @@ def _run_single_build(
                         work.parent / "input" / source_path.name if publish_dir else source_path
                     ),
                     output_dir=work,
+                    cache_key=cache_key,
                     rebuild=rebuild,
                     publish_dir=publish_dir,
                     ep=ep,
@@ -2342,6 +2381,7 @@ def _build_onnx_pipeline(
     ep: EPNameOrAlias | None,
     device: str | None,
     extra_kwargs: dict[str, Any],
+    cache_key: str | None = None,
     publish_dir: Path | None = None,
 ) -> list[tuple[str, float | None]] | None:
     """ONNX build pipeline with cascading StageLive per stage.
@@ -2351,6 +2391,7 @@ def _build_onnx_pipeline(
     """
     from ..build.common import ensure_pre_quantized_stamped
     from ..onnx import copy_onnx_model, is_quantized_onnx
+    from ..utils import MANIFEST_FILENAME, WinMLManifest
 
     max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
     allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
@@ -2366,13 +2407,15 @@ def _build_onnx_pipeline(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    stem = onnx_path.stem
+    stem = cache_key or onnx_path.stem
+    prefix = f"{cache_key}_" if cache_key else ""
     optimized_path = output_dir / f"{stem}_optimized.onnx"
     quantized_path = output_dir / f"{stem}_quantized.onnx"
     compiled_path = output_dir / f"{stem}_compiled.onnx"
-    final_path = output_dir / "model.onnx"
-    config_path = output_dir / "winml_build_config.json"
-    analyze_result_path = output_dir / "analyze_result.json"
+    final_path = output_dir / f"{prefix}model.onnx"
+    config_path = output_dir / f"{prefix}winml_build_config.json"
+    analyze_result_path = output_dir / f"{prefix}analyze_result.json"
+    manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}" if cache_key else None
 
     # Reuse check
     if final_path.exists() and not rebuild:
@@ -2381,9 +2424,9 @@ def _build_onnx_pipeline(
 
     stage_timings: list[tuple[str, float | None]] = []
 
-    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
+    # A raw model.onnx in a shared cache shadows the keyed build during lookup.
     current_path = onnx_path
-    if not rebuild and publish_dir is None:
+    if not cache_key and not rebuild and publish_dir is None:
         current_path = output_dir / onnx_path.name
         if current_path.resolve() != onnx_path.resolve():
             copy_onnx_model(onnx_path, current_path)
@@ -2436,5 +2479,14 @@ def _build_onnx_pipeline(
     # ── Finalize ─────────────────────────────────────────────────
     if current_path != final_path:
         copy_onnx_model(current_path, final_path)
+
+    # Directory lookups use the manifest to distinguish tasks for the same input graph.
+    if manifest_path is not None:
+        WinMLManifest(
+            source="onnx",
+            task=config.loader.task,
+            cache_key=cache_key,
+            final_artifact=final_path.name,
+        ).save(manifest_path)
 
     return stage_timings
