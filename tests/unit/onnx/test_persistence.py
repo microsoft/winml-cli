@@ -1694,6 +1694,14 @@ def _permissions(target: Path, *options: str) -> bytes | tuple[int, int, int]:
     return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
 
 
+def _restrict_test_file(target: Path) -> None:
+    # Some Windows runners already create private test directories without
+    # inherited entries. Add an explicit deny for anonymous access to make
+    # the two test policies distinct without granting anyone access.
+    _permissions(target, "/inheritance:d")
+    _permissions(target, "/deny", "*S-1-5-7:(R)")
+
+
 def test_external_write_rejects_incompatible_weight_permissions(tmp_path):
     import os
 
@@ -1707,7 +1715,7 @@ def test_external_write_rejects_incompatible_weight_permissions(tmp_path):
     )
     first, second = (tmp_path / name for name in get_external_data_files(path))
     if os.name == "nt":
-        _permissions(first, "/inheritance:d")
+        _restrict_test_file(first)
     else:
         first.chmod(0o600)
         second.chmod(0o644)
@@ -1730,7 +1738,7 @@ def test_new_sidecar_inherits_active_generation_permissions(tmp_path, explicit):
     assert active != stale
 
     if os.name == "nt":
-        _permissions(active, "/inheritance:d")
+        _restrict_test_file(active)
     else:
         stale.chmod(0o644)
         active.chmod(0o600)
@@ -1757,7 +1765,7 @@ def test_graph_publication_preserves_permissions(
     if os.name == "nt":
         # Graph and sidecar need independent access rules.
         if custom:
-            _permissions(sidecar if external else path, "/inheritance:d")
+            _restrict_test_file(sidecar if external else path)
     else:
         reference = tmp_path / "reference"
         reference.touch()
