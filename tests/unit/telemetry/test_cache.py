@@ -97,6 +97,20 @@ def test_drain_skips_malformed_lines(cache):
     assert drained == [good, good]
 
 
+def test_drain_isolates_invalid_bytes_between_valid_entries(cache):
+    first, last = ({"name": f"event-{index}"} for index in range(2))
+    cache.append([first])
+    # Corrupt a valid encoded line. Dropping the invalid byte would replay it twice.
+    encoded = cache._path.read_bytes()
+    with cache._path.open("ab") as stream:
+        stream.write(encoded[:1] + bytes([255]) + encoded[1:])
+    cache.append([last])
+
+    assert cache.drain() == [first, last]
+    assert not cache._path.exists()
+    assert cache.drain() == []
+
+
 def test_clear_deletes_file(cache):
     cache.append([{"a": 1}])
     assert cache._path.exists()
