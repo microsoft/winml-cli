@@ -508,7 +508,6 @@ class TestCliConcurrency:
             loop = asyncio.get_running_loop()
             started = asyncio.Event()
             unblock = Event()
-            failure = RuntimeError("late worker failure")
             response = _successful_cli_response("build")
             response.exit_code = 17
             response.stdout = "private output"
@@ -520,7 +519,7 @@ class TestCliConcurrency:
                     loop.call_soon_threadsafe(started.set)
                     assert unblock.wait(timeout=10)
                     if outcome == "exception":
-                        raise failure
+                        raise RuntimeError("private exception details")
                     return response
                 return _successful_cli_response(command)
 
@@ -528,7 +527,14 @@ class TestCliConcurrency:
             monkeypatch.setattr(cli_api, "_heavy_semaphore", asyncio.BoundedSemaphore(1))
             monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 0.05)
             if termination == "timeout":
-                monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 0.1)
+                wait = asyncio.wait
+
+                async def wait_after_start(futures, *, timeout):
+                    # Expire the first request only after its worker is running.
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    return await wait(futures, timeout=timeout if unblock.is_set() else 0)
+
+                monkeypatch.setattr(asyncio, "wait", wait_after_start)
 
             request = asyncio.create_task(
                 cli_api._run_with_semaphore("build", {"model": "private path"})
@@ -552,15 +558,17 @@ class TestCliConcurrency:
 
             monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 5)
             assert (await cli_api._run_with_semaphore("compile", {})).exit_code == 0
-            if outcome == "exception":
-                records = [r for r in caplog.records if r.exc_info and r.exc_info[1] is failure]
-                assert [r.name for r in records] == [cli_api.__name__]
-            else:
-                (record,) = [r for r in caplog.records if r.name == cli_api.__name__]
-                assert record.levelname == "ERROR"
-                assert "build" in record.getMessage()
+            (record,) = [
+                r
+                for r in caplog.records
+                if r.name in {cli_api.__name__, "asyncio"} and r.levelname == "ERROR"
+            ]
+            assert record.name == cli_api.__name__
+            assert "build" in record.getMessage()
+            assert "private" not in caplog.text
+            assert record.exc_info is None
+            if outcome == "nonzero_exit":
                 assert str(response.exit_code) in record.getMessage()
-                assert "private" not in caplog.text
 
         asyncio.run(exercise())
 
@@ -600,25 +608,45 @@ class TestCliConcurrency:
 
         asyncio.run(exercise())
 
-    def test_timeout_does_not_start_queued_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("termination", ["timeout", "cancel"])
+    def test_abandoned_queued_command_returns_slot(
+        self, termination: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         async def exercise() -> None:
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
             release = Event()
             busy = loop.run_in_executor(None, release.wait, 10)
+            queued = asyncio.Event()
+            wait = asyncio.wait
+
+            async def wait_for_worker(futures, *, timeout):
+                queued.set()
+                return await wait(futures, timeout=timeout)
+
+            monkeypatch.setattr(asyncio, "wait", wait_for_worker)
             invoke = Mock(return_value=_successful_cli_response("build"))
             slot = asyncio.BoundedSemaphore(1)
             monkeypatch.setattr(cli_api, "_invoke", invoke)
             monkeypatch.setattr(cli_api, "_heavy_semaphore", slot)
-            monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 0.05)
             try:
-                with pytest.raises(HTTPException) as error:
-                    await cli_api._run_with_semaphore("build", {})
-                assert error.value.status_code == 504
+                if termination == "timeout":
+                    monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 0)
+                    with pytest.raises(HTTPException) as error:
+                        await cli_api._run_with_semaphore("build", {})
+                    assert error.value.status_code == 504
+                else:
+                    request = asyncio.create_task(cli_api._run_with_semaphore("build", {}))
+                    await asyncio.wait_for(queued.wait(), timeout=5)
+                    request.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                await asyncio.wait_for(slot.acquire(), timeout=2)
             finally:
                 release.set()
                 await busy
-            await asyncio.wait_for(slot.acquire(), timeout=5)
+            await loop.run_in_executor(None, release.wait)
+            assert slot.locked()
             invoke.assert_not_called()
 
         asyncio.run(exercise())

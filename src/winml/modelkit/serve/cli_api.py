@@ -28,7 +28,7 @@ import logging
 import tempfile
 import time
 from pathlib import Path
-from threading import Event
+from threading import Lock
 from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
@@ -319,24 +319,26 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
             detail=f"Server busy. Command '{command}' is waiting for a slot. Try again later.",
         ) from exc
 
-    submission_finished = Event()
-    abandoned = Event()
+    start_lock = Lock()
+    started = False
+    abandoned = False
 
     def invoke_if_requested() -> CliResponse:
-        # The executor can queue work before failing to start a thread.
-        submission_finished.wait()
-        if abandoned.is_set():
-            raise asyncio.CancelledError
+        nonlocal started
+        with start_lock:
+            if abandoned:
+                raise asyncio.CancelledError
+            started = True
         return _invoke(command, args)
 
-    try:
-        worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
-    except BaseException:
-        abandoned.set()
-        sem.release()
-        raise
-    finally:
-        submission_finished.set()
+    # The executor can queue work before failing to start a thread.
+    with start_lock:
+        try:
+            worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
+        except BaseException:
+            abandoned = True
+            sem.release()
+            raise
 
     # Cancelling the request cannot stop a running CliRunner thread. Keep its slot
     # until the executor finishes, even if the client has already gone away.
@@ -349,7 +351,7 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
         if isinstance(error, asyncio.CancelledError):
             return
         if error is not None:
-            logger.error("CLI command '%s' failed after the request ended", command, exc_info=error)
+            logger.error("CLI command '%s' failed after the request ended", command)
         elif exit_code := done.result().exit_code:
             logger.error(
                 "CLI command '%s' failed after the request ended with exit code %d",
@@ -365,7 +367,11 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
                 detail=f"Command '{command}' timed out after {_EXEC_TIMEOUT_SEC}s.",
             )
     except (HTTPException, asyncio.CancelledError):
-        abandoned.set()
+        # Only queued work can relinquish its slot while the executor is busy.
+        with start_lock:
+            if not started:
+                abandoned = True
+                worker.cancel()
         worker.add_done_callback(log_late_failure)
         raise
     return worker.result()
