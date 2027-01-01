@@ -288,7 +288,9 @@ class CGCExporter:
         lexical_parent = Path(os.path.abspath(source_path)).parent  # noqa: PTH100
         data_dirs = {source_path.parent.resolve(), resolved_source.parent, lexical_parent}
         inputs = {resolved_source}
-        inputs.update((base / name).resolve() for base in data_dirs for name in locations)
+        # Keep both spellings when a location crosses a symlink before '..'.
+        candidates = locations | {os.path.normpath(name) for name in locations}
+        inputs.update((base / name).resolve() for base in data_dirs for name in candidates)
         for artifact in self.output_artifacts(output_path):
             if artifact.resolve() in inputs or (
                 artifact.exists()

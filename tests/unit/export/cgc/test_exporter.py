@@ -460,6 +460,43 @@ def test_export_protects_nested_weights_after_parent_traversal(tmp_path, monkeyp
         assert path.read_bytes() == contents
 
 
+def test_export_protects_lexically_normalized_weight_location(tmp_path, monkeypatch):
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=output.name, size_threshold=0
+    )
+    original = output.read_bytes()
+    model = load(source, load_external_data=False)
+    relative = f"link/../{output.name}"
+    for entry in model.graph.initializer[0].external_data:
+        if entry.key == "location":
+            entry.value = relative
+    save_model(model, source)
+
+    inner = tmp_path / "other" / "inner"
+    inner.mkdir(parents=True)
+    if os.name == "nt":
+        # Simulate POSIX symlink traversal for the unnormalized weight path.
+        resolve = Path.resolve
+
+        def resolve_location(path, *args, **kwargs):
+            if path == tmp_path / relative:
+                return inner.parent / output.name
+            return resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_location)
+    else:
+        (tmp_path / "link").symlink_to(inner, target_is_directory=True)
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+    assert output.read_bytes() == original
+
+
 def test_export_ignores_stale_location_on_inline_tensor(tmp_path: Path) -> None:
     source = tmp_path / "source.onnx"
     output = tmp_path / "model.mlir"
