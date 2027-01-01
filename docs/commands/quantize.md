@@ -23,11 +23,12 @@ $ winml quantize [options]
 | `--output` | `-o` | path | `{input}_qdq.onnx` | Output path for the quantized model. |
 | `--task` | | string | — | Task name (e.g., `image-classification`, `text-classification`) used to select a task-appropriate calibration dataset. Pair with `--model-id` so the dataset is preprocessed exactly the way the model expects. Without `--task`, calibration falls back to synthetic random data. |
 | `--model-id` | | string | — | HuggingFace model ID (e.g., `microsoft/resnet-50`) used to load the matching preprocessor/tokenizer for calibration. Only used when `--task` is provided. |
-| `--precision` | `-p` | string | `None` | Precision shorthand: `int8`, `int16`, or mixed-precision like `w8a16`. Overridden by explicit `--weight-type` / `--activation-type`. |
+| `--config` | `-c` | path | — | Read defaults from the `quant` section of a build configuration JSON file. |
+| `--precision` | `-p` | string | — | A single static preset such as `int8`, `int16`, or `w8a16` overrides both saved types. `int8` selects `uint8` for both weights and activations. |
 | `--samples` | | integer | `10` | Number of calibration samples used to compute quantization ranges. |
 | `--method` | | choice | `minmax` | Calibration algorithm: `minmax`, `entropy`, or `percentile`. |
-| `--weight-type` | | choice | — | Per-tensor type for weights: `uint8`, `int8`, `uint16`, or `int16`. Overrides `--precision`. When unset, defaults to `uint8` (or the type implied by `--precision`). |
-| `--activation-type` | | choice | — | Per-tensor type for activations: `uint8`, `int8`, `uint16`, or `int16`. Overrides `--precision`. When unset, defaults to `uint8` (or the type implied by `--precision`). |
+| `--weight-type` | | choice | — | Set the weight type to `uint8`, `int8`, `uint16`, or `int16`. Overrides the preset and saved weight type. |
+| `--activation-type` | | choice | — | Set the activation type to `uint8`, `int8`, `uint16`, or `int16`. Overrides the preset and saved activation type. |
 | `--per-channel/--no-per-channel` | | flag | `false` | Apply per-channel (rather than per-tensor) quantization to weight tensors. |
 | `--symmetric/--no-symmetric` | | flag | `false` | Use symmetric quantization (zero-point fixed at 0). |
 | `--help` | `-h` | flag | | Show this message and exit. |
@@ -40,9 +41,12 @@ statistics, which are used to compute scale and zero-point values baked into
 `QuantizeLinear` / `DequantizeLinear` node pairs around each eligible operator.
 The `--method` flag controls range estimation: `minmax` uses global observed
 extremes, `entropy` minimizes KL-divergence, and `percentile` clips outliers.
-Precision can be set at a coarse level with `--precision` or tuned per tensor
-type with `--weight-type` and `--activation-type`; explicit type flags always
-override `--precision`.
+
+For a single static QDQ pass, `-p int8` selects unsigned 8-bit weights and
+activations even if the build configuration specifies signed `int8` for both.
+Each explicit type flag overrides only its own type. To keep the types saved in
+`--config`, omit `--precision` or use `-p auto`. Each unspecified type then
+defaults to `uint8`.
 
 Calibration data is selected from `--task` and `--model-id`. For a supported
 task, a built-in default calibration dataset is loaded and preprocessed through
@@ -83,8 +87,11 @@ winml quantize -m resnet50.onnx --task image-classification --model-id microsoft
 ```
 
 ```bash
-# int8 precision shorthand (equivalent to --weight-type int8 --activation-type int8)
+# Use the unsigned preset for both weights and activations
 winml quantize -m resnet50.onnx -p int8
+
+# Request signed int8 weights and activations explicitly
+winml quantize -m resnet50.onnx --weight-type int8 --activation-type int8
 ```
 
 ```bash
@@ -105,7 +112,7 @@ winml quantize -m bert-base-uncased.onnx --precision int16
 ## Common pitfalls
 
 - **Calibration uses synthetic random data by default.** Without `--task` and `--model-id`, scales and zero-points are computed from random tensors synthesized from the ONNX input specification — the model never sees realistic activations, so accuracy after quantization can degrade noticeably. Always pass `--task` and `--model-id` for supported tasks (e.g., `--task image-classification --model-id microsoft/resnet-50`) so calibration runs on real samples preprocessed through the model's own tokenizer or image processor.
-- **`--weight-type` / `--activation-type` silently override `--precision`.** If you pass both, the explicit type flags win. Omit `--precision` when setting types explicitly to avoid confusion.
+- **A single type flag changes only one side.** For example, `-p int8 --weight-type int8` selects signed `int8` weights and unsigned `uint8` activations. Add `--activation-type int8` for signed activations as well.
 - **Low sample counts can hurt accuracy.** The default of 10 samples is sufficient for quick testing, but production models typically need 64–256 representative samples for good calibration.
 - **`--per-channel` increases model size.** Per-channel quantization stores a separate scale and zero-point per output channel; this can noticeably inflate the model file size compared to per-tensor mode.
 - **Output defaults to `{stem}_qdq.onnx` in the same directory as input.** Always pass `-o` when writing to a specific location to avoid accidentally overwriting or cluttering the source directory.

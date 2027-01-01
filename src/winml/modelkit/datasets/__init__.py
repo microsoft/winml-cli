@@ -67,8 +67,18 @@ def _resolve_dataset_class(task: str) -> tuple[type, str]:
     return TASK_DATASET_MAPPING[task], task
 
 
+def _next_calibration_sample(dataset: Any, start: int = 0) -> tuple[dict[str, Any] | None, int]:
+    """Return the next unfiltered sample and the row to resume from."""
+    stop = len(dataset)
+    for index in range(start, stop):
+        sample = dataset[index]
+        if sample is not None:
+            return sample, index + 1
+    return None, stop
+
+
 def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
-    """Whether the dataset's first sample shares any field with the ONNX input names.
+    """Whether the first valid sample shares any field with the ONNX input names.
 
     Used to detect a calibration modality mismatch (e.g. a text dataset's ``input_ids``
     for an audio model that wants ``input_values``). Conservative: an empty model-input
@@ -78,10 +88,10 @@ def _dataset_produces_any_input(dataset: Any, input_names: set[str]) -> bool:
     if not input_names:
         return True
     try:
-        sample = dataset[0]
+        sample, _ = _next_calibration_sample(dataset)
     except Exception:
         return True
-    return bool(set(sample.keys()) & input_names)
+    return sample is None or bool(set(sample.keys()) & input_names)
 
 
 def universal_calib_dataset(
@@ -156,6 +166,9 @@ def universal_calib_dataset(
     logger.info("Creating %s dataset with %s", task, dataset_class.__name__)
     try:
         dataset = dataset_class(**dataset_kwargs)
+    except TextDataset._ConflictingLengthsError:
+        # A model shape conflict must not silently switch calibration to random data.
+        raise
     except Exception as e:
         # A task-specific dataset that cannot be built for this model (e.g. an audio
         # backbone that stays feature-extraction -> TextDataset, which needs a tokenizer
@@ -232,6 +245,9 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         self.task = task
         self.max_samples = max_samples
         self._index = 0
+        # Keep the source row separate from the valid sample count so configs can
+        # copy a reader mid-calibration without copying a live generator.
+        self._next_row = 0
 
         # Extract io_config from ONNX model for sequence length, dtype casting, and input filtering
         self._io_config: dict | None = None
@@ -265,7 +281,7 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         logger.info(
             "Created DatasetCalibrationReader: task=%s, samples=%d",
             task,
-            len(self._dataset),
+            len(self),
         )
 
     def _extract_io_config(self, model_path: Any) -> dict | None:
@@ -305,10 +321,12 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
         Uses format_data() to filter to valid ONNX inputs and cast to
         expected dtypes (e.g., int64 -> int32 for QNN compatibility).
         """
-        if self._index >= len(self._dataset):
+        if self._index >= self.max_samples:
             return None
 
-        sample = self._dataset[self._index]
+        sample, self._next_row = _next_calibration_sample(self._dataset, self._next_row)
+        if sample is None:
+            return None
         self._index += 1
 
         return format_data(
@@ -320,10 +338,11 @@ class DatasetCalibrationReader(CalibrationDataReader):  # type: ignore[misc]
     def rewind(self) -> None:
         """Reset to beginning."""
         self._index = 0
+        self._next_row = 0
 
     def __len__(self) -> int:
-        """Return number of samples."""
-        return len(self._dataset)
+        """Return the sample limit. Lazy filtering can yield fewer samples."""
+        return min(len(self._dataset), self.max_samples)
 
 
 __all__ = [  # noqa: RUF022

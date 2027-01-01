@@ -568,9 +568,17 @@ class TestRunSubprocessTimeouts:
     def test_stalled_hf_download_uses_independent_timeout(self, run_eval, tmp_path):
         incomplete = tmp_path / "hub" / "models--acme--model" / "blobs" / "model.incomplete"
         script = self._download_script(incomplete, [5.0])
+        # Handle enumeration alone can exceed the assertion budget on Windows.
+        # Supply only the child's known open path. The XDG case below exercises
+        # real handle discovery without a subsecond scan requirement.
+        owned = {run_eval._normalized_path(incomplete)}
+        monitor_script = self._monitor_script(
+            f"run_eval._process_tree_open_paths = lambda pid: {owned!r}"
+        )
 
         with (
             self._cache_env(run_eval, HF_HOME=tmp_path),
+            patch.object(run_eval, "_HF_DOWNLOAD_MONITOR_CODE", monitor_script),
             patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 0.5),
         ):
             result = run_eval._run_subprocess([sys.executable, "-c", script], timeout=5)
@@ -628,6 +636,40 @@ class TestRunSubprocessTimeouts:
         assert result["exit_code"] == -1
         assert result["timeout"] is False
         assert result["hf_download_stalled"] is True
+
+    @pytest.mark.parametrize("monitor_delay", [0.0, 0.4])
+    def test_execution_deadline_before_first_monitor_snapshot(self, run_eval, monitor_delay):
+        now = 0.0
+        child = MagicMock(pid=123, returncode=0)
+        child.poll.return_value = None
+        monitor = MagicMock(pid=456)
+        monitor.poll.return_value = None
+
+        def start_monitor(*args):
+            nonlocal now
+            now += monitor_delay
+            return monitor
+
+        def wait(timeout):
+            nonlocal now
+            if child.kill.called:
+                return -1
+            now += timeout
+            if now >= 0.6:  # The child would exit just after its budget.
+                return 0
+            raise run_eval.subprocess.TimeoutExpired("controlled-child", timeout)
+
+        child.wait.side_effect = wait
+        with (
+            patch.object(run_eval, "time", SimpleNamespace(perf_counter=lambda: now)),
+            patch.object(run_eval.subprocess, "Popen", return_value=child),
+            patch.object(run_eval, "_start_hf_download_monitor", side_effect=start_monitor),
+            patch.object(run_eval, "_kill_process_tree"),
+        ):
+            result = run_eval._run_subprocess(["controlled-child"], timeout=0.5)
+
+        assert result["timeout"] is True
+        assert result["elapsed"] == 0.5
 
     def test_execution_without_hf_download_uses_original_timeout(self, run_eval):
         with patch.object(run_eval, "_HF_DOWNLOAD_STALL_TIMEOUT", 1.0):

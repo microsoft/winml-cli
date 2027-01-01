@@ -195,21 +195,23 @@ class _ProcessTreeGuard:
         if not job:
             raise ctypes.WinError(ctypes.get_last_error())
 
-        info = _ExtendedLimitInformation()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            error = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            raise ctypes.WinError(error)
-        process_handle = wintypes.HANDLE(process._handle)
-        if not kernel32.AssignProcessToJobObject(job, process_handle):
-            error = ctypes.get_last_error()
-            kernel32.CloseHandle(job)
-            raise ctypes.WinError(error)
-        status = ctypes.WinDLL("ntdll").NtResumeProcess(process_handle)
-        if status != 0:
-            kernel32.CloseHandle(job)
-            raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}")
+        handle = wintypes.HANDLE(job)
+        try:
+            info = _ExtendedLimitInformation()
+            info.BasicLimitInformation.LimitFlags = 0x00002000  # KILL_ON_JOB_CLOSE
+            if not kernel32.SetInformationJobObject(
+                handle, 9, ctypes.byref(info), ctypes.sizeof(info)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            process_handle = wintypes.HANDLE(process._handle)
+            if not kernel32.AssignProcessToJobObject(handle, process_handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            status = ctypes.WinDLL("ntdll").NtResumeProcess(process_handle)
+            if status != 0:
+                raise OSError(f"NtResumeProcess failed with NTSTATUS 0x{status & 0xFFFFFFFF:08X}")
+        except BaseException:
+            kernel32.CloseHandle(handle)
+            raise
         return int(job)
 
     def terminate(self) -> None:
@@ -218,7 +220,8 @@ class _ProcessTreeGuard:
             import ctypes.wintypes as wintypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.TerminateJobObject(wintypes.HANDLE(self._job), 1)
+            if not kernel32.TerminateJobObject(wintypes.HANDLE(self._job), 1):
+                raise ctypes.WinError(ctypes.get_last_error())
             return
         if platform.system() != "Windows":
             import signal
@@ -273,13 +276,24 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
                     with contextlib.suppress(OSError):
                         pipe.close()
         raise
+
+    def terminate_tree() -> None:
+        try:
+            tree.terminate()
+        except OSError:
+            if process.poll() is None:
+                _kill_process_tree(process.pid)
+        finally:
+            # Close the kill-on-close job before draining pipes held by workers.
+            tree.close()
+
     timed_out = False
     try:
         stdout, stderr = process.communicate(timeout=timeout)
         exit_code = process.returncode
     except subprocess.TimeoutExpired as initial_timeout:
         timed_out = True
-        tree.terminate()
+        terminate_tree()
         try:
             stdout, stderr = process.communicate(timeout=5)
         except subprocess.TimeoutExpired as drain_timeout:
@@ -295,11 +309,11 @@ def _run_process(args: list[str], *, timeout: int) -> ProcessResult:
                 process.wait(timeout=5)
         exit_code = -1
     except BaseException:
-        tree.terminate()
+        terminate_tree()
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=5)
         raise
-    finally:
+    else:
         tree.close()
 
     return ProcessResult(

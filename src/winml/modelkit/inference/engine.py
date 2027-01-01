@@ -156,8 +156,8 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     (``{cache_key}_model.onnx``) so that ``InferenceEngine.load()`` can load
     directly from ``~/.cache/winml/artifacts/{slug}/`` without a full rebuild.
 
-    When *task* is provided, prefer a matching manifest over an unkeyed
-    artifact with an unknown task. A cache can contain multiple variants (e.g.
+    When *task* is provided, prefer an exact manifest match. Fall back to a
+    legacy file without a manifest only after checking all variants (e.g.
     ``feat_*`` for feature-extraction and ``txtcls_*`` for text-classification);
     using the wrong ONNX (different output head) would produce garbage results.
 
@@ -168,28 +168,16 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     Raises:
         FileNotFoundError: if no matching ``*model.onnx`` is found.
     """
-    # Try plain layout first (bare build output)
     plain_onnx = build_dir / "model.onnx"
-    plain_manifest = build_dir / MANIFEST_FILENAME
-    unkeyed = None
-    if plain_onnx.exists():
-        manifest = (
-            json.loads(plain_manifest.read_text(encoding="utf-8"))
-            if plain_manifest.exists()
-            else None
-        )
-        if task is None or (manifest is not None and manifest.get("task") == task):
-            return plain_onnx, manifest
-        # A standalone CLI build can record file ownership without a task.
-        if manifest is None or (not manifest.get("task") and not manifest.get("cache_key")):
-            unkeyed = (plain_onnx, manifest)
-
-    # Cache-key-prefixed layout: {cache_key}_model.onnx
-    # Scan all candidates and match by task when specified.
     candidates: list[tuple[Path, dict | None]] = []
-    for onnx_path in sorted(build_dir.glob("*_model.onnx")):
-        prefix = onnx_path.name.rsplit("_model.onnx", 1)[0]
-        manifest_path = build_dir / f"{prefix}_{MANIFEST_FILENAME}"
+    variants = (
+        [] if task is None and plain_onnx.is_file() else sorted(build_dir.glob("*_model.onnx"))
+    )
+    for onnx_path in (plain_onnx, *variants):
+        if not onnx_path.is_file():
+            continue
+        prefix = onnx_path.name.removesuffix("model.onnx")
+        manifest_path = build_dir / f"{prefix}{MANIFEST_FILENAME}"
         manifest = None
         if manifest_path.exists():
             try:
@@ -197,24 +185,27 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
             except (OSError, ValueError) as error:
                 if task is None:
                     raise
-                logger.debug("Skipping unreadable manifest %s: %s", manifest_path, error)
+                # An unreadable variant cannot establish a match or serve as a legacy file.
+                logger.debug("Skipping invalid manifest %s: %s", manifest_path, error)
                 continue
-            if task is not None and not isinstance(manifest, dict):
+            if not isinstance(manifest, dict):
                 continue
-        if task is not None:
-            if manifest is None and unkeyed is None:
-                unkeyed = (onnx_path, None)
-            elif manifest is not None and manifest.get("task") == task:
-                return onnx_path, manifest
-        else:
+        # A standalone build can have an ownership-only manifest without a task.
+        if (
+            task is None
+            or manifest is None
+            or (
+                onnx_path == plain_onnx
+                and not manifest.get("task")
+                and not manifest.get("cache_key")
+            )
+        ):
             candidates.append((onnx_path, manifest))
-
-    if unkeyed is not None:
-        return unkeyed
+        elif manifest.get("task") == task:
+            return onnx_path, manifest
 
     if candidates:
-        # task=None: if all variants share the same task, pick the first.
-        # If multiple different tasks exist, raise to force the caller to specify.
+        # Only unfiltered lookups can have conflicting tasks at this point.
         tasks = {m.get("task") for _, m in candidates if m is not None}
         if len(tasks) > 1:
             raise FileNotFoundError(

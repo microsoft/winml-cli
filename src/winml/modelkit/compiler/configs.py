@@ -326,7 +326,7 @@ class WinMLCompileConfig:
         Returns only EP-related fields. Quantization settings are
         serialized separately by WinMLQuantizationConfig.
         """
-        return {
+        result: dict[str, Any] = {
             "execution_provider": self.ep_config.provider,
             "provider_options": self.ep_config.provider_options,
             "provider_option_file_keys": sorted(self.ep_config.provider_option_file_keys),
@@ -340,6 +340,9 @@ class WinMLCompileConfig:
             "ep_device": self.ep_device.to_dict() if self.ep_device is not None else None,
             "validate": self.validate,
         }
+        if self.verbose:
+            result["verbose"] = self.verbose
+        return result
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WinMLCompileConfig:

@@ -7,11 +7,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import jsonschema
 import pytest
@@ -432,6 +434,35 @@ class TestResultContract:
 
 
 class TestProcessLifecycle:
+    @pytest.mark.parametrize("failure", ["setup", "terminate"])
+    def test_failed_job_operation_closes_handle(self, runner, monkeypatch, failure) -> None:
+        import ctypes
+
+        kernel = MagicMock()
+        handle = 1 << 32  # Exercise a handle wider than a C int.
+        kernel.CreateJobObjectW.return_value = handle
+        kernel.NtResumeProcess.return_value = 0
+        if failure == "setup":
+            kernel.AssignProcessToJobObject.side_effect = OSError("assignment failed")
+        kernel.TerminateJobObject.return_value = False
+        monkeypatch.setattr(runner.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel, raising=False)
+        if not hasattr(ctypes, "WinError"):
+            monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+            monkeypatch.setattr(ctypes, "WinError", OSError, raising=False)
+
+        with (
+            pytest.raises(OSError),
+            contextlib.closing(runner._ProcessTreeGuard(MagicMock(_handle=123))) as guard,
+        ):
+            guard.terminate()
+
+        kernel.AssignProcessToJobObject.assert_called_once()
+        if failure == "terminate":
+            kernel.TerminateJobObject.assert_called_once()
+        kernel.CloseHandle.assert_called_once()
+        assert kernel.CloseHandle.call_args.args[0].value == handle
+
     def test_guard_setup_failure_cleans_spawned_process(self, runner, monkeypatch) -> None:
         cleaned: list[int] = []
         original_cleanup = runner._kill_process_tree
@@ -473,13 +504,21 @@ class TestProcessLifecycle:
         with pytest.raises(ValueError, match="Out of range float values"):
             runner._write_json(tmp_path / "result.json", {"value": float("nan")})
 
-    def test_timeout_kills_descendant_holding_output_pipe(self, runner) -> None:
+    # Only Windows jobs kill orphaned descendants on handle close if termination fails.
+    @pytest.mark.parametrize("job_failure", [False, True] if sys.platform == "win32" else [False])
+    def test_timeout_kills_descendant_holding_output_pipe(
+        self, runner, monkeypatch, job_failure
+    ) -> None:
         child_code = "import threading; threading.Event().wait(60)"
         parent_code = (
             f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child_code!r}])"
         )
         started = time.perf_counter()
 
+        if job_failure:
+            monkeypatch.setattr(
+                runner._ProcessTreeGuard, "terminate", MagicMock(side_effect=OSError)
+            )
         result = runner._run_process([sys.executable, "-c", parent_code], timeout=1)
 
         assert result.timed_out is True

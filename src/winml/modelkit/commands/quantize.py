@@ -185,10 +185,13 @@ def quantize(
             samples = qc["samples"]
         if not cli_utils.is_cli_provided(ctx, "method") and "calibration_method" in qc:
             method = qc["calibration_method"]
-        if not cli_utils.is_cli_provided(ctx, "weight_type") and "weight_type" in qc:
-            weight_type = qc["weight_type"]
-        if not cli_utils.is_cli_provided(ctx, "activation_type") and "activation_type" in qc:
-            activation_type = qc["activation_type"]
+        # A single static precision sets both types unless a CLI type flag overrides it.
+        # Keep JSON defaults available for auto and dynamic passes in a chain.
+        if len(precision) != 1 or precision[0].lower() in {"auto", "dynamic"}:
+            if not cli_utils.is_cli_provided(ctx, "weight_type") and "weight_type" in qc:
+                weight_type = qc["weight_type"]
+            if not cli_utils.is_cli_provided(ctx, "activation_type") and "activation_type" in qc:
+                activation_type = qc["activation_type"]
         if not cli_utils.is_cli_provided(ctx, "per_channel") and "per_channel" in qc:
             per_channel = qc["per_channel"]
         if not cli_utils.is_cli_provided(ctx, "symmetric") and "symmetric" in qc:

@@ -279,6 +279,19 @@ def compile(
                 ep_name = cc["execution_provider"]
         if not cli_utils.is_cli_provided(ctx, "compiler") and "compiler" in cc:
             compiler = cc["compiler"]
+        # Only a single-model QAIRT compilation consumes the SDK path.
+        if (
+            compiler == "qairt"
+            and qnn_sdk_root is None
+            and build_cfg.compile is not None
+            and len(model) == 1
+            and not list_compilers_flag
+        ):
+            qnn_sdk_root = build_cfg.compile.ep_config.qnn_sdk_root
+            if qnn_sdk_root is not None and not qnn_sdk_root.is_dir():
+                raise click.UsageError(
+                    f"compile.qnn_sdk_root must be an existing directory: {qnn_sdk_root}"
+                )
         if not cli_utils.is_cli_provided(ctx, "embed") and "embed_context" in cc:
             embed = cc["embed_context"]
         if not cli_utils.is_cli_provided(ctx, "validate") and "validate" in cc:

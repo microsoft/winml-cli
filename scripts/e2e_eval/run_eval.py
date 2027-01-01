@@ -849,8 +849,8 @@ def _start_hf_download_monitor(
 def _run_subprocess(args: list[str], timeout: int) -> dict:
     """Run a subprocess with execution and HF-download-stall timeouts.
 
-    ``timeout`` starts normally when no Hugging Face download is observed. If a
-    Hub download starts, the execution budget is suspended and reset to its
+    ``timeout`` includes child and monitor startup. While an observed Hub
+    download is active, the execution budget is suspended and reset to its
     full value after the download completes. Downloads get an independent
     inactivity budget: if an ``*.incomplete`` cache file stops changing for
     ``_HF_DOWNLOAD_STALL_TIMEOUT`` seconds, the process is terminated as an HF
@@ -872,8 +872,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
     start = time.perf_counter()
     timed_out = False
     hf_download_stalled = False
-    execution_elapsed = 0.0
-    last_poll = start
+    execution_remaining = timeout
     download_was_active = False
     last_download_progress = start
     last_download_observation = start
@@ -940,6 +939,7 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         else:
             popen_kwargs["start_new_session"] = True
+        execution_deadline = time.perf_counter() + timeout
         try:
             proc = subprocess.Popen(args, **popen_kwargs)  # noqa: S603
         except OSError as exc:
@@ -960,9 +960,11 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                 logger.warning("Download monitor unavailable; enforcing execution timeout.")
 
             while True:
-                remaining = max(0.01, timeout - execution_elapsed)
+                wait_for = _SUBPROCESS_POLL_INTERVAL
+                if not download_was_active:
+                    wait_for = min(wait_for, max(0.0, execution_deadline - time.perf_counter()))
                 try:
-                    proc.wait(timeout=min(_SUBPROCESS_POLL_INTERVAL, remaining))
+                    proc.wait(timeout=wait_for)
                     exit_code = proc.returncode
                     break
                 except subprocess.TimeoutExpired:
@@ -1005,14 +1007,12 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             hf_download_stalled = True
                     else:
                         if download_was_active:
-                            execution_elapsed = 0.0
+                            execution_deadline = now + timeout
                             download_was_active = False
                             report("execution_resumed", f"execution budget reset to {timeout:g}s")
-                        else:
-                            execution_elapsed += now - last_poll
-                        if execution_elapsed >= timeout and download_state_known:
-                            timed_out = True
-                    last_poll = now
+                        # Waiting for the first monitor snapshot cannot suspend execution.
+                        execution_remaining = max(0.0, execution_deadline - now)
+                        timed_out = now >= execution_deadline
 
                     if now - last_heartbeat >= _SUBPROCESS_HEARTBEAT_INTERVAL:
                         output_sizes = (
@@ -1031,7 +1031,6 @@ def _run_subprocess(args: list[str], timeout: int) -> dict:
                             if download_active
                             else "idle"
                         )
-                        execution_remaining = max(0.0, timeout - execution_elapsed)
                         output_idle = now - last_output_progress
                         report(
                             "heartbeat",
