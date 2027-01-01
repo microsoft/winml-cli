@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
@@ -15,6 +16,14 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 T = TypeVar("T")
+
+
+def _percentile(sorted_xs: list[float], p: float) -> float:
+    """Return the nearest-rank percentile of sorted samples, or zero for no samples."""
+    if not sorted_xs:
+        return 0.0
+    rank = math.ceil(len(sorted_xs) * p / 100)
+    return sorted_xs[max(1, min(rank, len(sorted_xs))) - 1]
 
 
 @dataclass
@@ -99,7 +108,7 @@ class PerfStats:
         return max(self._effective_samples) if self._effective_samples else 0.0
 
     def percentile(self, p: float) -> float:
-        """Get p-th percentile (0-100), after warmup exclusion.
+        """Get the nearest-rank percentile (0-100) after warmup exclusion.
 
         Args:
             p: Percentile value between 0 and 100.
@@ -107,17 +116,11 @@ class PerfStats:
         Returns:
             The p-th percentile value, or 0.0 if no samples.
         """
-        samples = self._effective_samples
-        if not samples:
-            return 0.0
-        sorted_samples = sorted(samples)
-        idx = int(len(sorted_samples) * p / 100)
-        idx = min(idx, len(sorted_samples) - 1)
-        return sorted_samples[idx]
+        return _percentile(sorted(self._effective_samples), p)
 
     @property
     def p50_ms(self) -> float:
-        """Median (50th percentile)."""
+        """Nearest-rank P50, the lower middle sample for an even count."""
         return self.percentile(50)
 
     @property
