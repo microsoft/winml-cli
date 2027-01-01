@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import onnx
 import pytest
 from onnx import ModelProto, TensorProto, helper, numpy_helper, save_model
 
@@ -341,12 +342,74 @@ class _ExternalMlirCompiler:
         return _MlirModule(b"module { cgc.test }")
 
 
-def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("output_name", "weights_name", "alias"),
+    [
+        ("source.onnx", "params.bin", None),
+        ("model.mlir", "model.mlir", None),
+        ("model.mlir", "model.mlir.data", None),
+        ("model.mlir", "model_metadata.json", None),
+        ("model.mlir", "params.bin", "source.onnx"),
+        ("model.mlir", "params.bin", "params.bin"),
+    ],
+)
+def test_export_rejects_input_collisions(tmp_path, output_name, weights_name, alias):
+    source = tmp_path / "source.onnx"
+    output = tmp_path / output_name
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=weights_name, size_threshold=0
+    )
+    if alias is not None:
+        output.hardlink_to(tmp_path / alias)
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions(external_weights=True)).export_onnx(source, output)
+
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+    onnx.checker.check_model(str(source))
+
+
+def test_export_protects_sparse_weights(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=output.name, size_threshold=0
+    )
+    model = onnx.load(source, load_external_data=False)
+    weight = model.graph.initializer.pop(0)
+    indices = numpy_helper.from_array(np.arange(weight.dims[0], dtype=np.int64))
+    model.graph.sparse_initializer.append(helper.make_sparse_tensor(weight, indices, weight.dims))
+    save_model(model, source)
+    onnx.checker.check_model(str(source))
+    original = output.read_bytes()
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("external_source", [False, True])
+def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path, external_source: bool) -> None:
     source = tmp_path / "source.onnx"
     output = tmp_path / "model.mlir"
     sidecar = output.with_name(f"{output.name}.data")
     metadata = tmp_path / "model_metadata.json"
-    save_model(_make_model(), str(source))
+    save_model(
+        _make_model(),
+        source,
+        save_as_external_data=external_source,
+        location="params.bin",
+        size_threshold=0,
+    )
+    original = {path: path.read_bytes() for path in tmp_path.iterdir()}
     sidecar.write_bytes(b"old weights")
 
     with patch(
@@ -358,6 +421,8 @@ def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path) -> None:
             output,
         )
 
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
     assert output.read_text(encoding="utf-8") == "module { cgc.test }"
     assert sidecar.read_bytes() == b"new weights"
     assert json.loads(metadata.read_text(encoding="utf-8"))["format"] == "cgc-input-ir"

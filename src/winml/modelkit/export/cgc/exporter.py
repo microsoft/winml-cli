@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import onnx
+from google.protobuf.message import Message
 from rich.console import Console
 
 from .artifacts import cgc_metadata_path
@@ -23,6 +24,8 @@ from .foundry import FoundryToolboxUnavailableError, create_foundry_compiler
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from _foundry import CompilerError
     from torch import nn
 
@@ -46,6 +49,19 @@ class CGCExportResult:
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
     export_stats: dict[str, Any] | None = None
+
+
+def _external_data_locations(message: Message) -> Iterator[str]:
+    """Include nested and sparse tensors, which ONNX's tensor iterator can omit."""
+    if isinstance(message, onnx.TensorProto):
+        for entry in message.external_data:
+            if entry.key == "location":
+                yield entry.value
+        return
+    for field, value in message.ListFields():
+        if field.message_type is not None:
+            for child in (value,) if isinstance(value, Message) else value:
+                yield from _external_data_locations(child)
 
 
 def _supports_compile_torch() -> bool:
@@ -252,7 +268,6 @@ class CGCExporter:
             raise FileNotFoundError(f"ONNX model not found: {source_path}")
 
         output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.console.print("\n" + "=" * 80)
         self.console.print("[bold cyan]ONNX to CGC export process[/bold cyan]")
@@ -263,6 +278,17 @@ class CGCExporter:
         export_start = time.monotonic()
 
         model_proto = onnx.load(str(source_path), load_external_data=False)
+        locations = set(_external_data_locations(model_proto))
+        inputs = {source_path.resolve()}
+        inputs.update((source_path.parent / name).resolve() for name in locations)
+        for artifact in self.output_artifacts(output_path):
+            if artifact.resolve() in inputs or (
+                artifact.exists()
+                and any(artifact.samefile(path) for path in inputs if path.exists())
+            ):
+                raise ValueError(f"CGC output overlaps an ONNX input file: {artifact}")
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         initializer_names = {initializer.name for initializer in model_proto.graph.initializer}
         initializer_names.update(
             initializer.values.name for initializer in model_proto.graph.sparse_initializer
