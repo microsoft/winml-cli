@@ -770,9 +770,13 @@ class TestBuildOnnxReuse:
         elif change == "weights":
             np.fromfile(weights, dtype=np.float32)[::-1].tofile(weights)
         else:
-            # Small initializers are consolidated inline despite the external input.
+            # A consolidated copy may inline small tensors or use one sidecar.
+            # Both must preserve all values and every referenced file on rebuild.
             assert len(get_external_data_files(source)) == len(original.graph.initializer)
-            assert not previous.with_suffix(".onnx.data").exists()
+            assert original == onnx.load(source)
+            locations = get_external_data_files(previous)
+            assert len(locations) <= 1
+            assert {p.name for p in output.glob(f"{previous.name}*.data")} == set(locations)
 
         expected = onnx.load(source)
         result = build_onnx_model(source, rebuild=True, **kwargs)
@@ -969,8 +973,10 @@ class TestBuildOnnxReuse:
                 # Consolidation may inline sparse components. Check the actual
                 # serialized storage as well as the arrays read by the compiler.
                 if onnx.external_data_helper.uses_external_data(tensor):
-                    location = onnx.external_data_helper.ExternalDataInfo(tensor).location
-                    assert (path.parent / location).read_bytes() == expected.tobytes()
+                    info = onnx.external_data_helper.ExternalDataInfo(tensor)
+                    with (path.parent / info.location).open("rb") as stream:
+                        stream.seek(info.offset or 0)
+                        assert stream.read(info.length) == expected.tobytes()
                 else:
                     assert tensor.raw_data == expected.tobytes()
 
