@@ -243,20 +243,18 @@ class StaticPass(BaseQuantPass):
             dir=output_path.parent,
         ) as staging_directory:
             staged_output = (Path(staging_directory) / output_path.name).resolve()
-            original_cwd = Path.cwd()
-            try:
-                os.chdir(staged_output.parent)
-                quantize(
-                    model_input=input_model,
-                    model_output=str(staged_output.resolve()),
-                    quant_config=qdq_config,
-                )
-            finally:
-                os.chdir(original_cwd)
+            # Use a unique intermediate basename for ORT's CWD-relative
+            # sidecar check, keeping the final graph and weights named as requested.
+            intermediate = staged_output.with_name(f"{staged_output.parent.name}.onnx")
+            quantize(
+                model_input=input_model,
+                model_output=str(intermediate),
+                quant_config=qdq_config,
+            )
 
             qdq_time = time.perf_counter() - qdq_start
             postproc_start = time.perf_counter()
-            quantized_model = load_onnx(staged_output, validate=False)
+            quantized_model = load_onnx(intermediate, validate=False)
 
             logger.info("Fixing QDQ node dtype info...")
             fix_result = fix_qdq_dtype_info(quantized_model)

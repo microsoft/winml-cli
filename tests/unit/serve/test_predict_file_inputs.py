@@ -18,6 +18,7 @@ import json
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -233,6 +234,32 @@ class TestPredictFileWithInputs:
                 data={"inputs": "not-valid-json{"},
             )
         assert resp.status_code == 422
+
+    @pytest.mark.parametrize("field,payload", [("inputs", "[]"), ("params", "123")])
+    def test_non_object_json_form_field_returns_422(self, field: str, payload: str) -> None:
+        """Valid JSON that is not an object must return 422 instead of 500."""
+        engine = _make_engine("image-classification")
+        app = _make_app(engine)
+        with TestClient(app) as client:
+            resp = client.post(
+                "/v1/predict/file",
+                files={"file": ("img.jpg", b"jpeg", "image/jpeg")},
+                data={field: payload},
+            )
+        assert resp.status_code == 422
+        assert "JSON object" in resp.json()["detail"]
+
+    def test_oversized_upload_returns_413(self) -> None:
+        """Uploads over 20 MB are rejected with 413 without reading unbounded bytes."""
+        engine = _make_engine("image-classification")
+        app = _make_app(engine)
+        oversized = b"x" * (20 * 1024 * 1024 + 1)
+        with TestClient(app) as client:
+            resp = client.post(
+                "/v1/predict/file",
+                files={"file": ("big.bin", oversized, "application/octet-stream")},
+            )
+        assert resp.status_code == 413
 
     def test_file_with_text_and_inputs(self) -> None:
         """file + text shortcut + extra inputs all merge correctly."""

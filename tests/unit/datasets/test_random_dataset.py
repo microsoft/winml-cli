@@ -61,6 +61,40 @@ def simple_onnx_model(tmp_path: Path) -> Path:
 class TestRandomDataset:
     """Tests for RandomDataset class."""
 
+    def test_model_inputs_that_share_metadata_names_survive_calibration(self, tmp_path):
+        from winml.modelkit.datasets import DatasetCalibrationReader, RandomDataset
+
+        names = [*sorted(DatasetCalibrationReader.DEFAULT_EXCLUDE_KEYS), "_sample_id"]
+        outputs = [f"out_{i}" for i in range(len(names))]
+        graph = helper.make_graph(
+            [
+                helper.make_node("Identity", [name], [out])
+                for name, out in zip(names, outputs, strict=True)
+            ],
+            "metadata_collision",
+            [helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4]) for name in names],
+            [helper.make_tensor_value_info(out, TensorProto.FLOAT, [1, 4]) for out in outputs],
+        )
+        path = tmp_path / "inputs.onnx"
+        onnx.save(helper.make_model(graph), str(path))
+        dataset = RandomDataset(str(path), max_samples=1)
+        sample = dataset[0]
+        reader = DatasetCalibrationReader("test", "random", max_samples=1, model_path=path)
+        feed = reader.get_next()
+        assert feed is not None
+        assert set(feed) == set(names)
+        assert dataset.label_col not in names
+        assert sample[dataset.label_col].item() == 0
+        for name in names:
+            assert feed[name].shape == (1, 4)
+            np.testing.assert_array_equal(feed[name], sample[name].numpy())
+
+        excluded = {names[0]}
+        explicit = DatasetCalibrationReader(
+            "test", "random", model_path=path, exclude_keys=excluded
+        )
+        assert set(explicit.get_next()) == set(names) - excluded
+
     def test_random_inputs_are_generated_only_when_requested(self, simple_onnx_model: Path) -> None:
         from winml.modelkit.datasets import RandomDataset
         from winml.modelkit.onnx import InputTensorSpec
@@ -298,6 +332,33 @@ class TestTaskDatasetMapping:
 
 class TestDatasetCalibrationReaderFallback:
     """Tests for DatasetCalibrationReader with unsupported tasks."""
+
+    @pytest.mark.parametrize("source", ["python", "numpy", "torch"])
+    def test_cast_keeps_scalar_model_inputs_zero_dimensional(self, tmp_path, source):
+        import torch
+
+        from winml.modelkit.datasets import DatasetCalibrationReader
+
+        name = "threshold"
+        graph = helper.make_graph(
+            [helper.make_node("Identity", [name], ["result"])],
+            "scalar_input",
+            [helper.make_tensor_value_info(name, TensorProto.INT32, [])],
+            [helper.make_tensor_value_info("result", TensorProto.INT32, [])],
+        )
+        path = tmp_path / "scalar.onnx"
+        onnx.save(helper.make_model(graph), str(path))
+        value = np.arange(4, dtype=np.int64).sum()
+        sample = {"python": int(value), "numpy": np.asarray(value), "torch": torch.tensor(value)}
+        with patch(
+            "winml.modelkit.datasets.universal_calib_dataset", return_value=[{name: sample[source]}]
+        ):
+            reader = DatasetCalibrationReader(model_name="test", task="random", model_path=path)
+        feed = reader.get_next()
+        assert feed is not None
+        assert feed[name].shape == np.shape(sample[source])
+        assert feed[name].dtype == np.int32
+        assert feed[name].item() == value
 
     def test_calibration_reader_with_unknown_task(self, simple_onnx_model: Path) -> None:
         """DatasetCalibrationReader should handle unknown tasks via fallback."""

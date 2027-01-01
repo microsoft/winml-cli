@@ -20,6 +20,16 @@ from winml.modelkit.eval import TopKAccuracyMetric, WinMLZeroShotImageClassifica
 
 
 class TestTopKAccuracyMetric:
+    @pytest.mark.parametrize("ks", [(1, 1, 5), (5, 1, 5, 1)])
+    def test_duplicate_k_values_count_each_sample_once(self, ks):
+        metric = TopKAccuracyMetric(ks=iter(ks))
+        unique = TopKAccuracyMetric(ks=dict.fromkeys(ks))
+        for predictions, reference in [(["cat", "dog"], "cat"), (["dog", "cat"], "cat")]:
+            metric.update(predictions, reference)
+            unique.update(predictions, reference)
+        assert metric.compute() == unique.compute()
+        assert all(0 <= value <= 100 for value in metric.compute().values())
+
     def test_perfect_predictions(self):
         metric = TopKAccuracyMetric()
         metric.update(["cat", "dog", "bird"], "cat")
@@ -153,9 +163,10 @@ def _make_evaluator(class_names=None):
 
     with (
         patch("datasets.load_dataset", return_value=mock_ds),
-        patch("transformers.pipeline", return_value=mock_pipe),
+        patch("winml.modelkit.inference.pipeline.create_pipeline", return_value=mock_pipe),
     ):
         ev = WinMLZeroShotImageClassificationEvaluator(config, model)
+        assert ev.pipe is mock_pipe
 
     return ev, mock_pipe
 
@@ -185,6 +196,19 @@ class TestEvaluatorSetup:
 
 
 class TestEvaluatorCompute:
+    def test_missing_class_label_is_not_scored_as_last_candidate(self):
+        ev, pipe = _make_evaluator()
+        pipe.return_value = [{"label": ev._candidate_labels[-1], "score": 1.0}]
+        data = ev.data.select([0, 1])
+        ev.data = data.select([0])
+        expected = ev.compute()
+        pipe.reset_mock()
+        ev.data = data.map(
+            lambda row, idx: {"label": -1 if idx else row["label"]}, with_indices=True
+        )
+        assert ev.compute() == expected
+        pipe.assert_called_once()
+
     def test_compute_perfect_accuracy(self):
         ev, _ = _make_evaluator()
 

@@ -182,14 +182,20 @@ class WinMLImageSegmentationEvaluator(WinMLEvaluator):
         return gt_label_map
 
     def _validate_schema(self, dataset: Dataset) -> None:
-        """Check dataset has required columns."""
-        if "image" not in dataset.column_names:
+        """Require separate input and annotation columns."""
+        if self._image_col not in dataset.column_names:
             raise DatasetValidationError(
-                f"Dataset missing 'image' column. Available: {list(dataset.column_names)}.",
+                f"Dataset missing '{self._image_col}' column. "
+                f"Available: {list(dataset.column_names)}.",
             )
         if self._annotation_col not in dataset.column_names:
             raise DatasetValidationError(
                 f"Dataset missing annotation column '{self._annotation_col}'. "
                 f"Available: {list(dataset.column_names)}. "
                 f"Set annotation_column in columns_mapping.",
+            )
+        if self._image_col == self._annotation_col:
+            raise DatasetValidationError(
+                f"input_column and annotation_column must be different. "
+                f"Both resolve to '{self._image_col}'."
             )

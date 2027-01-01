@@ -447,7 +447,7 @@ def ep_option(
     help_text = (
         "Target execution provider. "
         "Full names: QNNExecutionProvider, OpenVINOExecutionProvider, VitisAIExecutionProvider. "
-        "Aliases: qnn, ov/openvino, vitis/vitisai"
+        "Aliases: qnn, openvino, vitisai"
     )
     if optional_message:
         help_text = f"{help_text}. {optional_message}"
@@ -1298,7 +1298,7 @@ def load_build_config(config_path: Path) -> tuple[WinMLBuildConfig, dict]:
     from ..config import WinMLBuildConfig
 
     try:
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         if not content.strip():
             raise click.UsageError(f"Config file is empty: {config_path}")
         data = json.loads(content)

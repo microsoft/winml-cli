@@ -1119,6 +1119,9 @@ class TestAnalyzeJsonOutput:
         self, tmp_path: Path, sample_config_no_quant_compile, mock_pipeline
     ) -> None:
         """analyze_onnx is called with output_path pointing to analyze_result.json."""
+        mock_pipeline["analyze"].side_effect = _create_file_side_effect(
+            "output_path", _default_analyze_result()
+        )
         build_hf_model(
             config=sample_config_no_quant_compile,
             output_dir=tmp_path,
@@ -1127,12 +1130,16 @@ class TestAnalyzeJsonOutput:
         )
         # Both loop call and final call pass output_path
         for call in mock_pipeline["analyze"].call_args_list:
-            assert call.kwargs["output_path"] == tmp_path / "analyze_result.json"
+            assert call.kwargs["output_path"].name == "analyze_result.json"
+        assert (tmp_path / "analyze_result.json").is_file()
 
     def test_analyze_output_path_respects_cache_key(
         self, tmp_path: Path, sample_config_no_quant_compile, mock_pipeline
     ) -> None:
         """analyze_result.json is prefixed when cache_key is set."""
+        mock_pipeline["analyze"].side_effect = _create_file_side_effect(
+            "output_path", _default_analyze_result()
+        )
         build_hf_model(
             config=sample_config_no_quant_compile,
             output_dir=tmp_path,
@@ -1141,7 +1148,8 @@ class TestAnalyzeJsonOutput:
         )
         expected = tmp_path / "imgcls_abc123_analyze_result.json"
         for call in mock_pipeline["analyze"].call_args_list:
-            assert call.kwargs["output_path"] == expected
+            assert call.kwargs["output_path"].name == expected.name
+        assert expected.is_file()
 
     def test_no_output_path_for_prequantized(
         self, tmp_path: Path, sample_config, mock_pipeline

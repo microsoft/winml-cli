@@ -19,9 +19,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import _build_workspace, run_build_stages
+from .common import _build_workspace, _check_build_paths, run_build_stages
 from .hf import BuildResult
 
 
@@ -84,12 +83,7 @@ def build_onnx_model(
     # =========================================================================
     # [0] VALIDATE & SETUP
     # =========================================================================
-    if not onnx_path.exists():
-        raise FileNotFoundError(f"ONNX file not found: {onnx_path}")
-    if not onnx_path.is_file():
-        raise ValueError(f"ONNX path is not a file: {onnx_path}")
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+    _check_build_paths(output_dir, onnx_path)
 
     try:
         config.validate()
@@ -97,23 +91,11 @@ def build_onnx_model(
         raise ValueError(f"Config validation failed before build: {e}") from e
 
     start_time = time.monotonic()
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     prefix = f"{cache_key}_" if cache_key else ""
     final_path = output_dir / f"{prefix}model.onnx"
     config_path = output_dir / f"{prefix}winml_build_config.json"
     manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
-
-    # Check for existing artifact (skip build if present and not rebuilding)
-    if final_path.exists() and not rebuild:
-        logger.info("Existing artifact found: %s", final_path)
-        return BuildResult(
-            output_dir=output_dir,
-            final_onnx_path=final_path,
-            config_path=config_path,
-            reused=True,
-            elapsed=time.monotonic() - start_time,
-        )
 
     with _build_workspace(
         output_dir,
@@ -125,8 +107,13 @@ def build_onnx_model(
         metadata=(config_path, manifest_path),
         skip_optimize=skip_optimize or config.skip_optimize,
         max_iterations=hack_max_optim_iterations,
+        expected_source_hash=kwargs.pop("_expected_source_hash", None),
     ) as staging:
-        if staging == output_dir and final_path.exists() and not rebuild:
+        if staging == output_dir:
+            if not final_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached model changed during reuse: {final_path}. Retry the build."
+                )
             return BuildResult(
                 output_dir=output_dir,
                 final_onnx_path=final_path,
@@ -135,7 +122,7 @@ def build_onnx_model(
                 elapsed=time.monotonic() - start_time,
             )
         result = _run_onnx_build(
-            onnx_path if staging == output_dir else staging.parent / "input" / onnx_path.name,
+            staging.parent / "input" / onnx_path.name,
             original_input=onnx_path,
             config=config,
             output_dir=staging,
@@ -185,19 +172,12 @@ def _run_onnx_build(
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
-    current_path = onnx_path
-    if onnx_path == original_input:
-        current_path = output_dir / onnx_path.name
-        if current_path.resolve() != onnx_path.resolve():
-            copy_onnx_model(onnx_path, current_path)
-
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
     # Shared with build_hf_model via ``common.run_build_stages``.
     # =========================================================================
     stages = run_build_stages(
-        current_path=current_path,
+        current_path=onnx_path,
         optimized_path=optimized_path,
         quantized_path=quantized_path,
         compiled_path=compiled_path,

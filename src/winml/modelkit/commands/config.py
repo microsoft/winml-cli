@@ -128,7 +128,8 @@ def _merge_export_overrides(cfg: Any, export_overrides: dict[str, Any]) -> Any:
 @click.option(
     "--module",
     default=None,
-    help="Generate configs for submodules matching this class name (e.g., ResNetConvLayer)",
+    help="Generate configs for submodules matching this class name (e.g., ResNetConvLayer). "
+    "Requires a non-composite HuggingFace model.",
 )
 @cli_utils.build_config_option(
     help="JSON config file with overrides (WinMLBuildConfig format)",
@@ -324,7 +325,7 @@ def config(
         if config_file:
             config_path = Path(config_file)
             try:
-                content = config_path.read_text()
+                content = config_path.read_text(encoding="utf-8")
                 if not content.strip():
                     raise click.UsageError(f"Config file is empty: {config_path}")
                 data = json.loads(content)
@@ -343,7 +344,7 @@ def config(
         if shape_config_file:
             shape_config_path = Path(shape_config_file)
             try:
-                content = shape_config_path.read_text()
+                content = shape_config_path.read_text(encoding="utf-8")
                 if not content.strip():
                     raise click.UsageError(f"I/O config file is empty: {shape_config_path}")
                 shape_config = json.loads(content)
@@ -425,6 +426,11 @@ def config(
                 hf_model, model_type, task, trust_remote_code=trust_remote_code
             )
             if pipeline_components:
+                if module is not None:
+                    raise click.UsageError(
+                        "--module is not supported for composite models. "
+                        "Omit --module to generate one config per component."
+                    )
                 # Export controls target a single export graph; a composite model
                 # has one export per sub-component with distinct inputs. Reject on
                 # raw flag presence — before loading/validating the JSON — so the
@@ -626,7 +632,7 @@ def config(
         if output:
             cli_utils.guard_output(output, overwrite)
             output.parent.mkdir(parents=True, exist_ok=True)
-            output.write_text(config_json)
+            output.write_text(config_json, encoding="utf-8")
             suffix = f"  [dim]({_n_modules} submodules)[/dim]" if _n_modules else ""
             print_success(console, f"Config saved to: [bold]{output}[/bold]{suffix}")
         else:
@@ -693,6 +699,13 @@ def _generate_pipeline_configs(
     """Generate and save one config file per pipeline sub-component."""
     from ..config import generate_hf_build_config
 
+    if output:
+        for component_name in components:
+            suffixed = output.with_stem(f"{output.stem}_{component_name}")
+            if suffixed.is_dir():
+                raise click.UsageError(f"Config output is a directory: {suffixed}")
+            cli_utils.guard_output(suffixed, overwrite)
+
     for component_name, component_task in components.items():
         console.print(
             f"[dim]Generating config for component '{component_name}' "
@@ -724,7 +737,7 @@ def _generate_pipeline_configs(
             cli_utils.guard_output(suffixed, overwrite)
             suffixed.parent.mkdir(parents=True, exist_ok=True)
             tmp = suffixed.with_suffix(".json.tmp")
-            tmp.write_text(config_json)
+            tmp.write_text(config_json, encoding="utf-8")
             tmp.replace(suffixed)
             console.print(f"[green]Config saved to:[/green] {suffixed}")
         else:

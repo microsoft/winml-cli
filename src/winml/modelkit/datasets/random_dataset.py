@@ -78,7 +78,10 @@ class RandomDataset:
                 )
             )
 
-        # Generate synthetic dataset
+        # Keep the row index separate even if the graph uses its usual name.
+        self._label_col = "sample_id"
+        while self._label_col in self._io_config["input_names"]:
+            self._label_col = "_" + self._label_col
         self.dataset = self._load_dataset()
 
     def __len__(self) -> int:
@@ -92,7 +95,7 @@ class RandomDataset:
     @property
     def label_col(self) -> str:
         """Label column name (readonly). RandomDataset has no labels."""
-        return "sample_id"
+        return self._label_col
 
     def _generate_random_sample(self, index: int) -> dict[str, Any]:
         """Generate a single random sample as torch tensors.

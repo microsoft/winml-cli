@@ -800,6 +800,9 @@ class TestStaticPassQuantizationRegionHints:
             return convert_version(model, target_version)
 
         monkeypatch.setattr(version_converter, "convert_version", convert_compact_model)
+        monkeypatch.setattr(
+            "os.chdir", lambda _: pytest.fail("quantization must preserve the process CWD")
+        )
         result = StaticPass(
             WinMLQuantizationConfig(
                 mode="static",

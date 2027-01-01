@@ -109,8 +109,15 @@ class TestCompileIdempotency:
 
         session = WinMLQairtSession(onnx_path=simple_matmul_onnx)
 
+        def compile_locked(_python):
+            from winml.modelkit.utils.manifest import _active_lock
+
+            assert _active_lock.publishing is False
+
         with (
-            patch.object(session, "_compile_to_qnn_bin") as mock_compile,
+            patch.object(
+                session, "_compile_to_qnn_bin", side_effect=compile_locked
+            ) as mock_compile,
             patch.object(session, "_create_context_bin_info") as mock_create_info,
             patch.object(session, "_wrap_bin_to_onnx") as mock_wrap,
             patch.object(

@@ -91,7 +91,8 @@ class TextDataset(BaseTaskDataset):
         if self._dataset_name is None:
             self._dataset_name = DEFAULT_TEXT_DATASET
             self._config["subset"] = self._config.get("subset", DEFAULT_TEXT_DATASET_SUBSET)
-            self._data_split = self._data_split or "train"
+        if self._data_split is None:
+            self._data_split = "train"
 
     def _resolve_max_length(self) -> None:
         """Resolve max_length with priority: io_config > explicit > default."""

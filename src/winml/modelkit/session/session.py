@@ -26,7 +26,9 @@ from google.protobuf.message import DecodeError
 
 from ..core.onnx_utils import get_io_config
 from ..onnx import get_onnx_model_hash, is_compiled_onnx
+from ..utils.manifest import _artifact_lock
 from ..utils.native_stderr import (
+    _session_warning_filter,
     get_win32_fd_handle,
     get_win32_std_handle,
     native_fd_redirect_lock,
@@ -150,10 +152,10 @@ def _suppress_native_output(log_path: str | Path | None = None) -> Iterator[None
     """Redirect native stdout to a log file (or devnull) for the block.
 
     QNN SDK's compiler writes progress via native C++ stdout that Python's
-    logging can't intercept. Only stdout — stderr is left alone so Rich
-    displays and Python logging still work.
+    logging can't intercept. Perf can also request warning filtering on
+    stderr for the duration of the native call.
     """
-    with native_fd_redirect_lock():
+    with _session_warning_filter(), native_fd_redirect_lock():
         fd: int | None = None
         old_stdout: int | None = None
         old_win32_stdout = get_win32_std_handle(1)
@@ -522,7 +524,7 @@ class WinMLSession:
                 session_option_entries=self._active_session_option_entries,
                 provider_options=self._provider_options,
             )
-            with _suppress_native_output():
+            with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
                 self._session = ort.InferenceSession(self._onnx_path, sess_options=so)
             self._running_model_path = self._onnx_path
             _dev = self._ep_device.device
@@ -557,7 +559,7 @@ class WinMLSession:
 
         if not self._persist_jit:
             try:
-                with _suppress_native_output():
+                with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
                     session = ort.InferenceSession(
                         str(self._onnx_path),
                         sess_options=_build_session_options(
@@ -593,49 +595,52 @@ class WinMLSession:
         # redirect to log file to keep the console clean.
         compile_log = self._onnx_path.parent / "compile.log"
 
-        if is_compiled_onnx(self._onnx_path):
-            # Input model is already an EPContext — use it directly.
-            logger.info("Model already compiled (EPContext), skipping ModelCompiler")
-        else:
-            prepared_model = self._compile_epcontext_with_stable_source(compile_log)
+        # Pin the source before inspecting it or taking the cache lease. Keep it
+        # stable through the native open, including fallback to the original graph.
+        with _artifact_lock(self._onnx_path.parent):
+            if is_compiled_onnx(self._onnx_path):
+                # Input model is already an EPContext — use it directly.
+                logger.info("Model already compiled (EPContext), skipping ModelCompiler")
+            else:
+                prepared_model = self._compile_epcontext_with_stable_source(compile_log)
 
-        model_path = prepared_model.path
+            model_path = prepared_model.path
 
-        try:
-            # Create the runtime InferenceSession against the (possibly compiled) model.
-            runtime_so = _build_session_options(
-                self._ep_device,
-                self._ep_config,
-                None,
-                self._session_options_factory,
-                session_option_entries=self._active_session_option_entries,
-                provider_options=self._provider_options,
-            )
-            with prepared_model, _suppress_native_output(compile_log):
-                session = ort.InferenceSession(str(model_path), sess_options=runtime_so)
+            try:
+                # Create the runtime InferenceSession against the (possibly compiled) model.
+                runtime_so = _build_session_options(
+                    self._ep_device,
+                    self._ep_config,
+                    None,
+                    self._session_options_factory,
+                    session_option_entries=self._active_session_option_entries,
+                    provider_options=self._provider_options,
+                )
+                with prepared_model, _suppress_native_output(compile_log):
+                    session = ort.InferenceSession(str(model_path), sess_options=runtime_so)
 
-            actual_providers = session.get_providers()
-            logger.info(
-                "Session created for device %s, providers: %s",
-                target_device,
-                actual_providers,
-            )
+                actual_providers = session.get_providers()
+                logger.info(
+                    "Session created for device %s, providers: %s",
+                    target_device,
+                    actual_providers,
+                )
 
-        except Exception as e:
-            prepared_model.release()
-            if prepared_model.markerless and model_path != self._onnx_path:
-                self._discard_epcontext_generation(model_path)
-            self._state = SessionState.ERROR
-            self._last_error = e
-            raise CompilationError(
-                message=f"Failed to compile for {target_device}",
-                context={
-                    "device": target_device,
-                    "onnx_path": str(self._onnx_path),
-                    "error": str(e),
-                },
-                suggestion=self._get_compile_suggestion(target_device, e),
-            ) from e
+            except Exception as e:
+                prepared_model.release()
+                if prepared_model.markerless and model_path != self._onnx_path:
+                    self._discard_epcontext_generation(model_path)
+                self._state = SessionState.ERROR
+                self._last_error = e
+                raise CompilationError(
+                    message=f"Failed to compile for {target_device}",
+                    context={
+                        "device": target_device,
+                        "onnx_path": str(self._onnx_path),
+                        "error": str(e),
+                    },
+                    suggestion=self._get_compile_suggestion(target_device, e),
+                ) from e
 
         self._session = session
         self._running_model_path = model_path
@@ -1274,7 +1279,8 @@ class WinMLSession:
 
     def _reset_runtime_state(self, *, cleanup_markerless: bool) -> None:
         """Release the native session and optionally its private EPContext artifacts."""
-        self._session = None
+        with _session_warning_filter():
+            self._session = None
         if cleanup_markerless:
             self._cleanup_markerless_epcontext_generations()
         self._running_model_path = None
@@ -1307,7 +1313,8 @@ class WinMLSession:
         try:
             import onnx as _onnx
 
-            model = _onnx.load(str(onnx_path), load_external_data=False)
+            with _artifact_lock(onnx_path.parent):
+                model = _onnx.load(str(onnx_path), load_external_data=False)
             return {n.name: n.op_type for n in model.graph.node if n.name and n.op_type}
         except Exception as e:
             # Defensive: any exception during ONNX load (missing file,
@@ -1570,7 +1577,8 @@ class WinMLSession:
 
         def _restore_baseline() -> Exception | None:
             """Reconstruct the pre-perf session from snapshots, never retained objects."""
-            self._session = None
+            with _session_warning_filter():
+                self._session = None
             self._active_session_option_entries = saved_sess_entries
             self._provider_options = saved_prov
             self._ep = saved_ep
@@ -1588,7 +1596,7 @@ class WinMLSession:
                 return None
 
             try:
-                with _suppress_native_output():
+                with _artifact_lock(active_model_path.parent), _suppress_native_output():
                     self._session = ort.InferenceSession(
                         active_model_path,
                         sess_options=_build_session_options(
@@ -1623,7 +1631,7 @@ class WinMLSession:
                     session_option_entries=desired_sess_entries,
                     provider_options=new_prov,
                 )
-                with _suppress_native_output():
+                with _artifact_lock(active_model_path.parent), _suppress_native_output():
                     self._session = ort.InferenceSession(active_model_path, sess_options=so)
                 self._provider_options = new_prov
                 self._active_session_option_entries = desired_sess_entries
@@ -1724,10 +1732,12 @@ class WinMLSession:
         if self._io_config is None:
             from ..onnx import load_onnx
 
-            model = load_onnx(self._onnx_path, load_weights=False, validate=False)
+            with _artifact_lock(self._onnx_path.parent):
+                model = load_onnx(self._onnx_path, load_weights=False, validate=False)
+                value_ranges = self._load_input_value_ranges()
             self._io_config = get_io_config(model)
             # Enrich with value_range from build config if available
-            self._io_config["input_value_ranges"] = self._load_input_value_ranges()
+            self._io_config["input_value_ranges"] = value_ranges
             self._io_config["precision"] = self._get_precision(model)
         return self._io_config
 

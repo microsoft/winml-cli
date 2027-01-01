@@ -903,7 +903,7 @@ dev = [
 requires-dist = [
     { name = "click", specifier = ">=8.4" },
     { name = "colorama", specifier = ">=0.4.6" },
-    { name = "filelock", specifier = ">=3.20" },
+    { name = "filelock", specifier = ">=3.21" },
     { name = "httpx", specifier = ">=0.24.0" },
     { name = "jsonschema", specifier = ">=4.23" },
     { name = "ml-dtypes", specifier = "==0.5.4" },

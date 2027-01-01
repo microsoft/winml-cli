@@ -175,6 +175,61 @@ def mock_generate_config():
 # =============================================================================
 
 
+@pytest.mark.parametrize(
+    "mode", ["collision", "overwrite", "stdout", "directory", "overwrite_directory"]
+)
+def test_composite_output_preflight(runner, tmp_path, mock_generate_config, mode):
+    from winml.modelkit.commands.config import config
+
+    components = {"first": "feature-extraction", "second": "text-generation"}
+    output = tmp_path / "config.json"
+    first = tmp_path / "config_first.json"
+    second = tmp_path / "config_second.json"
+    original = json.dumps({"existing": True})
+    if mode.endswith("directory"):
+        second.mkdir()
+    else:
+        second.write_text(original)
+    args = ["-m", "test-model"]
+    if mode != "stdout":
+        args += ["-o", str(output)]
+    if mode in ("overwrite", "overwrite_directory"):
+        args.append("--overwrite")
+
+    with patch(
+        "winml.modelkit.commands.config._resolve_composite_model_components",
+        return_value=components,
+    ):
+        result = runner.invoke(config, args)
+
+    if mode.endswith("directory"):
+        assert result.exit_code == 2, result.output
+        assert str(second) in result.output
+        assert second.is_dir()
+        assert not first.exists()
+        mock_generate_config.assert_not_called()
+    elif mode == "collision":
+        assert result.exit_code != 0
+        assert str(second) in result.output
+        assert "--overwrite" in result.output
+        assert second.read_text() == original
+        assert not first.exists()
+        mock_generate_config.assert_not_called()
+    else:
+        assert result.exit_code == 0, result.output
+        assert [call.kwargs["task"] for call in mock_generate_config.call_args_list] == list(
+            components.values()
+        )
+        generated = mock_generate_config.return_value.to_dict.return_value
+        if mode == "overwrite":
+            assert json.loads(first.read_text()) == generated
+            assert json.loads(second.read_text()) == generated
+        else:
+            assert json.dumps(generated, indent=2) in result.output
+            assert not first.exists()
+            assert second.read_text() == original
+
+
 @pytest.mark.parametrize("backend", [None, "ort", "cgc"])
 @pytest.mark.parametrize("no_quant", [False, True])
 @pytest.mark.parametrize("kind", ["hf", "onnx", "module"])
@@ -1189,14 +1244,19 @@ class TestConfigExportControls:
         # Rejected up front, before any config generation.
         mock_generate.assert_not_called()
 
-    def test_composite_model_rejects_export_overrides(
-        self, runner: CliRunner, tmp_path: Path
+    @pytest.mark.parametrize("flag", ["--dynamic-axes", "--module"])
+    def test_composite_model_rejects_single_graph_options(
+        self, runner: CliRunner, tmp_path: Path, flag: str
     ) -> None:
-        """Composite models reject export overrides instead of fanning them out."""
+        """Reject single-graph options before generating any component configs."""
         from winml.modelkit.commands.config import config
 
-        dynamic_axes = tmp_path / "dynamic_axes.json"
-        dynamic_axes.write_text(json.dumps({"input_ids": {"0": "batch"}}))
+        output = tmp_path / "out" / "config.json"
+        value = "Block"
+        if flag == "--dynamic-axes":
+            dynamic_axes = tmp_path / "dynamic_axes.json"
+            dynamic_axes.write_text(json.dumps({"input_ids": {"0": "batch"}}))
+            value = str(dynamic_axes)
 
         with (
             patch(
@@ -1207,13 +1267,13 @@ class TestConfigExportControls:
                 "winml.modelkit.commands.config._generate_pipeline_configs",
             ) as mock_pipeline,
         ):
-            result = runner.invoke(
-                config, ["-m", "some/seq2seq", "--dynamic-axes", str(dynamic_axes)]
-            )
+            result = runner.invoke(config, ["-m", "some/seq2seq", flag, value, "-o", str(output)])
 
-        assert result.exit_code != 0
+        assert result.exit_code == 2, result.output
+        assert flag in result.output
         assert "composite" in result.output
         mock_pipeline.assert_not_called()
+        assert not output.parent.exists()
 
     def test_composite_rejection_precedes_json_validation(
         self, runner: CliRunner, tmp_path: Path

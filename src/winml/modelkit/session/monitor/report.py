@@ -61,7 +61,7 @@ def write_op_trace_json(result: OpTraceResult, output_path: Path | str) -> None:
     """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(result.to_json())
+    output_path.write_text(result.to_json(), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------

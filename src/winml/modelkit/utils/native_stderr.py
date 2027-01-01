@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -38,6 +39,7 @@ from .._env import env_flag_enabled
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from contextlib import AbstractContextManager
 
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ _NATIVE_PREFIX_SEVERITY_RE = re.compile(
 _NATIVE_HIDDEN_PREFIX_SEVERITIES = {b"trace", b"debug", b"info", b"warning", b"warn"}
 _NATIVE_READER_JOIN_TIMEOUT_SECONDS = 1.0
 _NATIVE_FD_REDIRECT_LOCK = threading.RLock()
+_FILTER_SESSION_WARNINGS = ContextVar("filter_session_warnings", default=False)
 # WriteConsoleW errors when a console stream's fd is not a usable console:
 # ERROR_INVALID_FUNCTION (1) for devnull or a pipe, ERROR_INVALID_HANDLE (6) for
 # a disk file or a stale handle.
@@ -283,6 +286,21 @@ def suppress_native_warnings(
                     _flush_python_stderr()
     if redirect_failed:
         yield
+
+
+@contextmanager
+def _request_session_warning_filter() -> Iterator[None]:
+    """Opt into filtering without holding the fd lock while waiting for model files."""
+    token = _FILTER_SESSION_WARNINGS.set(True)
+    try:
+        yield
+    finally:
+        _FILTER_SESSION_WARNINGS.reset(token)
+
+
+def _session_warning_filter() -> AbstractContextManager[None]:
+    """Redirect only at a native call, after acquiring any session and artifact locks."""
+    return suppress_native_warnings(enabled=_FILTER_SESSION_WARNINGS.get())
 
 
 @contextmanager

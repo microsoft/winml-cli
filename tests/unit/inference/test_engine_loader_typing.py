@@ -61,6 +61,23 @@ def test_load_from_onnx_uses_ep_device_kwarg(tmp_path: Path) -> None:
     assert "ep" not in call.kwargs
 
 
+def test_onnx_routing_waits_for_publication(tmp_path: Path) -> None:
+    """The old graph can be temporarily absent while a writer installs the new one."""
+    model = tmp_path / "model.onnx"
+    engine = InferenceEngine()
+    with (
+        patch("winml.modelkit.inference.engine._artifact_lock") as lock,
+        patch.object(engine, "_load_from_onnx") as load,
+        patch.object(engine, "_load_from_hf") as load_hf,
+        patch.object(engine, "_create_pipeline", return_value=None),
+    ):
+        lock.return_value.__enter__.side_effect = model.touch
+        engine.load(model)
+        lock.assert_called_once_with(tmp_path)
+        load.assert_called_once()
+        load_hf.assert_not_called()
+
+
 def test_load_from_hf_uses_ep_device_kwarg() -> None:
     """_load_from_hf must call WinMLAutoModel.from_pretrained with ep_device= (positional or kw)."""
     engine = InferenceEngine()
@@ -123,3 +140,34 @@ def test_load_from_build_dir_constructs_with_ep_device(tmp_path: Path) -> None:
     call = winml_class.call_args
     assert call.kwargs.get("ep_device") is fake_ep_device
     assert "device" not in call.kwargs
+
+
+def test_build_directory_readers_hold_lock_through_model_open(tmp_path: Path) -> None:
+    """Discovery and model creation must observe the same published files."""
+    engine = InferenceEngine()
+    model = tmp_path / "model.onnx"
+
+    def check_read(**kwargs):
+        lock.assert_called_once_with(tmp_path)
+        lock.return_value.__enter__.assert_called_once_with()
+        lock.return_value.__exit__.assert_not_called()
+        return MagicMock()
+
+    def discover(directory: Path, **kwargs):
+        assert directory == tmp_path
+        check_read()
+        return model, {"model_id": directory.name}
+
+    with (
+        patch("winml.modelkit.inference.engine._artifact_lock") as lock,
+        patch("winml.modelkit.inference.engine._find_build_artifacts", side_effect=discover),
+        patch("winml.modelkit.inference.engine._resolve_ep_device", return_value=_fake_ep_device()),
+        patch("winml.modelkit.models.winml.get_winml_class", return_value=check_read),
+        patch.object(engine, "_attach_hf_config"),
+    ):
+        engine.load_schema_only(tmp_path)
+        assert engine.model_id == tmp_path.name
+        lock.return_value.__exit__.assert_called_once()
+        lock.reset_mock()
+        engine._load_from_build_dir(tmp_path, task=None, device="cpu", ep=None)
+        lock.return_value.__exit__.assert_called_once()

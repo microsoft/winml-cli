@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,13 @@ import numpy as np
 import onnx
 from onnx import external_data_helper
 
-from .persistence import _cleanup_partial_save, _raise_save_error, load_onnx, save_onnx
+from .persistence import (
+    ONNXSaveError,
+    _cleanup_partial_save,
+    _raise_save_error,
+    load_onnx,
+    save_onnx,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -221,6 +228,11 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
     return hash_obj.hexdigest()[:16]
 
 
+def _external_data_dir(src: Path) -> Path:
+    """Match ONNX's lexical normalization of .. without following symlinks."""
+    return Path(os.path.abspath(src)).parent  # noqa: PTH100
+
+
 def copy_onnx_model(
     src: str | Path,
     dst: str | Path,
@@ -235,19 +247,43 @@ def copy_onnx_model(
     Args:
         src: Source ONNX model path.
         dst: Destination ONNX model path.
+
+    Raises:
+        ONNXSaveError: A destination overlaps a source file or the copy fails.
     """
-    src = Path(src).resolve()
+    # Keep the original traversal for opening the graph. ONNX normalizes only the weights path.
+    src = Path(src).absolute()
     dst = Path(dst).resolve()
-    dst.parent.mkdir(parents=True, exist_ok=True)
 
     try:
-        try:
-            external_files = get_external_data_files(src)
-        except Exception:
-            # Not a valid ONNX file or can't parse — fall back to simple copy
-            shutil.copy2(src, dst)
-            return
+        external_files = get_external_data_files(src)
+    except Exception:
+        # Preserve the simple file copy fallback for unparseable inputs.
+        external_files = []
 
+    # Check before entering the cleanup handler. A failed self-copy must not
+    # cause an original model or external weight to be treated as a partial save.
+    dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
+    data_dir = _external_data_dir(src)
+    inputs = [src, *(data_dir / name for name in external_files)]
+    for path in inputs:
+        if not path.is_file():
+            raise ONNXSaveError(f"Copy input is not a file: {path}", path=path)
+    for target in (dst, dst_data):
+        if target is None or not target.exists():
+            continue
+        # copy2 treats a directory as a request to append the source basename.
+        if target.is_dir():
+            raise ONNXSaveError(f"Copy destination is a directory: {target}", path=target)
+        if any(target.samefile(path) for path in inputs):
+            raise ONNXSaveError(f"Copy destination overlaps an input file: {target}", path=target)
+    if dst_data is not None and (
+        dst_data.resolve() == dst or (dst.exists() and dst_data.exists() and dst.samefile(dst_data))
+    ):
+        raise ONNXSaveError(f"Model and data destinations overlap: {dst}", path=dst)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
         if not external_files:
             # No external data — simple copy
             shutil.copy2(src, dst)
@@ -263,7 +299,7 @@ def copy_onnx_model(
         # A failed copy (commonly disk-full) can leave a truncated destination
         # and/or .data sidecar behind. Remove them and surface a clear error
         # instead of letting a later stage load the corrupt model.
-        _cleanup_partial_save(dst, dst.parent / f"{dst.name}.data")
+        _cleanup_partial_save(dst, dst_data)
         _raise_save_error(e, dst)
 
     logger.debug(
@@ -284,7 +320,7 @@ def _copy_single_external(
     Copies the .data file directly (no memory load of weights),
     then patches the .onnx protobuf to point to the new data filename.
     """
-    src_data = src.parent / data_filename
+    src_data = _external_data_dir(src) / data_filename
     dst_data_name = f"{dst.name}.data"
     dst_data = dst.parent / dst_data_name
 

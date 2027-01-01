@@ -104,6 +104,22 @@ class TestSpearmanCorrelationMetric:
         result = metric.compute([1.0] * 10, [0.5, 1.2, 3.1, 4.0, 2.0, 0.1, 3.5, 4.8, 1.7, 2.9])
         assert result["cosine_spearman"] == 0.0
 
+    def test_mismatched_lengths_raises(self):
+        metric = SpearmanCorrelationMetric()
+        with pytest.raises(ValueError, match="same length"):
+            metric.compute([0.1, 0.5, 0.9], [1.0, 2.0, 3.0, 4.0])
+
+    @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_predictions_raises(self, bad_val):
+        metric = SpearmanCorrelationMetric()
+        with pytest.raises(ValueError, match="finite"):
+            metric.compute([0.1, bad_val, 0.9], [1.0, 2.0, 3.0])
+
+    def test_non_finite_references_raises(self):
+        metric = SpearmanCorrelationMetric()
+        with pytest.raises(ValueError, match="finite"):
+            metric.compute([0.1, 0.5, 0.9], [1.0, float("nan"), 3.0])
+
 
 # ---------------------------------------------------------------------------
 # WinMLFeatureExtractionEvaluator._embed

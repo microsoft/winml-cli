@@ -7,11 +7,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
-
-
-if TYPE_CHECKING:
-    from pathlib import Path
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +16,108 @@ from winml.modelkit.utils.manifest import (
     ManifestStage,
     WinMLManifest,
 )
+
+
+def test_lock_directory_override_works_without_a_home(tmp_path, monkeypatch):
+    from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
+
+    def no_home():
+        raise RuntimeError("home unavailable")
+
+    monkeypatch.setattr("winml.modelkit.utils.manifest.Path.home", no_home)
+    monkeypatch.delenv("WINML_ARTIFACT_LOCK_DIR", raising=False)
+    with pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR"), _artifact_lock(tmp_path):
+        pytest.fail("missing lock namespace must prevent access")
+
+    root = tmp_path / "locks"
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(root))
+    with _artifact_lock(tmp_path / "models"):
+        assert _artifact_lock_path().parent == root
+        assert _artifact_lock_path().is_file()
+
+
+@pytest.mark.parametrize("publish", [False, True])
+def test_lock_database_errors_report_the_override_only_during_acquisition(
+    tmp_path, monkeypatch, publish
+):
+    import sqlite3
+    from unittest.mock import Mock, patch
+
+    from filelock import Timeout
+
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    error = sqlite3.OperationalError("readonly database")
+    with patch("filelock.ReadWriteLock") as factory:
+        lock = factory.return_value
+        acquire = lock.acquire_write if publish else lock.acquire_read
+        acquire.side_effect = [Timeout("busy"), error] if publish else error
+        with (
+            pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR") as failure,
+            _artifact_lock(tmp_path, publish=publish),
+        ):
+            pytest.fail("the database failed before access was granted")
+        assert failure.value.__cause__ is error
+        lock.close.assert_called_once_with()
+
+    operation = Mock(side_effect=error)
+    with (
+        pytest.raises(sqlite3.OperationalError) as body_error,
+        _artifact_lock(tmp_path, publish=publish),
+    ):
+        operation()
+    assert body_error.value is error
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_nested_artifact_locks_release_after_success_and_failure(tmp_path, monkeypatch, publish):
+    from winml.modelkit.utils.manifest import _active_lock, _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    with _artifact_lock(tmp_path, publish=publish):
+        with _artifact_lock(tmp_path / "nested"):
+            assert _active_lock.publishing is publish
+        if publish:
+            with _artifact_lock(tmp_path, publish=True):
+                assert _active_lock.publishing
+        else:
+            with (
+                pytest.raises(RuntimeError, match="Cannot publish"),
+                _artifact_lock(tmp_path, publish=True),
+            ):
+                pytest.fail("read lock promoted")
+    assert not hasattr(_active_lock, "publishing")
+    with pytest.raises(ValueError), _artifact_lock(tmp_path, publish=publish):
+        int(tmp_path.name + "-invalid")
+    assert not hasattr(_active_lock, "publishing")
+    with _artifact_lock(tmp_path, publish=not publish):
+        assert _active_lock.publishing is not publish
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_unfinished_publication_blocks_descendants(tmp_path, monkeypatch, publish):
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER, _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    root = tmp_path / "bundle"
+    root.mkdir()
+    marker = root / _PUBLICATION_MARKER
+    marker.touch()
+    with (
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root / "nested", publish=publish),
+    ):
+        pytest.fail("incomplete bundle was opened")
+    with (
+        _artifact_lock(tmp_path / "other"),
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root),
+    ):
+        pytest.fail("nested read of incomplete bundle")
+    marker.unlink()
+    with _artifact_lock(root, publish=publish):
+        assert not marker.exists()
 
 
 class TestManifestStage:
@@ -217,3 +315,47 @@ class TestWinMLManifestIO:
         assert raw["schema_version"] == 1
         assert raw["source"] == "export"
         assert raw["export_stats"]["tagged_nodes"] == 10
+
+    def test_save_and_load_use_explicit_utf8_encoding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Manifest I/O passes explicit UTF-8 encoding and round-trips non-ASCII text."""
+        seen_encodings: list[str | None] = []
+        orig_write = Path.write_text
+        orig_read = Path.read_text
+
+        def tracked_write(
+            self: Path,
+            data: str,
+            encoding: str | None = None,
+            errors: str | None = None,
+            newline: str | None = None,
+        ) -> int:
+            if self.name == MANIFEST_FILENAME:
+                seen_encodings.append(encoding)
+            return orig_write(self, data, encoding=encoding, errors=errors, newline=newline)
+
+        def tracked_read(
+            self: Path,
+            encoding: str | None = None,
+            errors: str | None = None,
+        ) -> str:
+            if self.name == MANIFEST_FILENAME:
+                seen_encodings.append(encoding)
+            return orig_read(self, encoding=encoding, errors=errors)
+
+        monkeypatch.setattr(Path, "write_text", tracked_write)
+        monkeypatch.setattr(Path, "read_text", tracked_read)
+
+        m = WinMLManifest(
+            source="export",
+            model_id="org/模型-测试",
+            task="text-generation",
+            final_artifact="模型.onnx",
+        )
+        path = tmp_path / MANIFEST_FILENAME
+        m.save(path)
+        loaded = WinMLManifest.load(path)
+        assert loaded.model_id == "org/模型-测试"
+        assert loaded.final_artifact == "模型.onnx"
+        assert seen_encodings == ["utf-8", "utf-8"]

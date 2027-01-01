@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import errno
 import logging
-import os
 from pathlib import Path
 from typing import NoReturn
 
@@ -133,18 +132,22 @@ def load_onnx(
         onnx.checker.ValidationError: If *validate* is True and the model
             fails validation.
     """
+    from ..utils.manifest import _artifact_lock
+
     path = Path(path)
-    if not path.exists():
-        msg = f"ONNX model not found: {path}"
-        raise FileNotFoundError(msg)
+    # Guard validation and external data reads with the same lock as publication.
+    with _artifact_lock(path.parent):
+        if not path.exists():
+            msg = f"ONNX model not found: {path}"
+            raise FileNotFoundError(msg)
 
-    logger.debug("Loading ONNX model from %s (weights=%s)", path, load_weights)
+        logger.debug("Loading ONNX model from %s (weights=%s)", path, load_weights)
 
-    if validate:
-        logger.debug("Validating ONNX model at %s", path)
-        onnx.checker.check_model(str(path))
+        if validate:
+            logger.debug("Validating ONNX model at %s", path)
+            onnx.checker.check_model(str(path))
 
-    model = onnx.load(str(path), load_external_data=load_weights)
+        model = onnx.load(str(path), load_external_data=load_weights)
     logger.debug(
         "Loaded ONNX model: %d nodes, %d initializers",
         len(model.graph.node),
@@ -203,27 +206,20 @@ def save_onnx(
             path,
             ext_location,
         )
-        # Temporarily change CWD to the output directory so that the ONNX
-        # library's CWD-relative existence check (external_data_helper.py)
-        # resolves against the correct output directory rather than the
-        # process CWD.  This avoids a false-positive FileExistsError when a
-        # stale .data sidecar exists in the process CWD from a previous build
-        # but the actual output directory is clean.
-        # path.parent is guaranteed to exist: mkdir() was called above.
-        original_cwd = Path.cwd()
+        # ONNX 1.20 checks an explicit location against the process working
+        # directory. Select tensors first, then set the graph-relative location.
+        from onnx.external_data_helper import (
+            _get_initializer_tensors,
+            convert_model_to_external_data,
+            set_external_data,
+        )
+
         try:
-            try:
-                os.chdir(path.parent)
-                onnx.save_model(
-                    model,
-                    path.name,
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location=ext_location,
-                    size_threshold=1024,
-                )
-            finally:
-                os.chdir(original_cwd)
+            convert_model_to_external_data(model, size_threshold=1024)
+            for tensor in _get_initializer_tensors(model):
+                if tensor.HasField("raw_data") and uses_external_data(tensor):
+                    set_external_data(tensor, location=ext_location)
+            onnx.save_model(model, str(path))
         except OSError as e:
             # A failed external-data write can leave a truncated .onnx and/or
             # .data sidecar behind; remove them so a later stage never loads a

@@ -5,12 +5,13 @@
 
 """Unit tests for align_labels and _filter_unsupported_labels."""
 
+import json
 from unittest.mock import patch
 
 import pytest
 from datasets import ClassLabel, Dataset, Features, Sequence, Value
 
-from winml.modelkit.eval import DatasetConfig, WinMLEvaluator
+from winml.modelkit.eval import DatasetConfig, WinMLEvaluationConfig, WinMLEvaluator
 from winml.modelkit.utils.eval_utils import DatasetValidationError
 
 
@@ -69,6 +70,30 @@ def make_ner_dataset(tag_seqs, names):
 
 
 class TestGetLabelMappingPriority:
+    @pytest.mark.parametrize("nested_build_config", [False, True])
+    def test_json_roundtrip_preserves_user_mapping_and_aligned_labels(self, nested_build_config):
+        names = [f"class{i}" for i in range(2)]
+        ev = make_evaluator(label2id={name: i for i, name in enumerate(names)})
+        mapping = {name: len(names) - i - 1 for i, name in enumerate(names)}
+        config = WinMLEvaluationConfig(dataset=DatasetConfig(path="test", label_mapping=mapping))
+        serialized = json.loads(json.dumps(config.to_dict()))
+        if nested_build_config:
+            from winml.modelkit.config import WinMLBuildConfig
+
+            restored = WinMLBuildConfig.from_dict({"eval": serialized}).eval
+            assert restored is not None
+        else:
+            restored = WinMLEvaluationConfig.from_dict(serialized)
+        dataset = make_dataset(list(range(len(names))), names)
+        expected = ev.align_labels(dataset, config.dataset)
+        actual = ev.align_labels(dataset, restored.dataset)
+        assert actual.to_dict() == expected.to_dict()
+        assert restored.dataset.label_mapping == mapping
+
+    @pytest.mark.parametrize("dataset", [{}, {"label_mapping": None}])
+    def test_missing_mapping_still_defaults_to_none(self, dataset):
+        assert WinMLEvaluationConfig.from_dict({"dataset": dataset}).dataset.label_mapping is None
+
     def test_user_mapping_wins(self):
         ev = make_evaluator(label2id={"cat": 0, "dog": 1})
         ds_config = DatasetConfig(
@@ -194,6 +219,73 @@ class TestAlignLabelsEndToEnd:
 # ---------------------------------------------------------------------------
 # _filter_unsupported_labels
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("filter_labels", [False, True])
+def test_report_counts_rows_passed_to_the_classification_metric(filter_labels):
+    from winml.modelkit.eval import WinMLEvaluationConfig, evaluate
+
+    names = [f"class{i}" for i in range(3)]
+    dataset = make_dataset(list(range(len(names))), names)
+    mapping = {name: i for i, name in enumerate(names)}
+    supported = names[:-1] if filter_labels else names
+    model = MockModel(label2id=mapping, id2label=dict(enumerate(supported)))
+    requested = len(dataset) + 1
+    config = WinMLEvaluationConfig(
+        task="text-classification",
+        model_id="test/model",
+        dataset=DatasetConfig(path="test-data", samples=requested, shuffle=False),
+    )
+    with (
+        patch("datasets.load_dataset", return_value=dataset),
+        patch("winml.modelkit.eval.evaluate.load_model", return_value=model),
+        patch("winml.modelkit.inference.pipeline.create_pipeline"),
+        patch("evaluate.evaluator") as factory,
+    ):
+        factory.return_value.compute.return_value = {}
+        result = evaluate(config)
+
+    scored = factory.return_value.compute.call_args.kwargs["data"]
+    assert len(scored) == len(supported)
+    assert result.to_dict()["dataset"]["samples"] == len(scored)
+    assert result.num_samples == len(scored)
+    assert config.dataset.samples == result.config.dataset.samples == requested
+
+
+@pytest.mark.parametrize("task", ["zero-shot-classification", "zero-shot-image-classification"])
+def test_zero_shot_report_counts_only_scored_rows(task):
+    from datasets import Image
+    from PIL import Image as PILImage
+
+    from winml.modelkit.eval import WinMLEvaluationConfig, evaluate, get_evaluator_class
+
+    names = [f"class{i}" for i in range(3)]
+    images = [PILImage.new("RGB", (2, 2)) for _ in names[:-1]] + [None]
+    dataset = Dataset.from_dict(
+        {"text": names, "image": images, "label": list(range(len(names)))},
+        features=Features(
+            {"text": Value("string"), "image": Image(), "label": ClassLabel(names=names)}
+        ),
+    )
+    requested = len(dataset) + 1
+    config = WinMLEvaluationConfig(
+        task=task,
+        model_id="test/model",
+        dataset=DatasetConfig(path="test-data", samples=requested, shuffle=False),
+    )
+    with (
+        patch("datasets.load_dataset", return_value=dataset),
+        patch("winml.modelkit.eval.evaluate.load_model", return_value=MockModel()),
+        patch.object(get_evaluator_class(config), "prepare_pipeline") as prepare,
+    ):
+        pipe = prepare.return_value
+        is_image = task == "zero-shot-image-classification"
+        pipe.return_value = [{"label": names[0]}] if is_image else {"labels": names}
+        result = evaluate(config)
+
+    assert pipe.call_count == (len(dataset) - 1 if is_image else len(dataset))
+    assert result.num_samples == result.to_dict()["dataset"]["samples"] == pipe.call_count
+    assert config.dataset.samples == result.config.dataset.samples == requested
 
 
 class TestFilterUnsupportedLabels:

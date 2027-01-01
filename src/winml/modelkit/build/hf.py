@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 from ..export import export_onnx
 from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import StagesResult, _build_workspace, run_build_stages
+from .common import StagesResult, _build_workspace, _check_build_paths, run_build_stages
 
 
 if TYPE_CHECKING:
@@ -160,31 +160,17 @@ def build_hf_model(
     # =========================================================================
     if model_id is not None and not model_id.strip():
         raise ValueError("model_id cannot be an empty string")
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+    _check_build_paths(output_dir)
 
     try:
         config.validate()
     except ValueError as e:
         raise ValueError(f"Config validation failed before build: {e}") from e
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     prefix = f"{cache_key}_" if cache_key else ""
     final_path = output_dir / f"{prefix}model.onnx"
     config_path = output_dir / f"{prefix}winml_build_config.json"
     manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
-
-    # Check for existing artifact (skip build if present and not rebuilding)
-    if final_path.exists() and not rebuild:
-        logger.info("Existing artifact found: %s", final_path)
-        return BuildResult(
-            output_dir=output_dir,
-            final_onnx_path=final_path,
-            config_path=config_path,
-            reused=True,
-            elapsed=time.monotonic() - start_time,
-        )
 
     with _build_workspace(
         output_dir,
@@ -197,7 +183,11 @@ def build_hf_model(
         max_iterations=hack_max_optim_iterations,
         skip_build=skip_build,
     ) as staging:
-        if staging == output_dir and final_path.exists() and not rebuild:
+        if staging == output_dir:
+            if not final_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached model changed during reuse: {final_path}. Retry the build."
+                )
             return BuildResult(
                 output_dir=output_dir,
                 final_onnx_path=final_path,
@@ -314,7 +304,7 @@ def _run_hf_build(
     # =========================================================================
     if skip_build:
         copy_onnx_model(export_path, final_path)
-        config_path.write_text(json.dumps(config.to_dict(), indent=2))
+        config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
         stages = StagesResult(
             current_path=final_path,
             is_pre_quantized=False,

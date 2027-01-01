@@ -117,10 +117,12 @@ def _load_config(
 
     config_path = Path(config_file)
     try:
-        content = config_path.read_text()
+        content = config_path.read_text(encoding="utf-8")
         if not content.strip():
             raise click.UsageError(f"Config file is empty: {config_path}")
         data = json.loads(content)
+    except OSError as e:
+        raise click.UsageError(f"Cannot read config file {config_path}: {e}") from e
     except json.JSONDecodeError as e:
         raise click.UsageError(f"Invalid JSON in config: {e}") from e
 
@@ -1341,6 +1343,7 @@ def build(
 
             # Resolve output directory and cache_key
             cache_key: str | None = None
+            source_hash = None
             if use_cache:
                 from ..cache import get_cache_dir, get_cache_key, get_model_dir
                 from ..loader import get_task_abbrev
@@ -1354,9 +1357,11 @@ def build(
                 cache_id = model or "random-init"
                 if model_is_onnx and model:
                     from ..onnx import get_onnx_model_hash
+                    from ..utils.manifest import _artifact_lock
 
-                    # Use the Python loader's model identity, including external data.
-                    cache_id = f"onnx-{get_onnx_model_hash(model)}"
+                    with _artifact_lock(Path(model).parent):
+                        source_hash = get_onnx_model_hash(model)
+                    cache_id = f"onnx-{source_hash}"
                 resolved_dir = get_model_dir(cache_id, cache_dir=get_cache_dir())
                 cache_key = get_cache_key(
                     get_task_abbrev(task),
@@ -1500,6 +1505,8 @@ def build(
                         else:
                             component_config.compile = copy.deepcopy(config.compile)
                         component_config.convert = copy.deepcopy(config.convert)
+                        if config.skip_optimize:
+                            component_config.skip_optimize = True
 
                         try:
                             component_config.validate()
@@ -1526,6 +1533,10 @@ def build(
                     _warn_partial_composite_build(completed, resolved_dir)
                     raise
             else:
+                if source_hash is not None:
+                    # Verify the identity inside the snapshot lock without making
+                    # it a second input to the build-options cache key.
+                    extra_kwargs["_expected_source_hash"] = source_hash
                 _run_single_build(
                     config=config,
                     config_file=config_file,
@@ -1653,7 +1664,6 @@ def _run_single_build(
             converter = CGCExporter(options)
         from ..build.common import _build_workspace
 
-        resolved_dir.mkdir(parents=True, exist_ok=True)
         source_path = Path(model_id) if _is_onnx and model_id else None
         stage_prefix = f"{source_path.stem}_" if source_path and not cache_key else prefix
         conversion_path = final_path.with_suffix(".mlir")
@@ -1674,9 +1684,27 @@ def _run_single_build(
             metadata=metadata,
             skip_optimize=extra_kwargs.get("skip_optimize", False) or config.skip_optimize,
             max_iterations=extra_kwargs.get("hack_max_optim_iterations", 3),
+            expected_source_hash=extra_kwargs.get("_expected_source_hash"),
         ) as work:
             publish_dir = resolved_dir if work != resolved_dir else None
-            if source_path is not None:
+            if work == resolved_dir:
+                # The workspace selected a cache hit. A concurrent swap must
+                # never turn this read into a build in the live directory.
+                if source_path is not None and not source_path.is_file():
+                    raise FileNotFoundError(f"ONNX file not found: {source_path}")
+                try:
+                    config.validate()
+                except ValueError as e:
+                    raise ValueError(f"Config validation failed: {e}") from e
+                if not final_path.is_file():
+                    raise FileNotFoundError(
+                        f"Cached artifact unavailable: {final_path}. Retry the build."
+                    )
+                _print_reused(final_path)
+                if converter is None:
+                    return
+                stage_timings = None
+            elif source_path is not None:
                 stage_timings = _build_onnx_pipeline(
                     config=config,
                     onnx_path=(
@@ -1704,6 +1732,7 @@ def _run_single_build(
                     preloaded_hf_config=preloaded_hf_config,
                 )
 
+            reused = stage_timings is None
             stage_timings = stage_timings or []
             if converter is not None:
                 _run_convert_stage(
@@ -1712,6 +1741,7 @@ def _run_single_build(
                     output_path=work / conversion_path.name,
                     publish_dir=publish_dir,
                     stage_timings=stage_timings,
+                    reused=reused,
                 )
                 final_path = conversion_path
         elapsed = time.monotonic() - start_time
@@ -2133,6 +2163,7 @@ def _run_convert_stage(
     output_path: Path,
     stage_timings: list[tuple[str, float | None]],
     publish_dir: Path | None = None,
+    reused: bool = False,
 ) -> Path:
     """Convert the final ONNX artifact to MLIR when configured."""
     from ..utils.console import StageLive
@@ -2140,7 +2171,24 @@ def _run_convert_stage(
     with StageLive("convert", console) as sl:
         sl.set_status("Converting ONNX to MLIR...")
         started = time.monotonic()
-        converter.export_onnx(model=current_path, output_path=output_path)
+        if reused:
+            from ..build.common import _StagedRebuild
+
+            # Convert a private snapshot without holding the publication lock.
+            plan = _StagedRebuild(
+                output_path.parent,
+                protected={current_path.resolve()},
+                stale=set(converter.output_artifacts(output_path)),
+                skip=set(),
+                coordinate=True,
+                source=current_path,
+                verify_snapshot=True,
+            )
+            with plan.stage() as stage:
+                snapshot = stage.parent / "input" / current_path.name
+                converter.export_onnx(model=snapshot, output_path=stage / output_path.name)
+        else:
+            converter.export_onnx(model=current_path, output_path=output_path)
         elapsed = time.monotonic() - started
         sl.set_done(elapsed)
         _show_artifact(sl, output_path, publish_dir)
@@ -2263,7 +2311,7 @@ def _build_hf_pipeline(
     )
 
     # Persist config after autoconf
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
 
     # ── Quantize stage ───────────────────────────────────────────
     # A model-type-specific quant policy (e.g. the qwen3_transformer_only w8a16
@@ -2382,7 +2430,7 @@ def _build_onnx_pipeline(
         skip_optimize=skip_optimize or config.skip_optimize,
     )
 
-    config_path.write_text(json.dumps(config.to_dict(), indent=2))
+    config_path.write_text(json.dumps(config.to_dict(), indent=2), encoding="utf-8")
 
     # ── Quantize stage ──────
     current_path = _run_quantize_stage(

@@ -3050,7 +3050,7 @@ requires-dist = [
     { name = "diffusers", specifier = ">=0.36" },
     { name = "evaluate", specifier = ">=0.4.6" },
     { name = "fastapi", specifier = ">=0.135.3" },
-    { name = "filelock", specifier = ">=3.20" },
+    { name = "filelock", specifier = ">=3.21" },
     { name = "hf-xet", specifier = ">=1.1.10" },
     { name = "httpx", specifier = ">=0.24.0" },
     { name = "jsonschema", specifier = ">=4.23" },
