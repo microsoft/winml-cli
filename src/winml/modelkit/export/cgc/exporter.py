@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import onnx
 from google.protobuf.message import Message
+from onnx.external_data_helper import uses_external_data
 from rich.console import Console
 
 from .artifacts import cgc_metadata_path
@@ -54,6 +56,8 @@ class CGCExportResult:
 def _external_data_locations(message: Message) -> Iterator[str]:
     """Include nested and sparse tensors, which ONNX's tensor iterator can omit."""
     if isinstance(message, onnx.TensorProto):
+        if not uses_external_data(message):
+            return
         for entry in message.external_data:
             if entry.key == "location":
                 yield entry.value
@@ -279,8 +283,12 @@ class CGCExporter:
 
         model_proto = onnx.load(str(source_path), load_external_data=False)
         locations = set(_external_data_locations(model_proto))
-        inputs = {source_path.resolve()}
-        inputs.update((source_path.parent / name).resolve() for name in locations)
+        resolved_source = source_path.resolve()
+        # ONNX collapses .. lexically for weights, while POSIX follows symlinks first.
+        lexical_parent = Path(os.path.abspath(source_path)).parent  # noqa: PTH100
+        data_dirs = {source_path.parent.resolve(), resolved_source.parent, lexical_parent}
+        inputs = {resolved_source}
+        inputs.update((base / name).resolve() for base in data_dirs for name in locations)
         for artifact in self.output_artifacts(output_path):
             if artifact.resolve() in inputs or (
                 artifact.exists()

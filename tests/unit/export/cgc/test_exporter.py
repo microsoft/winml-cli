@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 
 import json
+import os
 import sys
 from enum import Enum
 from pathlib import Path
@@ -393,6 +394,87 @@ def test_export_protects_sparse_weights(tmp_path: Path) -> None:
         CGCExporter(CGCOptions()).export_onnx(source, output)
 
     assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("lexical", [True, False])
+def test_export_protects_nested_weights_after_parent_traversal(tmp_path, monkeypatch, lexical):
+    graphs = tmp_path / "graphs"
+    inner = graphs / "inner"
+    inner.mkdir(parents=True)
+    graph = graphs / "source.onnx"
+    location = "weights/model.mlir"
+    resolved_weights = graphs / location
+    lexical_weights = tmp_path / location
+    resolved_weights.parent.mkdir()
+    lexical_weights.parent.mkdir()
+
+    model = _make_model()
+    weight = model.graph.initializer.pop(0)
+    constant = helper.make_node("Constant", [], ["value"], value=weight)
+    value = helper.make_tensor_value_info("value", weight.data_type, weight.dims)
+    branch = helper.make_graph([constant], "branch", [], [value])
+    model.graph.input.append(helper.make_tensor_value_info("condition", TensorProto.BOOL, []))
+    model.graph.node.insert(
+        0,
+        helper.make_node(
+            "If", ["condition"], [weight.name], then_branch=branch, else_branch=branch
+        ),
+    )
+    save_model(
+        model,
+        graph,
+        save_as_external_data=True,
+        convert_attribute=True,
+        location=location,
+        size_threshold=0,
+    )
+    checker.check_model(str(graph))
+    lexical_weights.write_bytes(resolved_weights.read_bytes())
+
+    if os.name == "nt":
+        # Windows collapses .. before opening the graph. Simulate ONNX's lexical base.
+        source = graph
+        abspath = os.path.abspath
+
+        def graph_abspath(path):
+            if os.fspath(path) == str(graph):
+                return str(tmp_path / graph.name)
+            return abspath(path)
+
+        monkeypatch.setattr(os.path, "abspath", graph_abspath)
+    else:
+        link = tmp_path / "link"
+        link.symlink_to(inner, target_is_directory=True)
+        source = link / ".." / graph.name
+
+    original = {path: path.read_bytes() for path in (graph, lexical_weights, resolved_weights)}
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(
+            source, lexical_weights if lexical else resolved_weights
+        )
+
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
+
+
+def test_export_ignores_stale_location_on_inline_tensor(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    model = _make_model()
+    weight = model.graph.initializer[0]
+    weight.data_location = TensorProto.DEFAULT
+    weight.external_data.add(key="location", value=output.name)
+    save_model(model, source)
+    original = source.read_bytes()
+
+    with patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+
+    assert output.is_file()
+    assert source.read_bytes() == original
 
 
 @pytest.mark.parametrize("external_source", [False, True])
