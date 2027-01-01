@@ -11,9 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
-import onnx
 import pytest
-from onnx import ModelProto, TensorProto, helper, numpy_helper, save_model
+from onnx import ModelProto, TensorProto, checker, helper, load, numpy_helper, save_model
 
 from winml.modelkit.export import InputTensorSpec, WinMLExportConfig
 from winml.modelkit.export.cgc import (
@@ -370,7 +369,7 @@ def test_export_rejects_input_collisions(tmp_path, output_name, weights_name, al
         CGCExporter(CGCOptions(external_weights=True)).export_onnx(source, output)
 
     assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
-    onnx.checker.check_model(str(source))
+    checker.check_model(str(source))
 
 
 def test_export_protects_sparse_weights(tmp_path: Path) -> None:
@@ -379,12 +378,12 @@ def test_export_protects_sparse_weights(tmp_path: Path) -> None:
     save_model(
         _make_model(), source, save_as_external_data=True, location=output.name, size_threshold=0
     )
-    model = onnx.load(source, load_external_data=False)
+    model = load(source, load_external_data=False)
     weight = model.graph.initializer.pop(0)
     indices = numpy_helper.from_array(np.arange(weight.dims[0], dtype=np.int64))
     model.graph.sparse_initializer.append(helper.make_sparse_tensor(weight, indices, weight.dims))
     save_model(model, source)
-    onnx.checker.check_model(str(source))
+    checker.check_model(str(source))
     original = output.read_bytes()
 
     with (
