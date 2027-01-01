@@ -111,17 +111,24 @@ class TensorSimilarityMetric:
             raise ValueError(
                 f"shape mismatch: prediction {prediction.shape} vs reference {reference.shape}",
             )
+        if not reference.size:
+            raise ValueError("Cannot compare empty tensors.")
         ref = reference.astype(np.float64).ravel()
         test = prediction.astype(np.float64).ravel()
 
         mse_val = _mse(ref, test)
-        self._per_sample["sqnr_db"].append(_sqnr_db(ref, test))
-        self._per_sample["psnr_db"].append(_psnr_db(ref, mse_val))
+        sqnr = _sqnr_db(ref, test)
+        psnr = _psnr_db(ref, mse_val)
         if cosine_similarity is None:
             cosine_similarity = _cosine_similarity(ref, test)
+        max_diff = _max_abs_diff(ref, test)
+
+        # Record the pair only after every metric has been computed.
+        self._per_sample["sqnr_db"].append(sqnr)
+        self._per_sample["psnr_db"].append(psnr)
         self._per_sample["cosine_similarity"].append(cosine_similarity)
         self._per_sample["mse"].append(mse_val)
-        self._per_sample["max_abs_diff"].append(_max_abs_diff(ref, test))
+        self._per_sample["max_abs_diff"].append(max_diff)
 
     def compute(self) -> dict[str, float]:
         """Return ``{f"{metric}_{stat}": float}`` for stats mean/std/min/max."""

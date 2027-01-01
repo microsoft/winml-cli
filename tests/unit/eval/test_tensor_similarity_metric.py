@@ -95,6 +95,15 @@ class TestPerSampleMath:
         with pytest.raises(ValueError, match="shape mismatch"):
             m.update(np.zeros((2, 3)), np.zeros((2, 4)))
 
+    def test_empty_pair_does_not_change_statistics(self):
+        metric = TensorSimilarityMetric()
+        ref = np.arange(6, dtype=np.float32).reshape(2, 3)
+        metric.update(ref[::-1], ref)
+        before = metric.compute()
+        with pytest.raises(ValueError, match="empty tensors"):
+            metric.update(ref[:, :0], ref[:, :0])
+        assert metric.compute() == before
+
 
 # ---------------------------------------------------------------------------
 # Cosine zero-vector convention (asymmetric)
