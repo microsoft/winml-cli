@@ -613,9 +613,14 @@ def config(
                 _ep_full = normalize_ep_name(ep_name)
                 console.print(f"      EP:         [cyan]{_ep_full}[/cyan]")
 
-            # FP16 conversion does not use the integer weight/activation fields.
+            # FP16 conversion and weight-only RTN do not use the QDQ data types.
             if _quant and _quant.mode == "fp16":
                 console.print("      Quant:      [cyan]FP16[/cyan]")
+            elif _quant and _quant.mode == "rtn":
+                console.print(
+                    "      Quant:      [cyan]RTN[/cyan]  "
+                    f"[dim](weight-only {_quant.rtn_bits}-bit)[/dim]"
+                )
             elif _quant:
                 console.print(
                     f"      Quant:      "
