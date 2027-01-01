@@ -568,6 +568,25 @@ class TestFindBuildArtifacts:
         assert onnx_path.name == "model.onnx"
         assert m is None
 
+    @pytest.mark.parametrize("filename", ["model.onnx", "aaa_model.onnx"])
+    def test_explicit_task_prefers_exact_match_over_legacy_file(self, tmp_path, filename):
+        from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
+
+        legacy = tmp_path / filename
+        legacy.touch()
+        info = WinMLManifest(task="feature-extraction")
+        assert _find_build_artifacts(tmp_path, task=info.task) == (legacy, None)
+
+        # Even a partially written sibling must not hide the usable file.
+        (tmp_path / "broken_model.onnx").touch()
+        (tmp_path / f"broken_{MANIFEST_FILENAME}").touch()
+        assert _find_build_artifacts(tmp_path, task=info.task) == (legacy, None)
+
+        target = tmp_path / "variant_model.onnx"
+        target.touch()
+        info.save(tmp_path / f"variant_{MANIFEST_FILENAME}")
+        assert _find_build_artifacts(tmp_path, task=info.task) == (target, info.to_dict())
+
     def test_task_filter_selects_matching(self, tmp_path: Any) -> None:
         """When task= is specified, only return artifacts whose manifest matches."""
         import json
