@@ -11,9 +11,13 @@ import json
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from html.parser import HTMLParser
 from threading import Event
 from typing import Any
+from unittest.mock import Mock
 
 import click
 import pytest
@@ -492,20 +496,32 @@ class TestDemoSecurity:
 
 class TestCliConcurrency:
     @pytest.mark.parametrize("termination", ["timeout", "cancel"])
+    @pytest.mark.parametrize("outcome", ["exception", "nonzero_exit"])
     def test_slot_held_until_worker_finishes(
-        self, termination: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+        self,
+        termination: str,
+        outcome: str,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         async def exercise() -> None:
             loop = asyncio.get_running_loop()
             started = asyncio.Event()
             unblock = Event()
             failure = RuntimeError("late worker failure")
+            response = _successful_cli_response("build")
+            response.exit_code = 17
+            response.stdout = "private output"
+            response.stderr = "private diagnostics"
+            response.result = {"message": "private result"}
 
             def invoke(command: str, _args: dict[str, Any]) -> cli_api.CliResponse:
                 if command == "build":
                     loop.call_soon_threadsafe(started.set)
                     assert unblock.wait(timeout=10)
-                    raise failure
+                    if outcome == "exception":
+                        raise failure
+                    return response
                 return _successful_cli_response(command)
 
             monkeypatch.setattr(cli_api, "_invoke", invoke)
@@ -514,7 +530,9 @@ class TestCliConcurrency:
             if termination == "timeout":
                 monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 0.1)
 
-            request = asyncio.create_task(cli_api._run_with_semaphore("build", {}))
+            request = asyncio.create_task(
+                cli_api._run_with_semaphore("build", {"model": "private path"})
+            )
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 if termination == "cancel":
@@ -533,9 +551,16 @@ class TestCliConcurrency:
                 unblock.set()
 
             monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 5)
-            response = await cli_api._run_with_semaphore("compile", {})
-            assert response.exit_code == 0
-            assert any(r.exc_info and r.exc_info[1] is failure for r in caplog.records)
+            assert (await cli_api._run_with_semaphore("compile", {})).exit_code == 0
+            if outcome == "exception":
+                records = [r for r in caplog.records if r.exc_info and r.exc_info[1] is failure]
+                assert [r.name for r in records] == [cli_api.__name__]
+            else:
+                (record,) = [r for r in caplog.records if r.name == cli_api.__name__]
+                assert record.levelname == "ERROR"
+                assert "build" in record.getMessage()
+                assert str(response.exit_code) in record.getMessage()
+                assert "private" not in caplog.text
 
         asyncio.run(exercise())
 
@@ -550,10 +575,32 @@ class TestCliConcurrency:
 
         asyncio.run(exercise())
 
-    def test_timeout_does_not_start_queued_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from concurrent.futures import ThreadPoolExecutor
-        from unittest.mock import Mock
+    def test_failed_submit_cannot_run_queued_work(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        queued: list[Callable[[], cli_api.CliResponse]] = []
 
+        def submit(fn: Callable[[], cli_api.CliResponse]) -> None:
+            queued.append(fn)
+            raise RuntimeError("thread startup failed")
+
+        async def exercise() -> None:
+            executor = ThreadPoolExecutor(max_workers=1)
+            asyncio.get_running_loop().set_default_executor(executor)
+            monkeypatch.setattr(executor, "submit", submit)
+            invoke = Mock(return_value=_successful_cli_response("build"))
+            slot = asyncio.BoundedSemaphore(1)
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            monkeypatch.setattr(cli_api, "_heavy_semaphore", slot)
+            with pytest.raises(RuntimeError, match="thread startup failed"):
+                await cli_api._run_with_semaphore("build", {})
+            assert not slot.locked()
+            # Another executor thread can still pick up the queued callable.
+            with suppress(asyncio.CancelledError):
+                queued.pop()()
+            invoke.assert_not_called()
+
+        asyncio.run(exercise())
+
+    def test_timeout_does_not_start_queued_command(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def exercise() -> None:
             loop = asyncio.get_running_loop()
             loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
