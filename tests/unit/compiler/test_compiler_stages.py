@@ -19,11 +19,16 @@ if TYPE_CHECKING:
     from winml.modelkit.utils.constants import EPAlias
 
 
-def create_simple_model(path: Path) -> None:
+def create_simple_model(
+    path: Path,
+    *,
+    dtype: int = TensorProto.FLOAT,
+    shape: tuple[int | str | None, ...] = (1, 3, 4, 4),
+) -> None:
     """Create a simple ONNX model for testing."""
     # Create a simple model: Y = Identity(X)
-    x_info = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3, 4, 4])
-    y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 3, 4, 4])
+    x_info = helper.make_tensor_value_info("X", dtype, shape)
+    y_info = helper.make_tensor_value_info("Y", dtype, shape)
 
     node = helper.make_node("Identity", ["X"], ["Y"])
 
@@ -358,6 +363,44 @@ def create_epcontext_onnx(
 
 
 class TestCompileStageProcess:
+    @pytest.mark.parametrize(
+        ("dtype", "shape"),
+        [
+            (TensorProto.DOUBLE, (2, 3)),
+            (TensorProto.UINT16, ("batch", 3)),
+            (TensorProto.FLOAT, (1, 0, 3)),
+        ],
+    )
+    def test_validation_respects_input_metadata(self, tmp_path, dtype, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        model_path = tmp_path / "model.onnx"
+        create_simple_model(model_path, dtype=dtype, shape=shape)
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        context = CompileContext(model_path=model_path, config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
+    def test_validation_reports_unsupported_input_type(self, tmp_path):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        model_path = tmp_path / "model.onnx"
+        create_simple_model(model_path, dtype=TensorProto.STRING)
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        context = CompileContext(model_path=model_path, config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert session.get_inputs()[0].type in context.errors[0]
+        assert "validation_passed" not in context.metrics
+
     def test_ort_session_uses_inference_session_path(self, tmp_path):
         """The public ort_session compiler selects the dedicated ORT session path."""
         from unittest.mock import MagicMock, patch

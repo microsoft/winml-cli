@@ -19,7 +19,7 @@ import numpy as np
 from filelock import FileLock
 from onnx import AttributeProto
 
-from ...onnx import load_onnx, save_onnx
+from ...onnx import SupportedONNXType, load_onnx, save_onnx
 from ...onnx.epcontext import select_main_epcontext_partition_name
 from ...session import (
     EPDeviceTarget,
@@ -281,12 +281,10 @@ class CompileStage(BaseStage):
         """Validate compiled model produces outputs."""
         context.log("Validating compiled model...")
 
-        # Generate dummy inputs
-        inputs = self._generate_dummy_inputs(session)
-
         # Run warmup
         warmup_runs = context.config.get("warmup_runs", 1)
         try:
+            inputs = self._generate_dummy_inputs(session)
             for _ in range(warmup_runs):
                 outputs = session.run(None, inputs)
         except Exception as e:
@@ -308,26 +306,9 @@ class CompileStage(BaseStage):
         inputs: dict[str, np.ndarray] = {}
 
         for input_meta in session.get_inputs():
-            name = input_meta.name
-            shape = input_meta.shape
-            dtype = input_meta.type
-
-            # Handle dynamic dimensions
-            shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in shape]
-
-            # Map ORT type to numpy
-            type_map = {
-                "tensor(float)": np.float32,
-                "tensor(float16)": np.float16,
-                "tensor(int64)": np.int64,
-                "tensor(int32)": np.int32,
-                "tensor(uint8)": np.uint8,
-                "tensor(int8)": np.int8,
-                "tensor(bool)": np.bool_,
-            }
-            np_dtype = type_map.get(dtype, np.float32)
-
-            inputs[name] = np.ones(shape, dtype=np_dtype)
+            shape = [dim if isinstance(dim, int) and dim >= 0 else 1 for dim in input_meta.shape]
+            dtype = SupportedONNXType.from_onnx_type(input_meta.type).np_type
+            inputs[input_meta.name] = np.ones(shape, dtype=dtype)
 
         return inputs
 
