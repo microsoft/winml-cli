@@ -167,6 +167,7 @@ import itertools as it
 import logging
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -180,6 +181,7 @@ from ..onnx import (
     ONNXDomain,
     SupportedONNXType,
     check_onnx_model,
+    get_captured_tensor_names,
     infer_onnx_shapes,
     infer_shapes,
 )
@@ -1183,6 +1185,21 @@ class EdgePartialMatchResult:
     node_mapping: dict[int, str] = field(default_factory=dict)
 
 
+def _child_graphs(graph: onnx.GraphProto) -> Iterator[onnx.GraphProto]:
+    """Yield the immediate subgraphs stored in node attributes."""
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                yield attr.g
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                yield from attr.graphs
+
+
+def _subgraph_captures(graph: onnx.GraphProto) -> set[str]:
+    """Collect enclosing-scope tensor names used by nested graph attributes."""
+    return {name for child in _child_graphs(graph) for name in get_captured_tensor_names(child)}
+
+
 class PatternMatcher:
     """Matcher of patterns in an ONNX model against pattern skeletons.
 
@@ -1275,6 +1292,8 @@ class PatternMatcher:
 
         # Set of graph output tensor names
         self.graph_output_names: set[str] = set()
+        # Nested graphs can consume intermediates without listing them in node.input.
+        self._subgraph_captures = _subgraph_captures(self.graph)
 
         # Get domain versions from the model's opset imports
         self.domain_versions = ONNXDomain.get_model_domain_opset_versions(onnx_model)
@@ -1618,15 +1637,18 @@ class PatternMatcher:
         matched_node_names = set(matched_nodes)
 
         # Collect intermediate tensors (matched-node outputs, excluding the
-        # skeleton output which will be replaced). Bail early if any is a graph
-        # output.
+        # skeleton output which will be replaced). Preserve graph outputs and
+        # tensors captured by subgraphs.
         intermediate_tensors: set[str] = set()
         for node_name in matched_nodes:
             node = self.node_lookup[node_name]
             for output_tensor in node.output:
                 if not output_tensor or output_tensor == skeleton_output:
                     continue
-                if output_tensor in self.graph_output_names:
+                if (
+                    output_tensor in self.graph_output_names
+                    or output_tensor in self._subgraph_captures
+                ):
                     return False
                 intermediate_tensors.add(output_tensor)
 
@@ -1899,28 +1921,15 @@ class PatternRewriter:
         """
         graph = model.graph
 
-        # Build set of tensor names used as inputs by nodes
-        input_name_to_nodes: dict[str, list] = {}
-        for node in graph.node:
-            for input_name in node.input:
-                if input_name:  # Could be empty when optional
-                    if input_name not in input_name_to_nodes:
-                        input_name_to_nodes[input_name] = [node]
-                    else:
-                        input_name_to_nodes[input_name].append(node)
-
-        # Also check graph outputs
-        graph_output_names = {output.name for output in graph.output}
+        used_names = _subgraph_captures(graph)
+        used_names.update(name for node in graph.node for name in node.input if name)
+        used_names.update(output.name for output in graph.output)
 
         # Remove unused Constant nodes
         unused_nodes = [
             node
             for node in graph.node
-            if (
-                node.op_type == "Constant"
-                and node.output[0] not in graph_output_names
-                and node.output[0] not in input_name_to_nodes
-            )
+            if node.op_type == "Constant" and node.output[0] not in used_names
         ]
 
         for node in unused_nodes:
@@ -1928,12 +1937,7 @@ class PatternRewriter:
 
         # Remove unused initializers
         unused_initializers = [
-            initializer
-            for initializer in graph.initializer
-            if (
-                initializer.name not in input_name_to_nodes
-                and initializer.name not in graph_output_names
-            )
+            initializer for initializer in graph.initializer if initializer.name not in used_names
         ]
 
         for initializer in unused_initializers:
@@ -1974,17 +1978,18 @@ class PatternRewriter:
         ]
         used_graph_node_keys = set(graph_node_keys)
         generated_node_key_counter = 0
-        used_graph_tensor_names = {
-            name
-            for name in (
-                [value.name for value in graph.input]
-                + [value.name for value in graph.output]
-                + [value.name for value in graph.value_info]
-                + [initializer.name for initializer in graph.initializer]
-                + [name for node in graph.node for name in (*node.input, *node.output)]
-            )
-            if name
-        }
+        # New outer values must not shadow names in any nested graph.
+        used_graph_tensor_names: set[str] = set()
+        pending = [graph]
+        while pending:
+            scope = pending.pop()
+            for values in (scope.input, scope.output, scope.value_info, scope.initializer):
+                used_graph_tensor_names.update(value.name for value in values)
+            used_graph_tensor_names.update(t.values.name for t in scope.sparse_initializer)
+            for node in scope.node:
+                used_graph_tensor_names.update(node.input)
+                used_graph_tensor_names.update(node.output)
+            pending.extend(_child_graphs(scope))
 
         def _allocate_graph_node_key(node: Any) -> str:
             """Allocate a non-conflicting stable key for inserted nodes."""
@@ -2117,9 +2122,12 @@ class PatternRewriter:
                 input_names = skeleton_match.inputs
                 output_names = [skeleton_match.output]
 
-                # Create prefix for new nodes
+                # Boundary names cannot be remapped once the replacement is built.
+                boundary_names = {*input_names, *output_names}
                 prefix = f"Rewrite_{new_pattern_class.__name__}_{rewrite_counter}_"
                 rewrite_counter += 1
+                while any(name.startswith(prefix) for name in boundary_names):
+                    prefix += "_"
 
                 # Generate the new subgraph model
                 try:
@@ -2140,7 +2148,6 @@ class PatternRewriter:
                 # Remap target-local tensors that collide with any existing graph
                 # tensor. Schema inputs and outputs are graph boundaries and must
                 # retain their original names.
-                boundary_names = {*input_names, *output_names}
                 local_tensor_names = dict.fromkeys(
                     [initializer.name for initializer in new_subgraph_model.graph.initializer]
                     + [
