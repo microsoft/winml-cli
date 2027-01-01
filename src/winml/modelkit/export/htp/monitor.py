@@ -266,7 +266,13 @@ class HTPExportMonitor:
                 except Exception as e:
                     logger.warning("Error closing %s: %s", type(writer).__name__, e)
         else:
-            # Error - still try to close writers
+            # File writers flush on close. A failed export must not replace a
+            # previous graph's metadata or report with partial observations.
+            import os
+
+            self.metadata_writer.metadata_path = os.devnull
+            if self.report_writer is not None:
+                self.report_writer.report_path = os.devnull
             for writer in self.writers:
                 with contextlib.suppress(Exception):
                     writer.close()

@@ -1012,6 +1012,42 @@ class TestSaveOnnx:
         assert not path.exists()
         assert not (tmp_path / "weights.bin").exists()
 
+    @pytest.mark.parametrize("kind", ["sparse", "default"])
+    def test_externalizes_large_raw_data_outside_dense_initializers(
+        self, tmp_path, monkeypatch, kind
+    ):
+        model = _make_tiny_model()
+        tensor = _make_model_with_initializer().graph.initializer[0]
+        expected = tensor.raw_data
+        if kind == "default":
+            model.functions.append(
+                helper.make_function(
+                    "local",
+                    "Fallback",
+                    ["x"],
+                    ["y"],
+                    [helper.make_node("Identity", ["x"], ["y"])],
+                    model.opset_import,
+                    attribute_protos=[helper.make_attribute("fallback", tensor)],
+                )
+            )
+        else:
+            indices = numpy_helper.from_array(np.arange(tensor.dims[0], dtype=np.int64))
+            model.graph.sparse_initializer.append(
+                helper.make_sparse_tensor(tensor, indices, tensor.dims)
+            )
+        path = tmp_path / "out.onnx"
+        monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", len(expected))
+        save_onnx(model, path, threshold_size=len(expected))
+        result = load_onnx(path, load_weights=False, validate=False)
+        saved = (
+            result.functions[0].attribute_proto[0].t
+            if kind == "default"
+            else result.graph.sparse_initializer[0].values
+        )
+        assert uses_external_data(saved)
+        assert numpy_helper.to_array(saved, base_dir=str(tmp_path)).tobytes() == expected
+
     def test_regular_inline_save_does_not_measure_the_proto_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1799,6 +1835,37 @@ def _restrict_test_file(target: Path) -> None:
     _permissions(target, "/deny", "*S-1-5-7:(R)")
 
 
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("private_source", [False, True])
+def test_existing_copy_keeps_stricter_access(tmp_path, external, private_source):
+    import os
+
+    src, dst = tmp_path / "source.onnx", tmp_path / "destination.onnx"
+    save_onnx(_make_model_with_initializer(), src, threshold_size=0)
+    save_onnx(_make_model_with_two_initializers(), dst, threshold_size=0)
+    protected, other = (src, dst) if private_source else (dst, src)
+    if external:
+        protected, other = protected.with_suffix(".onnx.data"), other.with_suffix(".onnx.data")
+    if os.name == "nt":
+        _restrict_test_file(protected)
+    else:
+        protected.chmod(0o600)
+        other.chmod(0o644)
+    expected = _permissions(protected)
+    assert expected != _permissions(other)
+    if os.name == "nt":
+        # Differing Windows DACLs cannot be safely ordered by mode bits.
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        with pytest.raises(ONNXSaveError, match="Incompatible copy permissions"):
+            copy_onnx_model(src, dst)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        return
+    copy_onnx_model(src, dst)
+    target = tmp_path / get_external_data_files(dst)[0] if external else dst
+    assert _permissions(target) == expected
+    assert load_onnx(dst) == load_onnx(src)
+
+
 def test_inline_edits_cannot_discard_weight_permissions(tmp_path):
     import os
 
@@ -1880,14 +1947,14 @@ def test_graph_publication_preserves_permissions(
     sidecar = path.with_suffix(".onnx.data")
     save_onnx(_make_model_with_initializer(), path, use_external_data=external, threshold_size=0)
 
+    reference = tmp_path / "reference"
+    reference.touch()
+    assert _permissions(path) == _permissions(reference)
     if os.name == "nt":
         # Graph and sidecar need independent access rules.
         if custom:
             _restrict_test_file(sidecar if external else path)
     else:
-        reference = tmp_path / "reference"
-        reference.touch()
-        assert _permissions(path) == _permissions(reference)
         if custom:
             path.chmod(0o640)
             if external:

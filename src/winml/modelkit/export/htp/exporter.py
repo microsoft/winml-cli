@@ -855,4 +855,14 @@ class HTPExporter:
         # Always save — graph metadata (winml.io.*) and/or hierarchy tags may have been added
         from ...onnx import save_onnx
 
-        save_onnx(onnx_model, kwargs.get("_staged_output", output_path))
+        # Complete optional normalization and graph publication before the
+        # monitor reports success or writes metadata for this generation.
+        normalize = kwargs.get("_normalize_model")
+        if normalize is not None:
+            normalized = normalize(onnx_model)
+            if normalized is not None:
+                onnx_model = normalized
+            self._export_stats["model_normalization_status"] = (
+                "succeeded" if normalized is not None else "failed"
+            )
+        save_onnx(onnx_model, output_path)

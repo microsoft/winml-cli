@@ -28,12 +28,11 @@ from google.protobuf.message import DecodeError, EncodeError, Message
 from onnx.external_data_helper import (
     ExternalDataInfo,
     _get_all_tensors,
-    _get_initializer_tensors,
     set_external_data,
     uses_external_data,
 )
 
-from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
+from .utils import EXTERNAL_DATA_THRESHOLD
 
 
 if TYPE_CHECKING:
@@ -343,6 +342,21 @@ else:
         os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
+def _copy_access(source: Path, destination: Path) -> Path:
+    """Choose a policy that cannot grant additional access to either file."""
+    old = _access_policy(destination)
+    new = _access_policy(source)
+    if old == new:
+        return destination
+    if sys.platform != "win32" and old[:2] == new[:2] and old[3] == new[3]:
+        # With matching owners and ACLs, compare the POSIX permission masks.
+        if old[2] & new[2] == old[2]:
+            return destination
+        if old[2] & new[2] == new[2]:
+            return source
+    raise ONNXSaveError(f"Incompatible copy permissions for {destination}", path=destination)
+
+
 def _create_replacement(path: Path, candidate: Path, original: os.stat_result) -> int:
     """Preserve ownership and permissions before ONNX writes graph or weight bytes."""
     if sys.platform == "win32":
@@ -389,11 +403,20 @@ class _GraphFile(os.PathLike[str]):
         identity = None
         try:
             baseline = path if path.exists(follow_symlinks=False) else source
-            if baseline is None:
+            if baseline is None and sys.platform == "win32":
+                # The private staging directory has a restricted DACL. Sample
+                # the output directory's inherited policy using only an empty file.
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as probe:
+                    probe.close()
+                    reference = Path(probe.name)
+                    fd = _create_replacement(reference, candidate, reference.lstat())
+                stream = os.fdopen(fd, "wb")
+            elif baseline is None:
                 stream = candidate.open("xb")
             else:
-                if baseline != path:
-                    baseline = baseline.resolve(strict=True)
+                if source is not None:
+                    resolved = source.resolve(strict=True)
+                    baseline = _copy_access(resolved, path) if baseline == path else resolved
                 original = baseline.lstat()
                 if not stat.S_ISREG(original.st_mode):
                     raise ONNXSaveError(f"Not a regular graph: {baseline}", path=path)
@@ -446,6 +469,9 @@ class _GraphFile(os.PathLike[str]):
 
 def _weight_permissions_source(path: Path, source_weights: set[Path] | None) -> Path | None:
     """Inherit access from live weights even when writing to a new location."""
+    sources = {weight.resolve(strict=True) for weight in source_weights or ()}
+    if len(sources) > 1 and len({_access_policy(weight) for weight in sources}) != 1:
+        raise ONNXSaveError(f"Incompatible source weight permissions for {path}", path=path)
     if path.exists():
         try:
             published = onnx.load(path, load_external_data=False)
@@ -459,16 +485,15 @@ def _weight_permissions_source(path: Path, source_weights: set[Path] | None) -> 
             if uses_external_data(tensor)
         }
         if not weights:
-            return path
-    elif source_weights:
-        weights = {weight.resolve(strict=True) for weight in source_weights}
+            weights = {path}
     else:
-        return None
+        return next(iter(sources), None)
     if any(not weight.is_file(follow_symlinks=False) for weight in weights):
         raise ONNXSaveError(f"Cannot verify published weight permissions for {path}", path=path)
     if len(weights) > 1 and len({_access_policy(weight) for weight in weights}) != 1:
         raise ONNXSaveError(f"Incompatible published weight permissions for {path}", path=path)
-    return next(iter(weights))
+    previous = next(iter(weights))
+    return _copy_access(next(iter(sources)), previous) if sources else previous
 
 
 @contextmanager
@@ -490,7 +515,7 @@ def _external_write(
         raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
     markers = {
         id(t): (t, t.data_location if t.HasField("data_location") else None, list(t.external_data))
-        for t in _get_all_tensors(model)
+        for t in _model_tensors(model)
         if t.HasField("raw_data")
     }
     if sidecar.exists():
@@ -649,6 +674,11 @@ def save_onnx(
             raise ONNXSaveError(f"Graph destination overlaps external weights: {path}", path=path)
 
     path.parent.mkdir(parents=True, exist_ok=True)
+
+    def raw_size() -> int:
+        # ONNX 1.20's default traversal omits sparse tensors and function defaults.
+        return sum(len(t.raw_data) for t in _model_tensors(model))
+
     mixed = bool(locations or inline_edits)
     if mixed:
         missing = sorted(loc for loc in locations if not (path.parent / loc).is_file())
@@ -664,7 +694,7 @@ def save_onnx(
             use_external_data
             and not ext_path.exists(follow_symlinks=False)
             and target != destination
-            and get_model_size(model) >= max(1, threshold_size)
+            and raw_size() >= max(1, threshold_size)
             and all(target != (path.parent / loc).resolve() for loc in locations)
         )
     elif loaded:
@@ -673,19 +703,19 @@ def save_onnx(
             not ext_path.exists(follow_symlinks=False) and ext_path.resolve() != destination
         )
     else:
-        save_external = use_external_data and (
-            threshold_size <= 0 or get_model_size(model) >= threshold_size
-        )
+        save_external = use_external_data and (threshold_size <= 0 or raw_size() >= threshold_size)
 
     selected: dict[int, onnx.TensorProto] = {}
     if save_external:
         # Mirror ONNX 1.20's per-tensor cutoff before reserving a filename.
         # Already marked edits must be redirected even below that cutoff.
-        tensors = _get_all_tensors(model) if mixed else _get_initializer_tensors(model)
+        inline_ids = {id(tensor) for tensor in inline_edits}
         selected = {
             id(tensor): tensor
-            for tensor in tensors
-            if tensor.HasField("raw_data") and sys.getsizeof(tensor.raw_data) >= 1024
+            for tensor in _model_tensors(model)
+            if id(tensor) not in inline_ids
+            and tensor.HasField("raw_data")
+            and sys.getsizeof(tensor.raw_data) >= 1024
         }
         selected.update((id(t), t) for t in loaded)
 

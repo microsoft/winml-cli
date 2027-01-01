@@ -24,14 +24,14 @@ Example:
 from __future__ import annotations
 
 import logging
-import tempfile
 import warnings
-from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
+    import onnx
     import torch.nn as nn
 
     from .config import WinMLExportConfig
@@ -93,14 +93,10 @@ def export_pytorch(
         enable_reporting=enable_reporting,
         embed_hierarchy_attributes=export_config.enable_hierarchy_tags,
     )
-    with warnings.catch_warnings(), ExitStack() as stack:
+    with warnings.catch_warnings():
         warnings.filterwarnings("ignore")
-        staged = None
         if normalize:
-            # Keep the monitor on the requested path but publish just one bundle.
-            workspace = stack.enter_context(tempfile.TemporaryDirectory(dir=output_path.parent))
-            staged = Path(workspace) / output_path.name
-            kwargs["_staged_output"] = staged
+            kwargs["_normalize_model"] = _normalize_exported_model
         stats = exporter.export(
             model=model,
             output_path=str(output_path),
@@ -110,30 +106,21 @@ def export_pytorch(
             **kwargs,
         )
 
-        if staged is not None:
-            from ..onnx import copy_onnx_model
-
-            normalized = staged.with_name(f"normalized_{staged.name}")
-            succeeded = _normalize_exported_model(staged, normalized)
-            copy_onnx_model(normalized if succeeded else staged, output_path)
-            stats["model_normalization_status"] = "succeeded" if succeeded else "failed"
-        else:
-            stats["model_normalization_status"] = "not_run"
-
+    stats.setdefault("model_normalization_status", "not_run")
     return stats
 
 
-def _normalize_exported_model(source: Path, output: Path) -> bool:
+def _normalize_exported_model(model: onnx.ModelProto) -> onnx.ModelProto | None:
     """Normalize privately, leaving the tagged graph available on failure."""
     from ..optim import optimize_onnx
 
     logger.info("Normalizing model")
     try:
-        optimize_onnx(model=source, output=output)
+        # Optimization passes can mutate their input. Keep the tagged graph for fallback.
+        return optimize_onnx(model=deepcopy(model))
     except Exception:
         logger.warning(
             "Normalization failed; keeping un-normalized export",
             exc_info=True,
         )
-        return False
-    return True
+        return None

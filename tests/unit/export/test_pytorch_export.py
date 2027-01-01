@@ -379,7 +379,7 @@ class TestExportPytorch:
         assert _all_value_info_have_shape(onnx_model)
 
     def test_failed_normalization_skips_shape_inference(self, tmp_path) -> None:
-        """When normalization is mocked to return False, status is failed."""
+        """A failed normalization retains the unmodified graph."""
         model = TwoLayerNet()
         # dynamo already emits value_info shapes during export; pin the legacy
         # TorchScript exporter so this test exercises winml's own shape inference.
@@ -389,7 +389,7 @@ class TestExportPytorch:
         )
         with patch(
             "winml.modelkit.export.pytorch._normalize_exported_model",
-            return_value=False,
+            return_value=None,
         ):
             result = export_pytorch(model, tmp_path / "model.onnx", config)
 
@@ -397,6 +397,26 @@ class TestExportPytorch:
 
         onnx_model = onnx.load(str(tmp_path / "model.onnx"))
         assert not _all_value_info_have_shape(onnx_model)
+
+    def test_failed_publication_preserves_previous_metadata(self, tmp_path) -> None:
+        from winml.modelkit.export.htp.monitor import HTPExportMonitor
+
+        output = tmp_path / "model.onnx"
+        config = WinMLExportConfig(
+            input_tensors=[InputTensorSpec(name="x", dtype="float32", shape=(1, 10))],
+            dynamo=False,
+        )
+        export_pytorch(TwoLayerNet(), output, config, enable_reporting=True)
+        before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        assert "model_htp_metadata.json" in before
+        with (
+            patch.object(HTPExportMonitor, "_print_summary") as summary,
+            patch("winml.modelkit.onnx.save_onnx", side_effect=OSError("publication failed")),
+            pytest.raises(OSError, match="publication failed"),
+        ):
+            export_pytorch(TwoLayerNet(), output, config, enable_reporting=True)
+        summary.assert_not_called()
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
 
     def test_normalize_false_skips_normalization(self, tmp_path) -> None:
         """When normalize=False, the helper isn't called and status is not_run."""
