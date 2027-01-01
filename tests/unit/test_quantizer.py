@@ -131,7 +131,10 @@ def test_quantize_onnx_publishes_relative_output_and_replaces_only_exact_sidecar
         assert model_input == input_model
         staged_output = Path(model_output)
         assert staged_output.is_absolute()
-        assert staged_output.name == output_path.name
+        # ORT checks the intermediate sidecar basename in the process CWD.
+        assert Path.cwd() == tmp_path
+        assert staged_output.name != output_path.name
+        assert not Path(f"{staged_output.name}.data").exists()
         assert staged_output.parent.parent == tmp_path
         assert staged_output != output_path
         assert quant_config.use_external_data_format is True
@@ -152,7 +155,14 @@ def test_quantize_onnx_publishes_relative_output_and_replaces_only_exact_sidecar
     )
     fake_onnx_module.load_onnx = lambda *_args, **_kwargs: load_results.pop(0)
     fake_onnx_module.restore_metadata = lambda *_args, **_kwargs: None
-    fake_onnx_module.save_onnx = lambda *_args, **_kwargs: None
+
+    def save_processed(model, path, **kwargs):
+        assert model is quantized_model
+        assert path.name == output_path.name
+        assert path.parent.parent == tmp_path
+        _write_minimal_onnx_model(path)
+
+    fake_onnx_module.save_onnx = save_processed
     fake_onnx_module.infer_shapes = lambda model: model
     monkeypatch.setitem(sys.modules, "winml.modelkit.onnx", fake_onnx_module)
 
@@ -176,6 +186,7 @@ def test_quantize_onnx_publishes_relative_output_and_replaces_only_exact_sidecar
 
     assert result.success is True
     assert output_path.exists()
+    assert load_model(output_path) == input_model
     assert load_model(model_path) == input_model
     assert not exact_sidecar.exists()
     assert extra_suffix_sidecar.exists()

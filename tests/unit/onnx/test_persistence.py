@@ -942,6 +942,47 @@ class TestSaveOnnx:
             )
         assert {p: p.read_bytes() for p in tmp_path.iterdir()} == previous
 
+    def test_small_external_request_does_not_reserve_an_occupied_location(self, tmp_path):
+        path = tmp_path / "model.onnx"
+        weights = tmp_path / "weights.bin"
+        model = _make_model_with_initializer((2,))
+        expected = model.SerializeToString()
+        weights.write_bytes(expected)
+        save_onnx(model, path, location=weights.name, threshold_size=0)
+        assert path.read_bytes() == expected
+        assert weights.read_bytes() == expected
+        assert not get_external_data_files(path)
+
+    def test_external_save_rechecks_the_open_weights_before_publication(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pathlib import Path
+
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        previous = load_onnx(path)
+        model = _make_model_with_two_initializers()
+        before = model.SerializeToString()
+        save = onnx.save_model
+        stats = Path.lstat
+
+        def substitute(model, graph):
+            save(model, graph)
+            # Simulate a name pointing to a different file on platforms where
+            # replacing an open file is disallowed by the operating system.
+            monkeypatch.setattr(Path, "lstat", lambda p: stats(path if p.suffix == ".data" else p))
+
+        def reopen(*args):
+            pytest.fail("the sidecar must be written through its original handle")
+
+        monkeypatch.setattr(external_data_helper, "save_external_data", reopen)
+        monkeypatch.setattr(onnx, "save_model", substitute)
+        with pytest.raises(ONNXSaveError, match="Staged weights changed"):
+            save_onnx(model, path, threshold_size=0)
+        assert load_onnx(path) == previous
+        assert model.SerializeToString() == before
+        assert len(list(tmp_path.glob("model.onnx.*.data"))) == 1
+
     def test_regular_inline_save_does_not_measure_the_proto_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1133,6 +1174,28 @@ class TestSaveOnnx:
 
 class TestCleanupOnnx:
     """Tests for cleanup_onnx."""
+
+    def test_retire_only_weights_exclusive_to_previous_graph(self, tmp_path):
+        live = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), live, threshold_size=0)
+        first = live.read_bytes()
+        retired = tmp_path / "previous.onnx"
+        retired.write_bytes(first)
+        neighbor = tmp_path / "neighbor.onnx"
+        neighbor.write_bytes(first)
+        expected = load_onnx(neighbor)
+        (initial,) = get_external_data_files(live)
+        save_onnx(_make_model_with_two_initializers(), live, threshold_size=0)
+        replacement = load_onnx(live)
+        (current,) = get_external_data_files(live)
+        assert current != initial
+
+        assert cleanup_onnx(retired) == [retired]
+        assert load_onnx(neighbor) == expected
+        assert tmp_path / initial in cleanup_onnx(neighbor)
+        assert not (tmp_path / initial).exists()
+        assert load_onnx(live) == replacement
+        assert (tmp_path / current).is_file()
 
     def test_cleanup_inline_model(self, tmp_path: Path) -> None:
         """Cleaning up an inline model deletes just the .onnx file."""
@@ -1527,9 +1590,11 @@ class TestSaveOnnxDiskFull:
             np.testing.assert_array_equal(numpy_helper.to_array(tensor), values)
 
     @pytest.mark.parametrize("read_failure", [False, True])
-    def test_interrupted_save_restores_backup_even_if_tensor_recovery_fails(
+    def test_interrupted_save_preserves_published_files_even_if_tensor_recovery_fails(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_failure: bool
     ) -> None:
+        import os
+
         path = tmp_path / "model.onnx"
         save_onnx(_make_model_with_initializer(), path, threshold_size=0)
         before = {p: p.read_bytes() for p in tmp_path.iterdir()}
@@ -1538,14 +1603,21 @@ class TestSaveOnnxDiskFull:
 
         def interrupt(proto):
             assert all(not t.HasField("raw_data") for t in proto.graph.initializer)
-            if read_failure:
-                patch.setattr(type(path), "open", fail_read)
             raise KeyboardInterrupt
 
         def fail_read(*args, **kwargs):
             raise PermissionError("cannot recover raw bytes")
 
+        fdopen = os.fdopen
+
+        def open_handle(fd, mode):
+            stream = fdopen(fd, mode)
+            if read_failure and stream.readable():
+                patch.setattr(stream, "read", fail_read)
+            return stream
+
         with monkeypatch.context() as patch:
+            patch.setattr(os, "fdopen", open_handle)
             patch.setattr(onnx.ModelProto, "SerializeToString", interrupt)
             with pytest.raises(KeyboardInterrupt) as interrupted:
                 save_onnx(model, path, threshold_size=0)
@@ -1607,56 +1679,107 @@ class TestSaveOnnxDiskFull:
         assert not model_path.exists()
 
 
+def _permissions(target: Path, *options: str) -> bytes | tuple[int, int, int]:
+    import os
+    import stat
+
+    if os.name == "nt":
+        import subprocess
+        from pathlib import Path
+
+        tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+        acl = subprocess.check_output([tool, target, *options])  # noqa: S603
+        return b" ".join(acl.replace(os.fsencode(target), b"").split())
+    info = target.stat()
+    return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
+
+
+def test_external_write_rejects_incompatible_weight_permissions(tmp_path):
+    import os
+
+    path = tmp_path / "model.onnx"
+    onnx.save_model(
+        _make_model_with_two_initializers(),
+        path,
+        save_as_external_data=True,
+        all_tensors_to_one_file=False,
+        size_threshold=0,
+    )
+    first, second = (tmp_path / name for name in get_external_data_files(path))
+    if os.name == "nt":
+        _permissions(first, "/inheritance:d")
+    else:
+        first.chmod(0o600)
+        second.chmod(0o644)
+    assert _permissions(first) != _permissions(second)
+    original = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    with pytest.raises(ONNXSaveError, match="Incompatible published weight permissions"):
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_new_sidecar_inherits_active_generation_permissions(tmp_path, explicit):
+    import os
+
+    path = tmp_path / "model.onnx"
+    save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+    stale = path.with_suffix(".onnx.data")
+    save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
+    active = tmp_path / get_external_data_files(path)[0]
+    assert active != stale
+
+    if os.name == "nt":
+        _permissions(active, "/inheritance:d")
+    else:
+        stale.chmod(0o644)
+        active.chmod(0o600)
+    assert _permissions(active) != _permissions(stale)
+    expected = _permissions(active)
+    location = "custom.bin" if explicit else None
+    save_onnx(_make_model_with_initializer(), path, threshold_size=0, location=location)
+    current = tmp_path / get_external_data_files(path)[0]
+    assert current not in {active, stale}
+    assert _permissions(current) == expected
+
+
 @pytest.mark.parametrize("external", [False, True])
 @pytest.mark.parametrize("custom", [False, True])
 def test_graph_publication_preserves_permissions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom: bool, external: bool
 ) -> None:
     import os
-    import stat
 
     path = tmp_path / "model.onnx"
     sidecar = path.with_suffix(".onnx.data")
     save_onnx(_make_model_with_initializer(), path, use_external_data=external, threshold_size=0)
 
-    def permissions(target: Path, *options: str) -> bytes | tuple[int, int, int]:
-        if os.name == "nt":
-            import subprocess
-            from pathlib import Path
-
-            tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
-            acl = subprocess.check_output([tool, target, *options])  # noqa: S603
-            return b" ".join(acl.replace(os.fsencode(target), b"").split())
-        info = target.stat()
-        return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
-
     if os.name == "nt":
         # Graph and sidecar need independent access rules.
         if custom:
-            permissions(sidecar if external else path, "/inheritance:d")
+            _permissions(sidecar if external else path, "/inheritance:d")
     else:
         reference = tmp_path / "reference"
         reference.touch()
-        assert permissions(path) == permissions(reference)
+        assert _permissions(path) == _permissions(reference)
         if custom:
             path.chmod(0o640)
             if external:
                 sidecar.chmod(0o600)
 
-    original = permissions(path)
-    weights = permissions(sidecar) if external else None
+    original = _permissions(path)
+    weights = _permissions(sidecar) if external else None
     save = onnx.save_model
 
     old_weights = sidecar.read_bytes() if external else None
 
     def inspect_staged(model, graph):
         assert graph.path != path
-        assert permissions(graph.path) == original
+        assert _permissions(graph.path) == original
         if external:
             assert sidecar.read_bytes() == old_weights
             (candidate,) = tmp_path.glob("model.onnx.*.data")
-            assert candidate.stat().st_size == 0
-            assert permissions(candidate) == weights
+            assert _permissions(candidate) == weights
         save(model, graph)
 
     monkeypatch.setattr(onnx, "save_model", inspect_staged)
@@ -1666,12 +1789,12 @@ def test_graph_publication_preserves_permissions(
     saved = load_onnx(path)
     for tensor, values in zip(saved.graph.initializer, expected, strict=True):
         np.testing.assert_array_equal(numpy_helper.to_array(tensor), values)
-    assert permissions(path) == original
+    assert _permissions(path) == original
     if external:
         (published,) = get_external_data_files(path)
         assert published != sidecar.name
-        assert permissions(tmp_path / published) == weights
-        assert permissions(sidecar) == weights
+        assert _permissions(tmp_path / published) == weights
+        assert _permissions(sidecar) == weights
     else:
         assert saved == updated
 

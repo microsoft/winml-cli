@@ -30,9 +30,9 @@ from onnx import external_data_helper
 
 from .persistence import (
     ONNXSaveError,
-    _cleanup_partial_save,
     _external_write,
     _graph_path,
+    _GraphFile,
     _model_tensors,
     _raise_save_error,
     load_onnx,
@@ -143,8 +143,12 @@ def get_external_data_files(model_path: str | Path) -> list[str]:
         List of unique external data filenames (relative to model dir).
         Empty list if model has no external data.
     """
-    file_names: set[str] = set()
     model = load_onnx(model_path, load_weights=False, validate=False)
+    return _external_files(model)
+
+
+def _external_files(model: onnx.ModelProto) -> list[str]:
+    file_names: set[str] = set()
     for tensor in _model_tensors(model):
         if external_data_helper.uses_external_data(tensor):
             # Both exporter scans must agree on equivalent relative spellings.
@@ -236,10 +240,14 @@ def copy_onnx_model(
     """Copy an ONNX model and all its external data files.
 
     Handles three cases:
-    1. No external data: simple file copy.
-    2. Single external data file: copy .data file + patch .onnx location field.
+    1. No external data: stage a byte-for-byte copy.
+    2. Single external data file: retain its byte layout and update the graph location.
     3. Multiple external data files: stream weights into one sidecar and
        relocate references, including sparse components and function tensors.
+
+    If the default sidecar already exists, publish a distinct weight generation
+    and leave previous readers' files intact. Discover the current sidecar with
+    ``get_external_data_files(dst)``.
 
     Args:
         src: Source ONNX model path.
@@ -253,15 +261,15 @@ def copy_onnx_model(
     dst = Path(dst).resolve()
 
     try:
-        external_files = get_external_data_files(src)
+        model = load_onnx(src, load_weights=False, validate=False)
     except OSError as error:
         _raise_save_error(error, dst)
     except Exception:
         # Preserve the simple file copy fallback for unparseable inputs.
-        external_files = []
+        model = None
+    external_files = _external_files(model) if model is not None else []
 
-    # Check before entering the cleanup handler. A failed self-copy must not
-    # cause an original model or external weight to be treated as a partial save.
+    # Validate graph and weight aliases before reserving any output files.
     dst_data = dst.with_name(f"{dst.name}.data") if external_files else None
     inputs = [src, *(src.parent / name for name in external_files)]
     for path in inputs:
@@ -277,7 +285,6 @@ def copy_onnx_model(
     for target in (dst, dst_data):
         if target is None or not target.exists():
             continue
-        # copy2 treats a directory as a request to append the source basename.
         if target.is_dir():
             raise ONNXSaveError(f"Copy destination is a directory: {target}", path=target)
         if any(target.samefile(path) for path in inputs):
@@ -288,102 +295,60 @@ def copy_onnx_model(
         raise ONNXSaveError(f"Model and data destinations overlap: {dst}", path=dst)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    if len(external_files) > 1:
-        # Consolidation owns its staged files. A source read failure must
-        # never enter the cleanup handler for a direct destination copy.
-        try:
-            _copy_consolidate(src, dst)
-        except ONNXSaveError:
-            raise
-        except OSError as error:
-            _raise_save_error(error, dst)
-        except (EncodeError, ValueError) as error:
-            raise ONNXSaveError(f"Cannot consolidate {src}: {error}", path=dst) from error
-        return
-
     try:
-        if not external_files:
-            # No external data — simple copy
-            shutil.copy2(src, dst)
-            return
-
-        _copy_single_external(src, dst, external_files[0])
-    except OSError as e:
-        # A failed copy (commonly disk-full) can leave a truncated destination
-        # and/or .data sidecar behind. Remove them and surface a clear error
-        # instead of letting a later stage load the corrupt model.
-        _cleanup_partial_save(dst, dst_data)
-        _raise_save_error(e, dst)
-
-    logger.debug(
-        "Copied ONNX model with external data: %s -> %s (%d data files)",
-        src.name,
-        dst.name,
-        len(external_files),
-    )
+        if model is None or not external_files:
+            # Preserve the exact bytes of inline graphs and unparseable inputs.
+            with _GraphFile.staged(dst) as graph, src.open("rb") as stream:
+                shutil.copyfileobj(stream, graph)
+        else:
+            _copy_consolidate(src, dst, model, single=len(external_files) == 1)
+    except ONNXSaveError:
+        raise
+    except OSError as error:
+        _raise_save_error(error, dst)
+    except (EncodeError, ValueError) as error:
+        raise ONNXSaveError(f"Cannot copy {src}: {error}", path=dst) from error
 
 
-def _copy_single_external(
-    src: Path,
-    dst: Path,
-    data_filename: str,
-) -> None:
-    """Copy model with a single external data file efficiently.
-
-    Copies the .data file directly (no memory load of weights),
-    then patches the .onnx protobuf to point to the new data filename.
-    """
-    src_data = src.parent / data_filename
-    dst_data_name = f"{dst.name}.data"
-    dst_data = dst.parent / dst_data_name
-
-    # Copy the data file (no weight loading)
-    shutil.copy2(src_data, dst_data)
-
-    # Load .onnx structure only, patch location, save
-    model = load_onnx(src, load_weights=False, validate=False)
-    for tensor in _model_tensors(model):
-        if external_data_helper.uses_external_data(tensor):
-            info = external_data_helper.ExternalDataInfo(tensor)
-            # set_external_data requires raw_data field to exist (Olive pattern)
-            tensor.raw_data = b""
-            external_data_helper.set_external_data(
-                tensor,
-                location=dst_data_name,
-                offset=info.offset,
-                length=info.length,
-            )
-            tensor.ClearField("raw_data")
-    # Write the patched graph as-is so the copied sidecar keeps its offsets.
-    onnx.save_model(model, str(dst))
-
-
-def _copy_consolidate(src: Path, dst: Path) -> None:
+def _copy_consolidate(src: Path, dst: Path, model: onnx.ModelProto, *, single: bool) -> None:
     """Stream each source sidecar once and relocate all external tensor ranges."""
-    logger.info("Consolidating %s external data files", src.name)
-    model = load_onnx(src, load_weights=False, validate=False)
     ranges: dict[Path, tuple[int, int]] = {}
-    with _external_write(model, dst.with_name(f"{dst.name}.data"), dst) as (graph, sidecar):
-        with sidecar.open("wb") as out:
-            for tensor in _model_tensors(model):
-                if not external_data_helper.uses_external_data(tensor):
-                    continue
-                info = external_data_helper.ExternalDataInfo(tensor)
-                source = (src.parent / info.location).resolve(strict=True)
-                if not source.is_relative_to(src.parent):
-                    raise ValueError(f"External weights outside model directory: {source}")
-                if source not in ranges:
-                    start = out.tell()
-                    with source.open("rb") as stream:
-                        shutil.copyfileobj(stream, out)
-                    ranges[source] = start, out.tell() - start
-                start, size = ranges[source]
-                offset = info.offset or 0
-                length = info.length if info.length is not None else size - offset
-                if offset < 0 or length < 0 or offset + length > size:
-                    raise ValueError(f"Invalid external tensor range in {source}")
+    with _external_write(model, dst.with_name(f"{dst.name}.data"), dst) as (graph, sidecar, out):
+        for tensor in _model_tensors(model):
+            if not external_data_helper.uses_external_data(tensor):
+                continue
+            info = external_data_helper.ExternalDataInfo(tensor)
+            path = src.parent / info.location
+            source = path.resolve(strict=True)
+            # A single adjacent sidecar can be a Hub snapshot link to a blob.
+            if not source.is_relative_to(src.parent) and not (
+                single and path.parent == src.parent and path.is_symlink()
+            ):
+                raise ValueError(f"External weights outside model directory: {source}")
+            if source not in ranges:
+                start = out.tell()
+                with source.open("rb") as stream:
+                    shutil.copyfileobj(stream, out)
+                ranges[source] = start, out.tell() - start
+            start, size = ranges[source]
+            offset = info.offset or 0
+            # ONNX treats an absent or zero length as a read through EOF. Bound
+            # that read to the original file before appending any other weights.
+            length = info.length or size - offset
+            if offset < 0 or length < 0 or offset + length > size:
+                raise ValueError(f"Invalid external tensor range in {source}")
+            if not length:
+                tensor.ClearField("data_location")
+                tensor.ClearField("external_data")
+                tensor.raw_data = b""
+            elif single:
+                # The byte layout is unchanged, including offsets and checksums.
+                for entry in tensor.external_data:
+                    if entry.key == "location":
+                        entry.value = sidecar.name
+            else:
                 # ONNX requires raw_data to be present when changing references.
                 tensor.raw_data = b""
                 external_data_helper.set_external_data(tensor, sidecar.name, start + offset, length)
                 tensor.ClearField("raw_data")
-        onnx.save_model(model, graph)
+        graph.write(model.SerializeToString())

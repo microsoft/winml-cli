@@ -23,11 +23,11 @@ from typing import TYPE_CHECKING, NoReturn
 from uuid import uuid4
 
 import onnx
-from google.protobuf.message import EncodeError, Message
+from google.protobuf.message import DecodeError, EncodeError, Message
 from onnx.external_data_helper import (
     ExternalDataInfo,
     _get_all_tensors,
-    convert_model_to_external_data,
+    _get_initializer_tensors,
     set_external_data,
     uses_external_data,
 )
@@ -37,6 +37,7 @@ from .utils import EXTERNAL_DATA_THRESHOLD, get_model_size
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from typing import BinaryIO
 
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def _prepare_external_data(
     loaded = {
         id(tensor): tensor
         for tensor in _get_all_tensors(model)
-        if uses_external_data(tensor) and tensor.HasField("raw_data")
+        if uses_external_data(tensor) and tensor.HasField("raw_data") and tensor.raw_data
     }
     locations: set[str] = set()
     inline_edits: list[onnx.TensorProto] = []
@@ -244,18 +245,10 @@ def _inline_tensor_edits(tensors: list[onnx.TensorProto]) -> Iterator[None]:
 
 if sys.platform == "win32":
 
-    def _create_with_dacl(path: Path, candidate: Path) -> int:
-        """Create a file with its predecessor's access rules from its first open."""
+    def _access_policy(path: Path) -> bytes:
+        """Read the owner, group and DACL as a self-relative security descriptor."""
         import ctypes
         import ctypes.wintypes as wintypes
-        import msvcrt
-
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [
-                ("nLength", wintypes.DWORD),
-                ("lpSecurityDescriptor", wintypes.LPVOID),
-                ("bInheritHandle", wintypes.BOOL),
-            ]
 
         security = ctypes.WinDLL("advapi32", use_last_error=True).GetFileSecurityW
         security.argtypes = [
@@ -275,7 +268,22 @@ if sys.platform == "win32":
         descriptor = ctypes.create_string_buffer(size.value)
         if not security(str(path), security_information, descriptor, size, ctypes.byref(size)):
             raise ctypes.WinError(ctypes.get_last_error())
+        return descriptor.raw
 
+    def _create_with_dacl(path: Path, candidate: Path) -> int:
+        """Create a file with its predecessor's access rules from its first open."""
+        import ctypes
+        import ctypes.wintypes as wintypes
+        import msvcrt
+
+        class SecurityAttributes(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", wintypes.LPVOID),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        descriptor = ctypes.create_string_buffer(_access_policy(path))
         attributes = SecurityAttributes(
             ctypes.sizeof(SecurityAttributes), ctypes.addressof(descriptor), False
         )
@@ -290,12 +298,12 @@ if sys.platform == "win32":
             wintypes.HANDLE,
         ]
         create.restype = wintypes.HANDLE
-        # GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, CREATE_NEW.
-        handle = create(str(candidate), 0x40000000, 3, ctypes.byref(attributes), 1, 0, None)
+        # GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, CREATE_NEW.
+        handle = create(str(candidate), 0xC0000000, 3, ctypes.byref(attributes), 1, 0, None)
         if handle == wintypes.HANDLE(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+            return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
         except BaseException:
             ctypes.WinDLL("kernel32").CloseHandle(wintypes.HANDLE(handle))
             _cleanup_partial_save(candidate)
@@ -304,6 +312,17 @@ if sys.platform == "win32":
 
 else:
 
+    def _access_policy(path: Path) -> tuple[int, int, int, bytes | None]:
+        info = path.lstat()
+        acl = None
+        if sys.platform == "linux":
+            try:
+                acl = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+            except OSError as error:
+                if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+        return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), acl
+
     def _copy_permissions(path: Path, fd: int, original: os.stat_result) -> None:
         """Restore the access ACL before widening the temporary file's group mask."""
         current = os.fstat(fd)
@@ -311,16 +330,15 @@ else:
             os.fchown(fd, original.st_uid, original.st_gid)
         if sys.platform == "linux":
             key = "system.posix_acl_access"
-            try:
-                acl = os.getxattr(path, key, follow_symlinks=False)
-            except OSError as error:
-                if error.errno == errno.ENODATA:
-                    if key in os.listxattr(fd):
-                        os.removexattr(fd, key)
-                elif error.errno != errno.ENOTSUP:
-                    raise
-            else:
+            acl = _access_policy(path)[3]
+            if acl is not None:
                 os.setxattr(fd, key, acl)
+            else:
+                try:
+                    os.removexattr(fd, key)
+                except OSError as error:
+                    if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                        raise
         os.fchmod(fd, stat.S_IMODE(original.st_mode))
 
 
@@ -329,7 +347,7 @@ def _create_replacement(path: Path, candidate: Path, original: os.stat_result) -
     if sys.platform == "win32":
         fd = _create_with_dacl(path, candidate)
     else:
-        fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(candidate, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             _copy_permissions(path, fd, original)
         except BaseException:
@@ -400,10 +418,32 @@ class _GraphFile(os.PathLike[str]):
         return len(data)
 
 
+def _weight_permissions_source(path: Path) -> Path | None:
+    """Inherit access from live weights even when writing to a new location."""
+    if not path.exists():
+        return None
+    try:
+        published = onnx.load(path, load_external_data=False)
+    except DecodeError as error:
+        raise ONNXSaveError(f"Cannot inspect published weights for {path}", path=path) from error
+    weights = {
+        path.parent / ExternalDataInfo(tensor).location
+        for tensor in _model_tensors(published)
+        if uses_external_data(tensor)
+    }
+    if not weights:
+        return path
+    if any(not weight.is_file(follow_symlinks=False) for weight in weights):
+        raise ONNXSaveError(f"Cannot verify published weight permissions for {path}", path=path)
+    if len(weights) > 1 and len({_access_policy(weight) for weight in weights}) != 1:
+        raise ONNXSaveError(f"Incompatible published weight permissions for {path}", path=path)
+    return next(iter(weights))
+
+
 @contextmanager
 def _external_write(
     model: onnx.ModelProto, sidecar: Path, path: Path, *, exact: bool = False
-) -> Iterator[tuple[_GraphFile, Path]]:
+) -> Iterator[tuple[_GraphFile, Path, BinaryIO]]:
     """Reserve a new weight generation, then publish its graph in a single rename."""
     if sidecar.is_symlink():
         raise ONNXSaveError(
@@ -426,45 +466,68 @@ def _external_write(
             raise ONNXSaveError(f"Choose an unused sidecar location: {sidecar}", path=path)
         # Readers of the previous graph can open their weights even after the
         # graph switches. Never remove or truncate a previous generation here.
-        previous = sidecar
-        sidecar = previous.with_name(f"{previous.stem}.{uuid4().hex}{previous.suffix}")
-        os.close(_create_replacement(previous, sidecar, previous.lstat()))
+        sidecar = sidecar.with_name(f"{sidecar.stem}.{uuid4().hex}{sidecar.suffix}")
+    previous = _weight_permissions_source(path)
+    out: BinaryIO
+    if previous is None:
+        out = sidecar.open("x+b")
     else:
-        # Reserve the name before ONNX opens it in append mode. A concurrent
-        # writer that already owns this path must not be cleaned up on failure.
-        sidecar.touch(exist_ok=False)
+        out = os.fdopen(_create_replacement(previous, sidecar, previous.lstat()), "w+b")
+
+    def owns_sidecar(original: os.stat_result | None) -> bool:
+        try:
+            current = sidecar.lstat()
+        except OSError:
+            return False
+        return (
+            original is not None
+            and stat.S_ISREG(current.st_mode)
+            and current.st_nlink == 1
+            and current.st_ino != 0
+            and os.path.samestat(original, current)
+        )
+
+    unused = False
     graph = None
+    original = None
     try:
+        original = os.fstat(out.fileno())
         with _GraphFile.staged(path) as graph:
-            yield graph, sidecar
-            # The per-tensor cutoff can leave the model fully inline.
-            if not sidecar.stat().st_size and not any(
+            yield graph, sidecar, out
+            out.flush()
+            # Consolidating empty ranges can leave every tensor inline.
+            unused = not any(
                 uses_external_data(tensor)
                 and path.parent / ExternalDataInfo(tensor).location == sidecar
                 for tensor in _model_tensors(model)
-            ):
-                sidecar.unlink()
+            )
+            if not owns_sidecar(original):
+                raise ONNXSaveError(
+                    f"Staged weights changed before publication: {sidecar}", path=path
+                )
     except BaseException as failure:
         if graph is not None and graph.published is not False:
             raise
-        try:
-            for tensor, location, entries in markers.values():
-                if not tensor.HasField("raw_data"):
-                    try:
-                        info = ExternalDataInfo(tensor)
-                        with sidecar.open("rb") as stream:
-                            stream.seek(info.offset or 0)
-                            tensor.raw_data = stream.read(info.length)
-                    except Exception as error:
-                        failure.add_note(f"Could not recover tensor {tensor.name!r}: {error}")
-                tensor.ClearField("data_location")
-                if location is not None:
-                    tensor.data_location = location
-                tensor.ClearField("external_data")
-                tensor.external_data.extend(entries)
-        finally:
-            _cleanup_partial_save(sidecar)
+        for tensor, location, entries in markers.values():
+            if not tensor.HasField("raw_data"):
+                try:
+                    info = ExternalDataInfo(tensor)
+                    out.seek(info.offset or 0)
+                    tensor.raw_data = out.read(info.length)
+                except Exception as error:
+                    failure.add_note(f"Could not recover tensor {tensor.name!r}: {error}")
+            tensor.ClearField("data_location")
+            if location is not None:
+                tensor.data_location = location
+            tensor.ClearField("external_data")
+            tensor.external_data.extend(entries)
         raise
+    finally:
+        try:
+            out.close()
+        finally:
+            if (unused or graph is None or graph.published is False) and owns_sidecar(original):
+                _cleanup_partial_save(sidecar)
 
 
 def save_onnx(
@@ -568,25 +631,38 @@ def save_onnx(
             threshold_size <= 0 or get_model_size(model) >= threshold_size
         )
 
+    selected: dict[int, onnx.TensorProto] = {}
+    if save_external:
+        # Mirror ONNX 1.20's per-tensor cutoff before reserving a filename.
+        # Already marked edits must be redirected even below that cutoff.
+        tensors = _get_all_tensors(model) if mixed else _get_initializer_tensors(model)
+        selected = {
+            id(tensor): tensor
+            for tensor in tensors
+            if tensor.HasField("raw_data") and sys.getsizeof(tensor.raw_data) >= 1024
+        }
+        selected.update((id(t), t) for t in loaded)
+
     try:
-        if not save_external:
+        if not selected:
             with _GraphFile.staged(path) as graph, _inline_tensor_edits(inline_edits + loaded):
                 onnx.save_model(model, graph)
             return
 
         with (
-            _external_write(model, ext_path, path, exact=bool(location)) as (graph, sidecar),
+            _external_write(model, ext_path, path, exact=bool(location)) as (graph, sidecar, out),
             _inline_tensor_edits(inline_edits),
         ):
-            # Let ONNX select tensors using its normal cutoff. Supplying a
-            # location during selection checks the process CWD in ONNX 1.20.
-            # Set our destination only after selection, including small edits
-            # already marked external. save_model writes beside the staged graph.
+            # ONNX reopens a named file for each raw tensor. Write through the
+            # exclusive handle and serialize only external references instead.
             ext_location = sidecar.relative_to(path.parent).as_posix()
-            convert_model_to_external_data(model, size_threshold=1024, convert_attribute=mixed)
-            for tensor in _get_all_tensors(model):
-                if tensor.HasField("raw_data") and uses_external_data(tensor):
-                    set_external_data(tensor, location=ext_location)
+            for tensor in selected.values():
+                data = tensor.raw_data
+                offset = out.tell()
+                if out.write(data) != len(data):
+                    raise OSError(errno.EIO, "Incomplete ONNX weight write")
+                set_external_data(tensor, ext_location, offset, len(data))
+                tensor.ClearField("raw_data")
             onnx.save_model(model, graph)
     except ONNXSaveError:
         raise
@@ -601,7 +677,11 @@ def save_onnx(
 
 
 def cleanup_onnx(path: str | Path) -> list[Path]:
-    """Delete an ONNX model and its external data files.
+    """Retire an ONNX graph and its unshared weights in an idle model directory.
+
+    Call only after stopping readers and writers and checking references outside
+    this directory. A retained graph copy can identify a previous generation.
+    Never infer ownership from a filename pattern.
 
     Args:
         path: Path to the ``.onnx`` file.
@@ -627,9 +707,36 @@ def cleanup_onnx(path: str | Path) -> list[Path]:
             if entry.key == "location":
                 data_locations.add(entry.value)
 
-    # Delete external data files
+    # A retained graph may still share the active weights, including when a
+    # replacement failed. Check the other graph references before deleting any
+    # bytes. Leave the weights in place if a sibling cannot be inspected.
+    protected: set[Path] = set()
+    if data_locations:
+        for peer in path.parent.iterdir():
+            if peer == path or peer.suffix.lower() != ".onnx":
+                continue
+            try:
+                other = onnx.load(peer, load_external_data=False)
+                protected.add(peer.resolve())
+                for tensor in _model_tensors(other):
+                    if uses_external_data(tensor):
+                        name = ExternalDataInfo(tensor).location
+                        protected.add((peer.parent / name).resolve())
+            except Exception:
+                logger.warning("Cannot inspect %s. Retaining external weights.", peer)
+                data_locations.clear()
+                break
+
     for loc in sorted(data_locations):
         data_path = path.parent / loc
+        resolved = data_path.resolve()
+        if (
+            resolved in protected
+            or not resolved.is_relative_to(path.parent.resolve())
+            or resolved == path.resolve()
+            or data_path.is_symlink()
+        ):
+            continue
         if data_path.exists():
             data_path.unlink()
             deleted.append(data_path)
