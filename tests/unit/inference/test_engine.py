@@ -426,7 +426,43 @@ class TestLoadForwardsAllowUnsupportedNodes:
         assert captured.get("allow_unsupported_nodes") is True
 
 
+@pytest.mark.parametrize("suffix", [".onnx", ".ONNX", ".OnNx"])
+def test_load_routes_local_onnx_with_build_options(tmp_path: Path, suffix: str) -> None:
+    source = tmp_path / f"model{suffix}"
+    source.touch()
+    engine = InferenceEngine()
+    task = "image-classification"
+    with (
+        patch.object(engine, "_load_from_hf") as load_hf,
+        patch("winml.modelkit.inference.engine._resolve_ep_device") as resolve,
+        patch("winml.modelkit.models.auto.WinMLAutoModel.from_onnx") as load_onnx,
+        patch.object(engine, "_create_pipeline", return_value=None),
+    ):
+        engine.load(source, task=task, skip_build=False, allow_unsupported_nodes=True)
+
+    load_hf.assert_not_called()
+    assert engine.task == task
+    load_onnx.assert_called_once_with(
+        source,
+        task=task,
+        ep_device=resolve.return_value,
+        skip_build=False,
+        allow_unsupported_nodes=True,
+    )
+
+
 class TestLoadSchemaOnly:
+    def test_mixed_case_onnx_skips_hf_task_resolution(self, tmp_path: Path) -> None:
+        source = tmp_path / "model.OnNx"
+        source.touch()
+        engine = InferenceEngine()
+        with patch("winml.modelkit.inference.engine._resolve_hf_task") as resolve_hf:
+            engine.load_schema_only(source)
+
+        resolve_hf.assert_not_called()
+        assert engine.model_id == str(source)
+        assert engine.task is None
+
     def test_onnx_file_sets_model_id(self, tmp_path: Any) -> None:
         """load_schema_only for .onnx files should set _model_id."""
         onnx_path = tmp_path / "model.onnx"
