@@ -323,10 +323,91 @@ def test_first_build_rejects_an_existing_unowned_stage(tmp_path: Path) -> None:
     before = neighbor.read_bytes()
     config = _config()
     config.compile = None
-    with pytest.raises(ValueError, match="unrelated graph"):
+    with pytest.raises(ValueError, match=r"unrelated graph.*--rebuild"):
         build_onnx_model(source, config=config, output_dir=output, skip_optimize=True)
     assert neighbor.read_bytes() == before
     assert not (output / "model.onnx").exists()
+
+
+def test_first_build_refreshes_stale_task_manifest(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _build_workspace
+    from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
+
+    config = _config()
+    config.compile = None
+    previous = tmp_path / MANIFEST_FILENAME
+    WinMLManifest(task="image-classification", final_artifact="model.onnx").save(previous)
+    with _build_workspace(
+        tmp_path, prefix="", stage_prefix="", config=config, rebuild=False
+    ) as work:
+        _save_graph(work / "model.onnx")
+    assert WinMLManifest.load(previous).task == config.loader.task
+
+
+def test_competing_first_build_reports_retry(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _build_workspace
+
+    final = tmp_path / "model.onnx"
+    with (
+        pytest.raises(ValueError, match="Retry the build"),
+        _build_workspace(
+            tmp_path, prefix="", stage_prefix="", config=_config(), rebuild=False
+        ) as work,
+    ):
+        _save_graph(work / final.name)
+        _save_graph(final, "existing.bin")
+        winner = onnx.load(final)
+    assert onnx.load(final) == winner
+
+
+def test_rebuild_protects_ancestor_of_output_alias(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    physical = tmp_path / "real" / "out"
+    physical.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    output = alias / "out"
+    output.symlink_to(physical, target_is_directory=True)
+    owner = alias / "reference.onnx"
+    weights = output / "model.onnx.data"
+    _save_graph(owner, f"out/{weights.name}")
+    previous = onnx.load(owner)
+    with (
+        pytest.raises(ValueError, match="protected file"),
+        _StagedRebuild(output, set(), {weights}, set()).stage() as work,
+    ):
+        (work / weights.name).write_bytes(weights.read_bytes()[::-1])
+    assert onnx.load(owner) == previous
+
+
+@pytest.mark.parametrize("weight", [False, True])
+def test_rebuild_protects_retargeted_source(tmp_path: Path, weight: bool) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    output = tmp_path / "out"
+    output.mkdir()
+    source = tmp_path / "inputs" / "source.onnx"
+    source.parent.mkdir()
+    original = tmp_path / "old.onnx"
+    _save_graph(original)
+    source.symlink_to(original)
+    target = output / "quantized.onnx"
+    if weight:
+        replacement = source.parent / "replacement.onnx"
+        (source.parent / "shared").symlink_to(output, target_is_directory=True)
+        _save_graph(replacement, f"shared/{target.name}")
+    else:
+        replacement = target
+        _save_graph(replacement)
+    before = target.read_bytes()
+    with (
+        pytest.raises(ValueError, match="protected file"),
+        _StagedRebuild(output, set(), {target}, set(), source=source).stage(),
+    ):
+        source.unlink()
+        source.symlink_to(replacement)
+    assert target.read_bytes() == before
 
 
 def test_first_build_preserves_lock_named_dependency(tmp_path: Path) -> None:
@@ -638,9 +719,13 @@ def test_staged_rebuild_rolls_back_failed_publication(
 @pytest.mark.parametrize("backup", [True, False])
 @pytest.mark.parametrize("committed", [True, False])
 def test_interruption_at_publication_rename(tmp_path: Path, backup: bool, committed: bool) -> None:
+    import json
+
     from winml.modelkit.build.common import _StagedRebuild
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER
 
     target = tmp_path / "model.onnx"
+    marker = tmp_path / _PUBLICATION_MARKER
     staged = tmp_path / "candidate.onnx"
     _save_graph(staged)
     if backup:
@@ -651,6 +736,10 @@ def test_interruption_at_publication_rename(tmp_path: Path, backup: bool, commit
     def interrupt(path: Path, destination: Path) -> Path:
         if path != (target if backup else staged):
             return replace(path, destination)
+        transaction = json.loads(marker.read_text(encoding="utf-8"))
+        assert transaction["targets"] == [target.name]
+        assert transaction["originals"] == ([target.name] if backup else [])
+        assert transaction["backup"] == (destination.parent.name if backup else None)
         if committed:
             replace(path, destination)
         elif not backup:
@@ -668,12 +757,14 @@ def test_interruption_at_publication_rename(tmp_path: Path, backup: bool, commit
     else:
         assert target.read_bytes() == b""
     assert not list(tmp_path.glob(".winml-rebuild-backup-*"))
+    assert not marker.exists()
 
 
 def test_incomplete_rollback_keeps_recovery_files_and_restores_other_targets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from winml.modelkit.build.common import _StagedRebuild
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER, _artifact_lock
 
     final = tmp_path / "model.onnx"
     previous = tmp_path / "nested" / "runtime.bin"
@@ -715,6 +806,44 @@ def test_incomplete_rollback_keeps_recovery_files_and_restores_other_targets(
     saved = recovery / previous.relative_to(tmp_path)
     assert saved.read_bytes() == original
     assert str(saved) in str(error.value)
+    assert (tmp_path / _PUBLICATION_MARKER).is_file()
+    with (
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(tmp_path),
+    ):
+        pytest.fail("a partial publication must not be readable")
+
+
+def test_unfinished_publication_marker_is_exclusive(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER
+
+    target = tmp_path / "model.onnx"
+    _save_graph(target)
+    marker = tmp_path / _PUBLICATION_MARKER
+    marker.touch()
+    plan = _StagedRebuild(tmp_path, set(), {target}, set())
+    with pytest.raises(FileExistsError):
+        plan._publish({}, {target})
+    assert marker.read_bytes() == b""
+    assert target.is_file()
+    with pytest.raises(ValueError, match="reserved"):
+        plan._publish({}, {marker})
+
+
+def test_publication_rejects_shared_staged_inode(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    source = tmp_path / "shared.onnx"
+    target = tmp_path / "model.onnx"
+    _save_graph(source)
+    with (
+        pytest.raises(ValueError, match="linked build artifact"),
+        _StagedRebuild(tmp_path, set(), {target}, set()).stage() as stage,
+    ):
+        (stage / target.name).hardlink_to(source)
+    assert source.is_file()
+    assert not target.exists()
 
 
 @pytest.mark.parametrize("publish", [True, False])
@@ -748,8 +877,10 @@ def test_backup_cleanup_failure_preserves_publication_outcome(tmp_path, caplog, 
     assert any(r.levelname == "WARNING" and str(backup) in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.parametrize("custom", [False, True])
-def test_publication_preserves_graph_and_sidecar_access(tmp_path: Path, custom: bool) -> None:
+@pytest.mark.parametrize("custom", [None, False, True])
+def test_publication_preserves_graph_and_sidecar_access(
+    tmp_path: Path, custom: bool | None
+) -> None:
     import os
     import stat
 
@@ -775,8 +906,15 @@ def test_publication_preserves_graph_and_sidecar_access(tmp_path: Path, custom: 
             else:
                 target.chmod(0o600)
     before = {t: access(t) for t in targets}
+    if custom is None:
+        # First publication must match files created directly in the output directory.
+        for target in targets:
+            target.unlink()
     with _StagedRebuild(tmp_path, set(), targets, set()).stage() as stage:
         _save_graph(stage / final.name, "model.onnx.data")
+        if custom is None and os.name == "nt":
+            for target in targets:
+                access(stage / target.name, "/inheritance:d")
     assert {t: access(t) for t in targets} == before
 
 

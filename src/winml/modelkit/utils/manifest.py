@@ -36,6 +36,22 @@ logger = logging.getLogger(__name__)
 
 
 _active_lock = threading.local()
+_PUBLICATION_MARKER = ".winml-publication-in-progress"
+
+
+def _check_publication(directory: Path) -> None:
+    """A killed writer releases its lock but can leave a partial bundle."""
+    for root in {directory.absolute(), directory.resolve()}:
+        for parent in (root, *root.parents):
+            marker = parent / _PUBLICATION_MARKER
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            raise RuntimeError(
+                f"Unfinished model publication in {parent}. Inspect {marker} and restore "
+                "the bundle before retrying. See docs/reference/output-layout.md."
+            )
 
 
 def _artifact_lock_path() -> Path:
@@ -60,6 +76,8 @@ def _artifact_lock(directory: Path, *, publish: bool = False) -> Iterator[None]:
     if held is not None:
         if publish and not held:
             raise RuntimeError("Cannot publish while loading model artifacts")
+        if not held:
+            _check_publication(directory)
         yield
         return
 
@@ -85,6 +103,7 @@ def _artifact_lock(directory: Path, *, publish: bool = False) -> Iterator[None]:
                 "Cannot acquire model lock. Set WINML_ARTIFACT_LOCK_DIR to the same "
                 "writable local directory for all readers and builders."
             ) from exc
+        _check_publication(directory)
         _active_lock.publishing = publish
         try:
             yield

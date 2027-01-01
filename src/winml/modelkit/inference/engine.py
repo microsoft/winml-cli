@@ -190,11 +190,17 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
     for onnx_path in sorted(build_dir.glob("*_model.onnx")):
         prefix = onnx_path.name.rsplit("_model.onnx", 1)[0]
         manifest_path = build_dir / f"{prefix}_{MANIFEST_FILENAME}"
-        manifest = (
-            json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest_path.exists()
-            else None
-        )
+        manifest = None
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                if task is None:
+                    raise
+                logger.debug("Skipping unreadable manifest %s: %s", manifest_path, error)
+                continue
+            if task is not None and not isinstance(manifest, dict):
+                continue
         if task is not None:
             if manifest is None and unkeyed is None:
                 unkeyed = (onnx_path, None)

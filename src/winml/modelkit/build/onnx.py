@@ -107,6 +107,7 @@ def build_onnx_model(
         metadata=(config_path, manifest_path),
         skip_optimize=skip_optimize or config.skip_optimize,
         max_iterations=hack_max_optim_iterations,
+        expected_source_hash=kwargs.pop("_expected_source_hash", None),
     ) as staging:
         if staging == output_dir:
             if not final_path.is_file():

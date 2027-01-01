@@ -275,6 +275,18 @@ to avoid a silent switch to a different lock.
 
 ### Recovering space after an interrupted build
 
+If a process stops during publication, WinML checks for a
+`.winml-publication-in-progress` marker before opening that directory or its
+children. Stop readers and writers first. Inspect the marker's target list and
+backup directory. Restore the previous files from the backup and remove only
+new files belonging to the interrupted build, or rebuild in a clean directory.
+Verify that the graph, weights, and provider files belong together before
+removing the marker. Keep the backup and marker if recovery is uncertain.
+
+The read lock can span native compilation, including QAIRT and shared sessions.
+A queued publisher can delay new loads in unrelated directories for the same user.
+For separate workloads, use separate lock directories only when they share no files.
+
 A forced process exit may leave a `.winml-rebuild-*` folder in the output
 directory. Wait for all builds using that directory to finish and confirm
 that the interrupted process has stopped. Inspect the exact folder for the

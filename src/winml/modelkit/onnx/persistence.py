@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import errno
 import logging
-import os
 from pathlib import Path
 from typing import NoReturn
 
@@ -207,27 +206,20 @@ def save_onnx(
             path,
             ext_location,
         )
-        # Temporarily change CWD to the output directory so that the ONNX
-        # library's CWD-relative existence check (external_data_helper.py)
-        # resolves against the correct output directory rather than the
-        # process CWD.  This avoids a false-positive FileExistsError when a
-        # stale .data sidecar exists in the process CWD from a previous build
-        # but the actual output directory is clean.
-        # path.parent is guaranteed to exist: mkdir() was called above.
-        original_cwd = Path.cwd()
+        # ONNX 1.20 checks an explicit location against the process working
+        # directory. Select tensors first, then set the graph-relative location.
+        from onnx.external_data_helper import (
+            _get_initializer_tensors,
+            convert_model_to_external_data,
+            set_external_data,
+        )
+
         try:
-            try:
-                os.chdir(path.parent)
-                onnx.save_model(
-                    model,
-                    path.name,
-                    save_as_external_data=True,
-                    all_tensors_to_one_file=True,
-                    location=ext_location,
-                    size_threshold=1024,
-                )
-            finally:
-                os.chdir(original_cwd)
+            convert_model_to_external_data(model, size_threshold=1024)
+            for tensor in _get_initializer_tensors(model):
+                if tensor.HasField("raw_data") and uses_external_data(tensor):
+                    set_external_data(tensor, location=ext_location)
+            onnx.save_model(model, str(path))
         except OSError as e:
             # A failed external-data write can leave a truncated .onnx and/or
             # .data sidecar behind; remove them so a later stage never loads a

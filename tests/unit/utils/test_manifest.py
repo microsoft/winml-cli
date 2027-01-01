@@ -70,6 +70,56 @@ def test_lock_database_errors_report_the_override_only_during_acquisition(
     assert body_error.value is error
 
 
+@pytest.mark.parametrize("publish", [True, False])
+def test_nested_artifact_locks_release_after_success_and_failure(tmp_path, monkeypatch, publish):
+    from winml.modelkit.utils.manifest import _active_lock, _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    with _artifact_lock(tmp_path, publish=publish):
+        with _artifact_lock(tmp_path / "nested"):
+            assert _active_lock.publishing is publish
+        if publish:
+            with _artifact_lock(tmp_path, publish=True):
+                assert _active_lock.publishing
+        else:
+            with (
+                pytest.raises(RuntimeError, match="Cannot publish"),
+                _artifact_lock(tmp_path, publish=True),
+            ):
+                pytest.fail("read lock promoted")
+    assert not hasattr(_active_lock, "publishing")
+    with pytest.raises(ValueError), _artifact_lock(tmp_path, publish=publish):
+        int(tmp_path.name + "-invalid")
+    assert not hasattr(_active_lock, "publishing")
+    with _artifact_lock(tmp_path, publish=not publish):
+        assert _active_lock.publishing is not publish
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_unfinished_publication_blocks_descendants(tmp_path, monkeypatch, publish):
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER, _artifact_lock
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
+    root = tmp_path / "bundle"
+    root.mkdir()
+    marker = root / _PUBLICATION_MARKER
+    marker.touch()
+    with (
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root / "nested", publish=publish),
+    ):
+        pytest.fail("incomplete bundle was opened")
+    with (
+        _artifact_lock(tmp_path / "other"),
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root),
+    ):
+        pytest.fail("nested read of incomplete bundle")
+    marker.unlink()
+    with _artifact_lock(root, publish=publish):
+        assert not marker.exists()
+
+
 class TestManifestStage:
     """ManifestStage construction and serialisation."""
 

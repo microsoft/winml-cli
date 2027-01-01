@@ -83,6 +83,29 @@ def _make_cpu_ep_device_with_bridge_name() -> WinMLEPDevice:
 class TestFromOnnx:
     """Test WinMLAutoModel.from_onnx()."""
 
+    def test_factory_rejects_a_replaced_input_before_staging(
+        self, fake_onnx, cpu_ep_device, tmp_path
+    ):
+        from winml.modelkit.build import build_onnx_model
+        from winml.modelkit.utils.manifest import _active_lock
+
+        def replace_before_build(**kwargs):
+            assert not hasattr(_active_lock, "publishing")
+            from onnx import load
+
+            graph = load(fake_onnx)
+            graph.doc_string = "new generation"
+            save_model(graph, fake_onnx)
+            return build_onnx_model(**kwargs)
+
+        with (
+            patch("winml.modelkit.build.build_onnx_model", side_effect=replace_before_build),
+            pytest.raises(ValueError, match="Source changed after configuration"),
+        ):
+            WinMLAutoModel.from_onnx(
+                fake_onnx, ep_device=cpu_ep_device, cache_dir=tmp_path / "cache"
+            )
+
     @pytest.mark.parametrize("loader", ["from_onnx", "from_pretrained"])
     def test_profiling_options_reach_runtime(self, fake_onnx, cpu_ep_device, loader):
         import onnxruntime as ort
@@ -203,6 +226,9 @@ class TestFromOnnx:
         wrapper_kwargs = {}
 
         def create_wrapper(**kwargs):
+            from winml.modelkit.utils.manifest import _active_lock
+
+            assert _active_lock.publishing is False
             wrapper_kwargs.update(kwargs)
             return wrapper
 

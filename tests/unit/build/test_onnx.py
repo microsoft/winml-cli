@@ -902,6 +902,43 @@ class TestBuildOnnxReuse:
         else:
             assert source.is_symlink()
 
+    def test_compiler_can_read_external_function_defaults(self, tmp_path, sample_onnx_config):
+        import numpy as np
+        import onnx
+
+        from winml.modelkit.compiler import CompileResult
+
+        source = tmp_path / "source.onnx"
+        self._save_input(source)
+        model = onnx.load(source)
+        values = np.arange(8, dtype=np.float32)
+        tensor = onnx.numpy_helper.from_array(values)
+        onnx.external_data_helper.set_external_data(tensor, location="function.bin")
+        onnx.external_data_helper.save_external_data(tensor, str(tmp_path))
+        tensor.ClearField("raw_data")
+        default = model.functions.add().attribute_proto.add()
+        default.CopyFrom(onnx.helper.make_attribute("default", tensor))
+        onnx.save_model(model, source)
+
+        def check_weights(path):
+            saved = onnx.load(path, load_external_data=False)
+            weight = saved.functions[0].attribute_proto[0].t
+            actual = onnx.numpy_helper.to_array(weight, base_dir=str(path.parent))
+            np.testing.assert_array_equal(actual, values)
+
+        def compile_model(*, model_path, output_path, **kwargs):
+            check_weights(model_path)
+            output_path.write_bytes(model_path.read_bytes())
+            return CompileResult(success=True, output_path=output_path)
+
+        sample_onnx_config.quant = None
+        with patch("winml.modelkit.build.common.compile_onnx", side_effect=compile_model):
+            result = build_onnx_model(
+                source, config=sample_onnx_config, output_dir=tmp_path / "out", skip_optimize=True
+            )
+        check_weights(result.final_onnx_path)
+        assert (tmp_path / "function.bin").read_bytes() == values.tobytes()
+
     def test_compiler_can_read_sparse_input_sidecars(self, tmp_path, sample_onnx_config):
         import numpy as np
         import onnx

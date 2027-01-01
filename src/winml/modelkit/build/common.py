@@ -28,15 +28,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec
 
 from google.protobuf.message import DecodeError, Message
-from onnx import NodeProto, SparseTensorProto, TensorProto, external_data_helper
+from onnx import NodeProto, TensorProto, external_data_helper
 from onnx import load as load_proto
 
 from ..analyze import analyze_onnx
 from ..compiler import compile_onnx
-from ..onnx import copy_onnx_model, is_quantized_onnx
+from ..onnx import copy_onnx_model, get_onnx_model_hash, is_quantized_onnx
 from ..optim import optimize_onnx
 from ..quant import quantize_onnx
-from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest, _artifact_lock
+from ..utils.manifest import _PUBLICATION_MARKER, MANIFEST_FILENAME, WinMLManifest, _artifact_lock
 
 
 if TYPE_CHECKING:
@@ -55,19 +55,24 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
     contexts: set[str] = set()
     # This scan already runs under the publisher or against a private snapshot.
     # Read only the graph so linked directories never nest two publication locks.
-    pending: list[Message] = [load_proto(path, load_external_data=False)]
+    model = load_proto(path, load_external_data=False)
+    # ONNX's copy traversal omits sparse components and function defaults.
+    # Keep references alive while comparing the protobuf wrappers by identity.
+    copied = {
+        id(t): t
+        for t in external_data_helper._get_all_tensors(model)
+        if external_data_helper.uses_external_data(t)
+    }
+    pending: list[Message] = [model]
     while pending:
         item = pending.pop()
         if isinstance(item, TensorProto):
             if external_data_helper.uses_external_data(item):
-                weights.add(external_data_helper.ExternalDataInfo(item).location)
+                name = external_data_helper.ExternalDataInfo(item).location
+                weights.add(name)
+                if id(item) not in copied:
+                    contexts.add(name)
             continue
-        if isinstance(item, SparseTensorProto):
-            # ONNX's dense copy helper leaves sparse locations unchanged. Stage
-            # both components beside the resulting graphs just like EP contexts.
-            for component in (item.values, item.indices):
-                if external_data_helper.uses_external_data(component):
-                    contexts.add(external_data_helper.ExternalDataInfo(component).location)
         if isinstance(item, NodeProto):
             attrs = {attr.name: attr for attr in item.attribute}
             ref = attrs.get("ep_cache_context")
@@ -79,6 +84,15 @@ def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
             if descriptor.message_type is not None:
                 pending.extend((value,) if isinstance(value, Message) else value)
     return weights, contexts
+
+
+def _input_paths(source: Path) -> set[Path]:
+    """Protect both filesystem and ONNX's lexical resolution of the source."""
+    resolved = source.resolve(strict=True)
+    lexical_parent = Path(os.path.abspath(source)).parent  # noqa: PTH100
+    roots = {source.parent, resolved.parent, lexical_parent}
+    weights, contexts = _rebuild_dependencies(source)
+    return {resolved} | {(root / name).resolve() for root in roots for name in weights | contexts}
 
 
 def _file_digest(path: Path) -> str:
@@ -266,7 +280,9 @@ def _surviving_dependencies(
         if replacing:
             # An ancestor graph can reference a weight in this output directory.
             # Inspect direct children only, without walking unrelated subtrees.
-            for parent in output_dir.resolve().parents:
+            # A link can expose the output through another parent's graph.
+            parents = (*output_dir.absolute().parents, *output_dir.resolve().parents)
+            for parent in dict.fromkeys(parents):
                 yield (
                     parent,
                     [],
@@ -333,9 +349,8 @@ def _surviving_dependencies(
     return dependencies
 
 
-# ONNX saving and quantization can each change the process working directory.
-# Only builders in this process share this guard. Readers and other processes
-# continue to coordinate separately through the artifact publication lock.
+# A third-party build stage can change the process working directory.
+# WinML itself uses explicit paths so concurrent readers keep their own inputs.
 _BUILD_CWD_LOCK = threading.RLock()
 _P = ParamSpec("_P")
 
@@ -379,6 +394,7 @@ def _build_workspace(
     skip_optimize: bool = False,
     max_iterations: int = 3,
     skip_build: bool = False,
+    expected_source_hash: str | None = None,
 ) -> Iterator[Path]:
     """Check all known writes and keep dependencies of the input and surviving graphs.
 
@@ -422,15 +438,7 @@ def _build_workspace(
                 raise ValueError(
                     "Input model would be overwritten. Choose another output directory."
                 )
-            protected.add(resolved)
-            # ONNX normalizes '..' lexically for external data while opening the graph
-            # through the supplied path. A symlink can make those directories differ.
-            lexical_parent = Path(os.path.abspath(source)).parent  # noqa: PTH100
-            roots = {source.parent, resolved.parent, lexical_parent}
-            weights, contexts = _rebuild_dependencies(source)
-            protected.update(
-                (root / name).resolve() for root in roots for name in weights | contexts
-            )
+            protected.update(_input_paths(source))
             prequantized = is_quantized_onnx(source)
 
     if not rebuild and converting:
@@ -455,7 +463,7 @@ def _build_workspace(
     if skip_build or config.quant is None or prequantized:
         active.remove(quantized)
     manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
-    track_artifacts = compiling or (rebuild and manifest_path.is_file())
+    track_artifacts = compiling or manifest_path.is_file()
     if track_artifacts and manifest_path not in metadata:
         metadata += (manifest_path,)
     if not compiling:
@@ -490,7 +498,12 @@ def _build_workspace(
     for graph, retained in _surviving_dependencies(output_dir, set(), preflight=True).items():
         if graph in excluded:
             if not rebuild:
-                raise ValueError(f"First build would overwrite an unrelated graph: {graph}")
+                if graph == final:
+                    raise ValueError(f"Another build published {graph}. Retry the build.")
+                raise ValueError(
+                    f"First build would overwrite an unrelated graph: {graph}. "
+                    "Choose another directory or use --rebuild (rebuild=True) for a previous build."
+                )
             continue
         if retained & writes:
             raise ValueError(
@@ -510,6 +523,7 @@ def _build_workspace(
         coordinate=True,
         source=source,
         new_final=None if rebuild else final,
+        expected_source_hash=expected_source_hash,
     )
     reserved = stages | active_sidecars | set(metadata)
     with plan.stage(
@@ -555,11 +569,16 @@ class _StagedRebuild:
     new_final: Path | None = None
     input_copy: Path | None = None
     verify_snapshot: bool = False
+    expected_source_hash: str | None = None
 
     def _check_target(self, target: Path) -> None:
+        if self.new_final is not None and self.new_final.is_file():
+            raise ValueError(f"Another build published {self.new_final}. Retry the build.")
         relative = target.relative_to(self.output_dir)
         if not relative.parts or ".." in relative.parts:
             raise ValueError(f"Invalid build destination: {target}")
+        if any(part.casefold() == _PUBLICATION_MARKER for part in relative.parts):
+            raise ValueError(f"Build destination is reserved for publication: {target}")
         current = self.output_dir
         for part in relative.parts:
             current /= part
@@ -576,7 +595,10 @@ class _StagedRebuild:
             if target.suffix.lower() == ".onnx" and (
                 self.new_final is not None or target not in self.stale
             ):
-                raise ValueError(f"Rebuild would overwrite an unrelated graph: {target}")
+                raise ValueError(
+                    f"Rebuild would overwrite an unrelated graph: {target}. "
+                    "Choose another directory or use --rebuild (rebuild=True) for a previous build."
+                )
 
     def _artifacts(self, stage: Path) -> dict[Path, Path]:
         if stage.is_symlink() or stage.is_junction():
@@ -595,6 +617,9 @@ class _StagedRebuild:
                     continue
                 if not path.is_file():
                     raise ValueError(f"Build artifact is not a regular file: {path}")
+                if path.stat().st_nlink > 1:
+                    # Restoring permissions would also modify the other links.
+                    raise ValueError(f"Cannot publish a linked build artifact: {path}")
                 files[self.output_dir / relative] = path
         # Only the declared stage graphs belong to the build. Compiler work
         # graphs and their private weights would look like neighbors next time.
@@ -646,6 +671,13 @@ class _StagedRebuild:
             if self.source is not None:
                 # Copy the graph and dependencies from one published generation.
                 with self._locked():
+                    if (
+                        self.expected_source_hash is not None
+                        and get_onnx_model_hash(self.source) != self.expected_source_hash
+                    ):
+                        raise ValueError(
+                            f"Source changed after configuration: {self.source}. Retry the build."
+                        )
                     shared, accepted, contexts = _stage_input(
                         self.source, stage, self.output_dir, reserved or self.stale
                     )
@@ -678,6 +710,10 @@ class _StagedRebuild:
 
             # Different cache keys can publish the same provider-selected filename.
             with self._locked(publish=True):
+                # An input link or the graph's dependencies can change while
+                # the compiler is using its private snapshot.
+                if self.source is not None:
+                    self.protected.update(_input_paths(self.source))
                 if self.verify_snapshot and self.source is not None:
                     inputs = stage.parent / "input"
                     for snapshot in inputs.rglob("*"):
@@ -792,16 +828,37 @@ class _StagedRebuild:
         # publication or rollback completes, with paths intact for recovery.
         backup_dir: Path | None = None
         cleanup_backups = False
+        marker = self.output_dir / _PUBLICATION_MARKER
+        marker_created = False
         errors: list[str] = []
         undo: dict[Path, Path | None] = {}
         created: list[Path] = []
         try:
-            for target in targets:
-                if target.exists():
-                    if backup_dir is None:
-                        backup_dir = Path(
-                            tempfile.mkdtemp(dir=self.output_dir, prefix=".winml-rebuild-backup-")
-                        )
+            # A killed writer releases its lock without running rollback. Persist
+            # the recovery information before the first rename, even on fresh builds.
+            originals = {target for target in targets if target.exists()}
+            with marker.open("x", encoding="utf-8") as journal:
+                marker_created = True
+                if originals:
+                    backup_dir = Path(
+                        tempfile.mkdtemp(dir=self.output_dir, prefix=".winml-rebuild-backup-")
+                    )
+                json.dump(
+                    {
+                        "backup": backup_dir.name if backup_dir else None,
+                        "targets": sorted(
+                            t.relative_to(self.output_dir).as_posix() for t in targets
+                        ),
+                        "originals": sorted(
+                            t.relative_to(self.output_dir).as_posix() for t in originals
+                        ),
+                    },
+                    journal,
+                )
+                journal.flush()
+                os.fsync(journal.fileno())
+            if backup_dir is not None:
+                for target in originals:
                     saved = backup_dir / target.relative_to(self.output_dir)
                     saved.parent.mkdir(parents=True, exist_ok=True)
                     # An interrupt can arrive after the rename but before Python resumes.
@@ -817,6 +874,14 @@ class _StagedRebuild:
                 original = undo.setdefault(target, None)
                 if original is not None:
                     _preserve_artifact_access(original, files[target])
+                elif sys.platform == "win32":
+                    # Same-volume renames retain the private workspace's DACL.
+                    # Sample the inherited ACL using an empty file in the destination.
+                    with tempfile.NamedTemporaryFile(
+                        dir=target.parent, delete_on_close=False
+                    ) as probe:
+                        probe.close()
+                        _preserve_artifact_access(Path(probe.name), files[target])
                 files[target].replace(target)
         except BaseException as failure:
             for target, original in reversed(undo.items()):
@@ -845,12 +910,23 @@ class _StagedRebuild:
                 except OSError as error:
                     errors.append(f"remove {directory}: {error}")
             if errors:
-                raise OSError(f"{failure}, rollback incomplete: {', '.join(errors)}") from failure
+                raise OSError(
+                    f"{failure}, rollback incomplete: {', '.join(errors)}. "
+                    f"Inspect {marker} and restore the previous bundle before retrying."
+                ) from failure
             cleanup_backups = True
             raise
         else:
             cleanup_backups = True
         finally:
+            if marker_created and cleanup_backups:
+                try:
+                    marker.unlink()
+                except OSError as error:
+                    raise OSError(
+                        f"Could not clear {marker}. Verify the bundle and remove the marker "
+                        "before retrying."
+                    ) from error
             # Preserve originals when rollback is incomplete. A cleanup failure
             # after a successful swap or restoration must not change its result.
             if backup_dir is not None and cleanup_backups:

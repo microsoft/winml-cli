@@ -536,6 +536,23 @@ class TestSanitizeNumpy:
 
 
 class TestFindBuildArtifacts:
+    def test_explicit_task_skips_invalid_keyed_manifests(self, tmp_path: Any) -> None:
+        import json
+
+        task = "image-classification"
+        fallback = tmp_path / "model.onnx"
+        fallback.touch()
+        for index, value in enumerate(("{", "null", "[]")):
+            (tmp_path / f"bad{index}_model.onnx").touch()
+            (tmp_path / f"bad{index}_build_manifest.json").write_text(value, encoding="utf-8")
+        assert _find_build_artifacts(tmp_path, task=task) == (fallback, None)
+        exact = tmp_path / "exact_model.onnx"
+        exact.touch()
+        (tmp_path / "exact_build_manifest.json").write_text(
+            json.dumps({"task": task}), encoding="utf-8"
+        )
+        assert _find_build_artifacts(tmp_path, task=task)[0] == exact
+
     def test_ownership_only_manifest_accepts_explicit_task(self, tmp_path: Any) -> None:
         import json
 
