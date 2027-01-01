@@ -977,7 +977,9 @@ class WinMLRuntimeSession:
             prepared[name] = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
         return prepared
 
-    def _bind_input_output(self, inputs: dict[str, np.ndarray]) -> list[np.ndarray | None]:
+    def _bind_input_output(
+        self, inputs: dict[str, np.ndarray], static_indices: list[int]
+    ) -> list[np.ndarray | None]:
         """Bind NumPy inputs and fresh static outputs; request dynamic outputs."""
         import numpy as np
 
@@ -993,6 +995,8 @@ class WinMLRuntimeSession:
         for index, output in enumerate(outputs):
             if output is None:
                 self._stage.request_output(index)
+        # A failed batch bind may already have retained static output buffers.
+        static_indices.extend(i for i, output in enumerate(outputs) if output is not None)
         self._stage.bind_buffers(
             [inputs[name] for name in self._io_config["input_names"]],
             outputs,
@@ -1025,11 +1029,10 @@ class WinMLRuntimeSession:
             raise ValueError("inputs cannot be empty")
         self._ensure_built_locked()
         prepared = self._prepare_inputs(inputs)
-        outputs: list[np.ndarray | None] = []
+        static_indices: list[int] = []
 
         def _do() -> dict[str, np.ndarray]:
-            nonlocal outputs
-            outputs = self._bind_input_output(prepared)
+            outputs = self._bind_input_output(prepared, static_indices)
             from .gpu_capture import active_capture
 
             capture = active_capture.get()
@@ -1045,14 +1048,24 @@ class WinMLRuntimeSession:
             return self._read_outputs(outputs)
 
         with _translate_native_errors("run"):
+            result = None
             try:
-                if self._perf_stats is not None:
-                    return self._perf_stats.record(_do)
-                return _do()
+                result = self._perf_stats.record(_do) if self._perf_stats is not None else _do()
             finally:
-                for index, output in enumerate(outputs):
-                    if output is not None:
+                release_error: Exception | None = None
+                for index in static_indices:
+                    try:
                         self._stage.request_output(index)
+                    except Exception as error:
+                        if result is not None and release_error is None:
+                            release_error = error
+            if release_error is not None:
+                # Break the exception -> traceback -> frame cycle holding the result.
+                try:
+                    raise release_error
+                finally:
+                    del release_error
+            return result
 
     def compile(self) -> None:
         """Build the Runtime pipeline if it has not already been built."""
