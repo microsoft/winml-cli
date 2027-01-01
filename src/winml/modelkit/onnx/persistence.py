@@ -17,6 +17,7 @@ import logging
 import os
 import stat
 import sys
+import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -357,8 +358,23 @@ def _create_replacement(path: Path, candidate: Path, original: os.stat_result) -
     return fd
 
 
+def _owns_file(path: Path, original: os.stat_result | None) -> bool:
+    """Only publish or clean up a regular file still attached to its original name."""
+    try:
+        current = path.lstat()
+    except OSError:
+        return False
+    return (
+        original is not None
+        and stat.S_ISREG(current.st_mode)
+        and current.st_nlink == 1
+        and current.st_ino != 0
+        and os.path.samestat(original, current)
+    )
+
+
 class _GraphFile(os.PathLike[str]):
-    """Write through an exclusive sibling handle so ONNX resolves sidecars beside the graph."""
+    """Stage a graph in a private directory on the destination volume."""
 
     def __init__(self, path: Path, write: Callable[[bytes], int]) -> None:
         self.path = path
@@ -367,26 +383,36 @@ class _GraphFile(os.PathLike[str]):
 
     @staticmethod
     @contextmanager
-    def staged(path: Path) -> Iterator[_GraphFile]:
-        sibling = None
+    def staged(path: Path, *, source: Path | None = None) -> Iterator[_GraphFile]:
+        workspace = Path(tempfile.mkdtemp(dir=path.parent, prefix=".winml-save-"))
+        candidate = workspace / path.name
+        identity = None
         try:
-            candidate = path.with_name(f".{uuid4().hex}{path.suffix}")
-            original = None
-            with suppress(FileNotFoundError):
-                original = path.lstat()
-            if original is None or not stat.S_ISREG(original.st_mode):
-                # Apply the normal umask for a new graph. Never follow a final link.
+            baseline = path if path.exists(follow_symlinks=False) else source
+            if baseline is None:
                 stream = candidate.open("xb")
             else:
-                stream = os.fdopen(_create_replacement(path, candidate, original), "wb")
+                if baseline != path:
+                    baseline = baseline.resolve(strict=True)
+                original = baseline.lstat()
+                if not stat.S_ISREG(original.st_mode):
+                    raise ONNXSaveError(f"Not a regular graph: {baseline}", path=path)
+                stream = os.fdopen(_create_replacement(baseline, candidate, original), "wb")
             with stream:
-                sibling = candidate
-                graph = _GraphFile(sibling, stream.write)
+                identity = os.fstat(stream.fileno())
+                graph = _GraphFile(candidate, stream.write)
                 yield graph
+            if not _owns_file(candidate, identity):
+                raise ONNXSaveError(
+                    f"Staged graph changed before publication: {candidate}", path=path
+                )
             graph._publish(path)
-        except BaseException:
-            _cleanup_partial_save(sibling)
-            raise
+        finally:
+            if _owns_file(candidate, identity):
+                _cleanup_partial_save(candidate)
+            # Never recurse into a directory that may now contain other files.
+            with suppress(OSError):
+                workspace.rmdir()
 
     def _publish(self, destination: Path) -> None:
         """Check the rename before cleanup can remove the staging name."""
@@ -418,21 +444,26 @@ class _GraphFile(os.PathLike[str]):
         return len(data)
 
 
-def _weight_permissions_source(path: Path) -> Path | None:
+def _weight_permissions_source(path: Path, source_weights: set[Path] | None) -> Path | None:
     """Inherit access from live weights even when writing to a new location."""
-    if not path.exists():
+    if path.exists():
+        try:
+            published = onnx.load(path, load_external_data=False)
+        except DecodeError as error:
+            raise ONNXSaveError(
+                f"Cannot inspect published weights for {path}", path=path
+            ) from error
+        weights = {
+            path.parent / ExternalDataInfo(tensor).location
+            for tensor in _model_tensors(published)
+            if uses_external_data(tensor)
+        }
+        if not weights:
+            return path
+    elif source_weights:
+        weights = {weight.resolve(strict=True) for weight in source_weights}
+    else:
         return None
-    try:
-        published = onnx.load(path, load_external_data=False)
-    except DecodeError as error:
-        raise ONNXSaveError(f"Cannot inspect published weights for {path}", path=path) from error
-    weights = {
-        path.parent / ExternalDataInfo(tensor).location
-        for tensor in _model_tensors(published)
-        if uses_external_data(tensor)
-    }
-    if not weights:
-        return path
     if any(not weight.is_file(follow_symlinks=False) for weight in weights):
         raise ONNXSaveError(f"Cannot verify published weight permissions for {path}", path=path)
     if len(weights) > 1 and len({_access_policy(weight) for weight in weights}) != 1:
@@ -442,7 +473,13 @@ def _weight_permissions_source(path: Path) -> Path | None:
 
 @contextmanager
 def _external_write(
-    model: onnx.ModelProto, sidecar: Path, path: Path, *, exact: bool = False
+    model: onnx.ModelProto,
+    sidecar: Path,
+    path: Path,
+    *,
+    exact: bool = False,
+    source: Path | None = None,
+    source_weights: set[Path] | None = None,
 ) -> Iterator[tuple[_GraphFile, Path, BinaryIO]]:
     """Reserve a new weight generation, then publish its graph in a single rename."""
     if sidecar.is_symlink():
@@ -467,41 +504,36 @@ def _external_write(
         # Readers of the previous graph can open their weights even after the
         # graph switches. Never remove or truncate a previous generation here.
         sidecar = sidecar.with_name(f"{sidecar.stem}.{uuid4().hex}{sidecar.suffix}")
-    previous = _weight_permissions_source(path)
+    previous = _weight_permissions_source(path, source_weights)
     out: BinaryIO
     if previous is None:
         out = sidecar.open("x+b")
     else:
         out = os.fdopen(_create_replacement(previous, sidecar, previous.lstat()), "w+b")
 
-    def owns_sidecar(original: os.stat_result | None) -> bool:
-        try:
-            current = sidecar.lstat()
-        except OSError:
-            return False
-        return (
-            original is not None
-            and stat.S_ISREG(current.st_mode)
-            and current.st_nlink == 1
-            and current.st_ino != 0
-            and os.path.samestat(original, current)
-        )
-
     unused = False
     graph = None
     original = None
     try:
         original = os.fstat(out.fileno())
-        with _GraphFile.staged(path) as graph:
+        with _GraphFile.staged(path, source=source) as graph:
             yield graph, sidecar, out
-            out.flush()
+            # While we still own the handle we can recover caller tensors even
+            # if the staged name has already changed.
+            if not _owns_file(sidecar, original):
+                raise ONNXSaveError(
+                    f"Staged weights changed before publication: {sidecar}", path=path
+                )
+            # Windows readers may deny sharing an open writer. Close it before
+            # the graph becomes visible, including on the first publication.
+            out.close()
             # Consolidating empty ranges can leave every tensor inline.
             unused = not any(
                 uses_external_data(tensor)
                 and path.parent / ExternalDataInfo(tensor).location == sidecar
                 for tensor in _model_tensors(model)
             )
-            if not owns_sidecar(original):
+            if not _owns_file(sidecar, original):
                 raise ONNXSaveError(
                     f"Staged weights changed before publication: {sidecar}", path=path
                 )
@@ -512,8 +544,17 @@ def _external_write(
             if not tensor.HasField("raw_data"):
                 try:
                     info = ExternalDataInfo(tensor)
-                    out.seek(info.offset or 0)
-                    tensor.raw_data = out.read(info.length)
+                    if out.closed:
+                        if original is None or not _owns_file(sidecar, original):
+                            raise OSError("Staged weights no longer belong to this save")
+                        with sidecar.open("rb") as reader:
+                            if not os.path.samestat(original, os.fstat(reader.fileno())):
+                                raise OSError("Staged weights changed during recovery")
+                            reader.seek(info.offset or 0)
+                            tensor.raw_data = reader.read(info.length)
+                    else:
+                        out.seek(info.offset or 0)
+                        tensor.raw_data = out.read(info.length)
                 except Exception as error:
                     failure.add_note(f"Could not recover tensor {tensor.name!r}: {error}")
             tensor.ClearField("data_location")
@@ -521,13 +562,14 @@ def _external_write(
                 tensor.data_location = location
             tensor.ClearField("external_data")
             tensor.external_data.extend(entries)
-        raise
-    finally:
         try:
             out.close()
-        finally:
-            if (unused or graph is None or graph.published is False) and owns_sidecar(original):
-                _cleanup_partial_save(sidecar)
+        except OSError as error:
+            failure.add_note(f"Could not close staged weights: {error}")
+        raise
+    finally:
+        if (unused or graph is None or graph.published is False) and _owns_file(sidecar, original):
+            _cleanup_partial_save(sidecar)
 
 
 def save_onnx(
@@ -573,6 +615,10 @@ def save_onnx(
     if Path(ext_location).anchor:
         raise ONNXSaveError("The external data location must be relative", path=path)
     ext_path = path.parent / ext_location
+    if ".." in Path(ext_location).parts or not ext_path.parent.resolve().is_relative_to(
+        path.parent
+    ):
+        raise ONNXSaveError(f"External weights must stay inside {path.parent}", path=path)
     loaded, locations, inline_edits = _prepare_external_data(model)
     # Reject aliases before modifying any sidecar or entering partial-save cleanup.
     weights = {path.parent / loc for loc in locations}

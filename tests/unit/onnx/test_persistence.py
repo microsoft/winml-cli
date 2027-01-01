@@ -983,6 +983,35 @@ class TestSaveOnnx:
         assert model.SerializeToString() == before
         assert len(list(tmp_path.glob("model.onnx.*.data"))) == 1
 
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_external_location_cannot_escape_graph_directory(self, tmp_path, linked, monkeypatch):
+        from pathlib import Path
+
+        output = tmp_path / "output"
+        output.mkdir()
+        path = output / "model.onnx"
+        if linked:
+            parent = output / "alias"
+            try:
+                parent.symlink_to(tmp_path, target_is_directory=True)
+            except OSError as error:
+                if getattr(error, "winerror", None) != 1314:
+                    raise
+                parent.mkdir()
+                resolve = Path.resolve
+
+                def resolve_parent(p, *args, **kwargs):
+                    return tmp_path if p == parent else resolve(p, *args, **kwargs)
+
+                monkeypatch.setattr(Path, "resolve", resolve_parent)
+            location = "alias/weights.bin"
+        else:
+            location = "../weights.bin"
+        with pytest.raises(ONNXSaveError, match="must stay inside"):
+            save_onnx(_make_model_with_initializer(), path, threshold_size=0, location=location)
+        assert not path.exists()
+        assert not (tmp_path / "weights.bin").exists()
+
     def test_regular_inline_save_does_not_measure_the_proto_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1514,6 +1543,73 @@ class TestSaveOnnxDiskFull:
             save_onnx(model, path)
             assert load_onnx(path) == model
         assert other.read_bytes() == before
+
+    def test_changed_graph_staging_name_is_neither_published_nor_deleted(
+        self, tmp_path, monkeypatch
+    ):
+        from pathlib import Path
+
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_tiny_model(), path)
+        before = path.read_bytes()
+        other = tmp_path / "other.onnx"
+        save_onnx(_make_model_with_initializer(), other)
+        foreign = other.read_bytes()
+        staged = []
+        lstat = Path.lstat
+
+        def substitute(candidate):
+            if candidate.parent.name.startswith(".winml-save-") and not staged:
+                staged.append(candidate)
+                candidate.replace(tmp_path / "moved.onnx")
+                other.replace(candidate)
+            return lstat(candidate)
+
+        monkeypatch.setattr(Path, "lstat", substitute)
+        with pytest.raises(ONNXSaveError, match="Staged graph changed"):
+            save_onnx(_make_model_with_two_initializers(), path)
+        assert path.read_bytes() == before
+        assert staged[0].read_bytes() == foreign
+
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_graph_rename_follows_weight_writer_close(self, tmp_path, monkeypatch, fail):
+        import os
+        from pathlib import Path
+
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        model = _make_model_with_two_initializers()
+        original = model.SerializeToString()
+        expected = [tensor.raw_data for tensor in model.graph.initializer]
+        fdopen, replace = os.fdopen, Path.replace
+        writers = []
+
+        def capture(fd, mode):
+            stream = fdopen(fd, mode)
+            if stream.readable():
+                writers.append(stream)
+            return stream
+
+        def rename(staged, destination):
+            assert destination == path
+            assert len(writers) == 1 and writers[0].closed
+            if fail:
+                raise PermissionError("graph in use")
+            result = replace(staged, destination)
+            loaded = load_onnx(destination)
+            assert [tensor.raw_data for tensor in loaded.graph.initializer] == expected
+            return result
+
+        monkeypatch.setattr(os, "fdopen", capture)
+        monkeypatch.setattr(Path, "replace", rename)
+        if fail:
+            with pytest.raises(ONNXSaveError, match="graph in use"):
+                save_onnx(model, path, threshold_size=0)
+            assert model.SerializeToString() == original
+            assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+        else:
+            save_onnx(model, path, threshold_size=0)
 
     @pytest.mark.parametrize("during_replace", [False, True])
     def test_missing_file_ids_do_not_hide_failed_saves(

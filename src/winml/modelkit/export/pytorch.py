@@ -24,7 +24,9 @@ Example:
 from __future__ import annotations
 
 import logging
+import tempfile
 import warnings
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -91,8 +93,14 @@ def export_pytorch(
         enable_reporting=enable_reporting,
         embed_hierarchy_attributes=export_config.enable_hierarchy_tags,
     )
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(), ExitStack() as stack:
         warnings.filterwarnings("ignore")
+        staged = output_path
+        if normalize:
+            # Keep the monitor on the requested path but publish just one bundle.
+            workspace = stack.enter_context(tempfile.TemporaryDirectory(dir=output_path.parent))
+            staged = Path(workspace) / output_path.name
+            kwargs["_staged_output"] = staged
         stats = exporter.export(
             model=model,
             output_path=str(output_path),
@@ -103,56 +111,29 @@ def export_pytorch(
         )
 
         if normalize:
-            stats["model_normalization_status"] = (
-                "succeeded" if _normalize_exported_model(output_path) else "failed"
-            )
+            from ..onnx import copy_onnx_model
+
+            normalized = staged.with_name(f"normalized_{staged.name}")
+            succeeded = _normalize_exported_model(staged, normalized)
+            copy_onnx_model(normalized if succeeded else staged, output_path)
+            stats["model_normalization_status"] = "succeeded" if succeeded else "failed"
         else:
             stats["model_normalization_status"] = "not_run"
 
     return stats
 
 
-def _normalize_exported_model(output_path: Path) -> bool:
-    """Normalize the exported ONNX in-place via optimize_onnx.
-
-    Writes the normalized model into a temporary directory, then replaces
-    the original export (and its `.data` sidecar, if any) via
-    copy_onnx_model. The temp directory is removed either way.
-
-    Failure modes are not symmetric:
-    - An optimize_onnx failure leaves the original export untouched: the
-      temp directory is the only write target, and it is cleaned up.
-    - A copy_onnx_model failure may leave the original `.onnx` and/or
-      `.data` sidecar partially overwritten: copy_onnx_model writes
-      directly to the destination (no temp-and-rename), so a process
-      kill or full disk mid-copy can corrupt the destination.
-
-    Returns:
-        True if normalization succeeded, False otherwise. On False, the
-        traceback is included in the warning log to aid debugging.
-    """
-    import shutil
-    import tempfile
-
-    from ..onnx import copy_onnx_model
+def _normalize_exported_model(source: Path, output: Path) -> bool:
+    """Normalize privately, leaving the tagged graph available on failure."""
     from ..optim import optimize_onnx
 
     logger.info("Normalizing model")
-    # Place the temp dir next to the output so copy_onnx_model stays on the
-    # same volume — avoids a cross-volume data transfer for multi-GB models
-    # and keeps the system drive's %TEMP% free of large sidecars.
-    tmp_dir = Path(tempfile.mkdtemp(dir=output_path.parent))
-    tmp_path = tmp_dir / output_path.name
-
     try:
-        optimize_onnx(model=output_path, output=tmp_path)
-        copy_onnx_model(tmp_path, output_path)
+        optimize_onnx(model=source, output=output)
     except Exception:
         logger.warning(
             "Normalization failed; keeping un-normalized export",
             exc_info=True,
         )
         return False
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
     return True

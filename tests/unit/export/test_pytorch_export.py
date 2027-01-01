@@ -561,7 +561,59 @@ class TestStaleExternalDataCleanup:
         # The monitor may still write failure metadata.
         assert set(tmp_path.iterdir()) <= {tmp_path / "export_htp_metadata.json"}
 
-    def test_export_path_leaves_only_referenced_sidecars(self, tmp_path) -> None:
+    def test_export_materializes_sparse_and_function_weights(self, tmp_path) -> None:
+        import numpy as np
+
+        from winml.modelkit.export.htp import HTPExporter
+        from winml.modelkit.onnx import get_external_data_files
+
+        values = np.arange(1, 5, dtype=np.float32)
+        indices = np.arange(values.size, dtype=np.int64)
+        config = WinMLExportConfig(
+            input_tensors=[InputTensorSpec(name="x", dtype="float32", shape=(1, 10))],
+            dynamo=False,
+        )
+        real_convert = HTPExporter._convert_model_to_onnx
+
+        def convert(exporter, model, output_path, *args, **kwargs):
+            real_convert(exporter, model, output_path, *args, **kwargs)
+            proto = onnx.load(output_path)
+            sparse = onnx.helper.make_sparse_tensor(
+                onnx.numpy_helper.from_array(values, name="sparse"),
+                onnx.numpy_helper.from_array(indices),
+                values.shape,
+            )
+            for field in ("values", "indices"):
+                tensor = getattr(sparse, field)
+                onnx.external_data_helper.set_external_data(tensor, location=f"{field}.bin")
+                onnx.external_data_helper.save_external_data(tensor, str(Path(output_path).parent))
+                tensor.ClearField("raw_data")
+            proto.graph.sparse_initializer.append(sparse)
+            proto.functions.append(
+                onnx.helper.make_function(
+                    "local",
+                    "Test",
+                    ["x"],
+                    ["y"],
+                    [onnx.helper.make_node("Identity", ["x"], ["y"])],
+                    proto.opset_import,
+                    attribute_protos=[onnx.helper.make_attribute("default", sparse.values)],
+                )
+            )
+            onnx.save_model(proto, output_path)
+
+        output = tmp_path / "result.onnx"
+        with patch.object(HTPExporter, "_convert_model_to_onnx", new=convert):
+            export_pytorch(SimpleLinear(), output, config, normalize=False)
+        assert not get_external_data_files(output)
+        result = onnx.load(output)
+        sparse = result.graph.sparse_initializer[0]
+        assert sparse.values.raw_data == values.tobytes()
+        assert sparse.indices.raw_data == indices.tobytes()
+        assert result.functions[-1].attribute_proto[0].t.raw_data == values.tobytes()
+
+    @pytest.mark.parametrize("normalize", [False, True])
+    def test_export_path_leaves_only_referenced_sidecars(self, tmp_path, normalize) -> None:
         """The consolidated external data must still load after temporary files are removed."""
         from functools import partial
 
@@ -592,12 +644,17 @@ class TestStaleExternalDataCleanup:
             patch.object(HTPExporter, "_convert_model_to_onnx", new=convert),
             patch("winml.modelkit.onnx.save_onnx", new=partial(save_onnx, threshold_size=0)),
         ):
-            export_pytorch(BigLinear(), model_path, config, normalize=False)
+            result = export_pytorch(BigLinear(), model_path, config, normalize=normalize)
 
-        assert get_external_data_files(model_path) == [f"{model_path.name}.data"]
+        assert result["model_normalization_status"] == ("succeeded" if normalize else "not_run")
+        sidecars = get_external_data_files(model_path)
+        # Normalization may inline small weights. In either representation,
+        # every sidecar left in the output directory must belong to this graph.
+        if not normalize or sidecars:
+            assert sidecars == [f"{model_path.name}.data"]
         assert set(tmp_path.iterdir()) == {
             model_path,
-            tmp_path / f"{model_path.name}.data",
+            *(tmp_path / name for name in sidecars),
             tmp_path / "model_htp_metadata.json",
         }
         onnx.checker.check_model(str(model_path))

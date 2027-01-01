@@ -280,7 +280,10 @@ class HTPExporter:
 
             # Step 4: Keep raw tensor files off the shared output path. Their names
             # come from the model and can collide with another graph's weights.
+            from onnx import external_data_helper
+
             from ...onnx import load_onnx
+            from ...onnx.persistence import _model_tensors
 
             destination = Path(output_path)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +294,12 @@ class HTPExporter:
                 # Load all weights before dropping the temporary files. Step 7 writes
                 # only the final model and its optional consolidated data file.
                 onnx_model = load_onnx(raw_path, validate=False)
+                # ONNX 1.20 skips sparse components and function defaults.
+                for tensor in _model_tensors(onnx_model):
+                    if external_data_helper.uses_external_data(tensor):
+                        external_data_helper.load_external_data_for_tensor(tensor, raw_dir)
+                        tensor.ClearField("external_data")
+                        tensor.ClearField("data_location")
                 onnx_size_mb = round(Path(raw_path).stat().st_size / (1024 * 1024), 2)
                 actual_opset = self._read_default_opset(raw_path)
 
@@ -846,4 +855,4 @@ class HTPExporter:
         # Always save — graph metadata (winml.io.*) and/or hierarchy tags may have been added
         from ...onnx import save_onnx
 
-        save_onnx(onnx_model, output_path)
+        save_onnx(onnx_model, kwargs.get("_staged_output", output_path))

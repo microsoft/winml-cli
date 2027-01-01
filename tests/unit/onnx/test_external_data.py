@@ -158,6 +158,49 @@ class TestCopyOnnxModel:
         for path, content in originals.items():
             assert path.read_bytes() == content
 
+    @pytest.mark.parametrize("external", [False, True])
+    def test_copy_rejects_linked_graph_and_keeps_source_permissions(self, tmp_path, external):
+        import stat
+        import subprocess
+        from pathlib import Path
+
+        def permissions(path, *options):
+            if os.name == "nt":
+                tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+                acl = subprocess.check_output([tool, path, *options])  # noqa: S603
+                return b" ".join(acl.replace(os.fsencode(path), b"").split())
+            return stat.S_IMODE(path.stat().st_mode)
+
+        src = tmp_path / "src.onnx"
+        dst = tmp_path / "dst.onnx"
+        other = tmp_path / "other.onnx"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=external,
+            location="weights.bin",
+            size_threshold=0,
+        )
+        onnx.save_model(_make_small_model(), other)
+        before = other.read_bytes()
+        dst.symlink_to(other)
+        with pytest.raises(ONNXSaveError, match="symbolic link"):
+            copy_onnx_model(src, dst)
+        assert dst.is_symlink() and other.read_bytes() == before
+        dst.unlink()
+        paths = [src, *(tmp_path / name for name in get_external_data_files(src))]
+        assert len(paths) == 1 + int(external)
+        for path in paths:
+            if os.name == "nt":
+                permissions(path, "/inheritance:d")
+                permissions(path, "/deny", "*S-1-5-7:(R)")
+            else:
+                path.chmod(0o600)
+        copy_onnx_model(src, dst)
+        copied = [dst, *(tmp_path / name for name in get_external_data_files(dst))]
+        assert [permissions(path) for path in copied] == [permissions(path) for path in paths]
+        assert onnx.load(dst) == onnx.load(src)
+
     def test_copy_rejects_hard_link_to_source(self, tmp_path: Path) -> None:
         src = tmp_path / "model.onnx"
         dst = tmp_path / "out.onnx"

@@ -258,7 +258,9 @@ def copy_onnx_model(
     """
     lexical_parent = Path(os.path.abspath(src)).parent  # noqa: PTH100
     src = _graph_path(src)
-    dst = Path(dst).resolve()
+    dst = _graph_path(dst)
+    if dst.is_symlink():
+        raise ONNXSaveError(f"Cannot copy to a symbolic link: {dst}", path=dst)
 
     try:
         model = load_onnx(src, load_weights=False, validate=False)
@@ -298,10 +300,10 @@ def copy_onnx_model(
     try:
         if model is None or not external_files:
             # Preserve the exact bytes of inline graphs and unparseable inputs.
-            with _GraphFile.staged(dst) as graph, src.open("rb") as stream:
+            with _GraphFile.staged(dst, source=src.resolve()) as graph, src.open("rb") as stream:
                 shutil.copyfileobj(stream, graph)
         else:
-            _copy_consolidate(src, dst, model, single=len(external_files) == 1)
+            _copy_consolidate(src, dst, model, external_files)
     except ONNXSaveError:
         raise
     except OSError as error:
@@ -310,16 +312,24 @@ def copy_onnx_model(
         raise ONNXSaveError(f"Cannot copy {src}: {error}", path=dst) from error
 
 
-def _copy_consolidate(src: Path, dst: Path, model: onnx.ModelProto, *, single: bool) -> None:
+def _copy_consolidate(
+    src: Path, dst: Path, model: onnx.ModelProto, external_files: list[str]
+) -> None:
     """Stream each source sidecar once and relocate all external tensor ranges."""
     ranges: dict[Path, tuple[int, int]] = {}
-    with _external_write(model, dst.with_name(f"{dst.name}.data"), dst) as (graph, sidecar, out):
+    single = len(external_files) == 1
+    sources = {(src.parent / name).resolve(strict=True) for name in external_files}
+    with _external_write(
+        model, dst.with_name(f"{dst.name}.data"), dst, source=src.resolve(), source_weights=sources
+    ) as (graph, sidecar, out):
         for tensor in _model_tensors(model):
             if not external_data_helper.uses_external_data(tensor):
                 continue
             info = external_data_helper.ExternalDataInfo(tensor)
             path = src.parent / info.location
             source = path.resolve(strict=True)
+            if source not in sources:
+                raise ValueError(f"External weight changed during copy: {path}")
             # A single adjacent sidecar can be a Hub snapshot link to a blob.
             if not source.is_relative_to(src.parent) and not (
                 single and path.parent == src.parent and path.is_symlink()
