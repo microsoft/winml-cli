@@ -233,12 +233,76 @@ the same model pattern more than once.
 
 ## Rebuild Behavior
 
-- If `model.onnx` already exists and `rebuild=False` (default), the build is
-  skipped entirely.
+- If `model.onnx` already exists and `rebuild=False` (default), the model is
+  reused. A requested format conversion can still run.
 - Pass `--rebuild` (CLI) or `force_rebuild=True` (Python API) to force a fresh
   build.
-- On rebuild, all old `.onnx` and `.onnx.data` files are deleted before the
-  pipeline runs.
+- A rebuild cleans only the named stages for the selected build. It retains
+  weights and external context binaries referenced by other models, including
+  shared files from skipped stages. A conflicting write stops the rebuild
+  before it removes the previous stages.
+- Rebuilds use the current input or a private snapshot. A copy left by an
+  earlier build is not refreshed or used as the new input.
+- New builds and rebuilds write to a temporary directory first.
+  It checks the actual provider-generated filenames and rescans neighboring
+  models under a shared publication lock before replacing the bundle. Private
+  compiler graphs are not published. Allow space for both versions.
+- Compiled builds record published files in the `published_artifacts` field of
+  the build manifest. Auxiliary provider files carry content fingerprints. A
+  rebuild can refresh its own unchanged aliases and schematics, but stops if
+  another graph needs the files or an unrecognized file would be replaced.
+- WinML loaders and publishers running as the same user share a reader/writer lock under
+  `~/.cache/winml/artifact-locks/` so multiple models can load concurrently. Publication waits for active loads, including symlink aliases and nested directories. External
+  readers that do not participate in the lock must finish loading before you
+  rebuild the directory.
+- Cached CLI conversions take a private snapshot and run the converter outside
+  the write lock. Publication rechecks live files, dependencies and digests
+  while holding that lock. Large models and deep directory trees can delay
+  unrelated model loads for the same user during this check and the swap.
+  When replacing existing files, WinML also checks models in ancestor
+  directories and inspects MLIR and MLIR bytecode dependencies. If inspection
+  fails, use a separate output directory. Builds into new directories do not
+  require CGC for this check. Native compilation takes a shared lock. An
+  unrelated publisher may wait until compilation and loading finish.
+
+Publication checks the output tree, its logical and physical ancestors and
+graph links in immediate sibling directories. A filesystem has no general
+index of incoming symbolic links. Keep models referenced from unrelated
+trees in dedicated output directories and coordinate external readers.
+
+### Using a read-only home directory
+
+If the default lock directory is unavailable, set `WINML_ARTIFACT_LOCK_DIR`
+to an absolute, writable local directory outside model outputs. Set the same
+value for every reader and builder sharing those outputs. Stop those processes
+before changing it. A lock setup failure stops the operation with a diagnostic
+to avoid a silent switch to a different lock.
+
+### Recovering space after an interrupted build
+
+If a process stops during publication, WinML checks for a
+`.winml-publication-in-progress` marker before opening that directory or its
+children. Stop readers and writers first. Inspect the marker's target list and
+backup directory. Restore the previous files from the backup and remove only
+new files belonging to the interrupted build, or rebuild in a clean directory.
+Verify that the graph, weights, and provider files belong together before
+removing the marker. Keep the backup and marker if recovery is uncertain.
+
+The read lock can span native compilation, including QAIRT and shared sessions.
+A queued publisher can delay new loads in unrelated directories for the same user.
+For separate workloads, use separate lock directories only when they share no files.
+
+A forced process exit may leave a `.winml-rebuild-*` folder in the output
+directory. Wait for all builds using that directory to finish and confirm
+that the interrupted process has stopped. Inspect the exact folder for the
+`.winml-private-workspace` marker and its temporary `input` or `artifacts`
+subdirectories. Remove only that confirmed abandoned workspace. Do not use a
+wildcard or assume that an old timestamp means a build has stopped.
+
+Keep `.winml-rebuild-backup-*` directories separate. These can contain the
+last good version of a model after an incomplete rollback. Follow the file
+paths in the error message and verify the restored model before disposing of
+any backups.
 
 ---
 

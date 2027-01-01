@@ -79,9 +79,12 @@ def runner() -> CliRunner:
 
 @pytest.fixture
 def fake_local_onnx(tmp_path: Path) -> Path:
-    """Fake local ONNX file the mocked downloader returns."""
+    """Use a serialized graph so build preflight can inspect its dependencies."""
+    import onnx
+
     path = tmp_path / "downloaded.onnx"
-    path.write_bytes(b"fake-onnx-data")
+    graph = onnx.helper.make_graph([], path.stem, [], [])
+    onnx.save_model(onnx.helper.make_model(graph), path)
     return path
 
 
@@ -173,9 +176,16 @@ class TestBuildHubOnnxRef:
         from winml.modelkit.commands.build import build
 
         output_dir = tmp_path / "out"
+
+        def check_local_graph(*, onnx_path: Path, **kwargs) -> list:
+            # The private build directory is removed when the pipeline returns.
+            assert onnx_path.name == fake_local_onnx.name
+            assert onnx_path.read_bytes() == fake_local_onnx.read_bytes()
+            return []
+
         with patch(
             "winml.modelkit.commands.build._build_onnx_pipeline",
-            return_value=[],
+            side_effect=check_local_graph,
         ) as mock_pipeline:
             result = runner.invoke(
                 build,
@@ -185,6 +195,4 @@ class TestBuildHubOnnxRef:
 
         assert result.exit_code == 0, f"Build failed: {result.output}"
         assert mock_hf_download.called
-        # Pipeline was called with the locally-resolved path, not the Hub ref.
         mock_pipeline.assert_called_once()
-        assert mock_pipeline.call_args.kwargs["onnx_path"] == fake_local_onnx

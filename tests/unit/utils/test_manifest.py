@@ -18,6 +18,176 @@ from winml.modelkit.utils.manifest import (
 )
 
 
+def test_lock_directory_override_works_without_a_home(tmp_path, monkeypatch):
+    from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
+
+    def no_home():
+        raise RuntimeError("home unavailable")
+
+    monkeypatch.setattr("winml.modelkit.utils.manifest.Path.home", no_home)
+    monkeypatch.delenv("WINML_ARTIFACT_LOCK_DIR", raising=False)
+    with pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR"), _artifact_lock(tmp_path):
+        pytest.fail("missing lock namespace must prevent access")
+
+    root = tmp_path / "locks"
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(root))
+    with _artifact_lock(tmp_path / "models"):
+        assert _artifact_lock_path().parent == root
+        assert _artifact_lock_path().is_file()
+
+
+@pytest.mark.parametrize("invalid_database", [False, True])
+@pytest.mark.parametrize("publish", [False, True])
+def test_lock_database_errors_report_the_override_only_during_acquisition(
+    tmp_path, publish, invalid_database
+):
+    import sqlite3
+    from unittest.mock import Mock, patch
+
+    from filelock import Timeout
+
+    from winml.modelkit.utils.manifest import _artifact_lock
+
+    error_type = ValueError if invalid_database else sqlite3.OperationalError
+    error = error_type("readonly database")
+    with patch("filelock.ReadWriteLock") as factory:
+        lock = factory.return_value
+        acquire = lock.acquire_write if publish else lock.acquire_read
+        acquire.side_effect = [Timeout("busy"), error] if publish else error
+        with (
+            pytest.raises(RuntimeError, match="WINML_ARTIFACT_LOCK_DIR") as failure,
+            _artifact_lock(tmp_path, publish=publish),
+        ):
+            pytest.fail("the database failed before access was granted")
+        assert failure.value.__cause__ is error
+        assert str(error) in str(failure.value)
+        lock.close.assert_called_once_with()
+
+    operation = Mock(side_effect=error)
+    with (
+        pytest.raises(error_type) as body_error,
+        _artifact_lock(tmp_path, publish=publish),
+    ):
+        operation()
+    assert body_error.value is error
+
+
+def test_relative_lock_directory_keeps_validation_details(monkeypatch):
+    from winml.modelkit.utils.manifest import _artifact_lock_path
+
+    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", "relative")
+    with pytest.raises(ValueError, match="must be an absolute directory"):
+        _artifact_lock_path()
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_nested_artifact_locks_release_after_success_and_failure(tmp_path, publish):
+    from winml.modelkit.utils.manifest import _active_lock, _artifact_lock
+
+    with _artifact_lock(tmp_path, publish=publish):
+        with _artifact_lock(tmp_path / "nested"):
+            assert _active_lock.publishing is publish
+        if publish:
+            with _artifact_lock(tmp_path, publish=True):
+                assert _active_lock.publishing
+        else:
+            with (
+                pytest.raises(RuntimeError, match="Cannot publish"),
+                _artifact_lock(tmp_path, publish=True),
+            ):
+                pytest.fail("read lock promoted")
+    assert not hasattr(_active_lock, "publishing")
+    with pytest.raises(ValueError), _artifact_lock(tmp_path, publish=publish):
+        int(tmp_path.name + "-invalid")
+    assert not hasattr(_active_lock, "publishing")
+    with _artifact_lock(tmp_path, publish=not publish):
+        assert _active_lock.publishing is not publish
+
+
+@pytest.mark.parametrize("publish", [True, False])
+def test_unfinished_publication_blocks_descendants(tmp_path, publish):
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER, _artifact_lock
+
+    root = tmp_path / "bundle"
+    root.mkdir()
+    marker = root / _PUBLICATION_MARKER
+    marker.touch()
+    with (
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root / "nested", publish=publish),
+    ):
+        pytest.fail("incomplete bundle was opened")
+    with (
+        _artifact_lock(tmp_path / "other"),
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _artifact_lock(root),
+    ):
+        pytest.fail("nested read of incomplete bundle")
+    marker.unlink()
+    with _artifact_lock(root, publish=publish):
+        assert not marker.exists()
+
+
+@pytest.mark.parametrize("blocked_parent", ["readers", "bundle"])
+def test_linked_graph_checks_both_publication_directories(tmp_path, monkeypatch, blocked_parent):
+    import numpy as np
+    import onnx
+
+    from winml.modelkit.onnx import load_onnx
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER, _artifact_lock
+
+    source = tmp_path / "bundle" / "model.onnx"
+    alias = tmp_path / "readers" / "alias.onnx"
+    source.parent.mkdir()
+    alias.parent.mkdir()
+    values = np.arange(4, dtype=np.float32)
+    tensor = onnx.numpy_helper.from_array(values, name="weights")
+    model = onnx.helper.make_model(onnx.helper.make_graph([], "fixture", [], [], [tensor]))
+    onnx.save_model(
+        model, source, save_as_external_data=True, location="weights.bin", size_threshold=0
+    )
+    (source.parent / "weights.bin").rename(alias.parent / "weights.bin")
+    try:
+        alias.symlink_to(source)
+    except OSError as error:
+        if getattr(error, "winerror", None) != 1314:
+            raise
+        alias.hardlink_to(source)
+        resolve = Path.resolve
+
+        def resolve_graph(p, *args, **kwargs):
+            return source if p == alias else resolve(p, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_graph)
+    marker = tmp_path / blocked_parent / _PUBLICATION_MARKER
+    marker.touch()
+    with pytest.raises(RuntimeError, match="Unfinished model publication"):
+        load_onnx(alias, validate=False)
+    with (
+        _artifact_lock(tmp_path),
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+    ):
+        load_onnx(alias, validate=False)
+    marker.unlink()
+    loaded = load_onnx(alias, validate=False)
+    assert loaded.graph.initializer[0].raw_data == values.tobytes()
+
+
+def test_replaced_graph_is_rejected_on_deferred_open(tmp_path):
+    from winml.modelkit.utils.manifest import _artifact_lock, _check_selected_graph, _selected_graph
+
+    model = tmp_path / "model.onnx"
+    model.touch()
+    with _artifact_lock(tmp_path):
+        selected = _selected_graph(model)
+        _check_selected_graph(model, selected)
+    newer = tmp_path / "replacement.onnx"
+    newer.touch()
+    newer.replace(model)
+    with _artifact_lock(tmp_path), pytest.raises(RuntimeError, match="Selected model changed"):
+        _check_selected_graph(model, selected)
+
+
 class TestManifestStage:
     """ManifestStage construction and serialisation."""
 

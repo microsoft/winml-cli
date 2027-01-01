@@ -594,29 +594,51 @@ class TestPerfUnifiedPipeline:
         assert observed["compile"] is True
         assert observed["pre_bench"] is False
 
-    def test_load_model_filters_native_warnings_around_auto_model_factory(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("local", [False, True])
+    def test_load_model_filters_native_warnings_after_artifact_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local: bool
     ) -> None:
-        """Import-time and model-factory native warnings are filtered."""
+        """Never wait for a model while holding the native output lock."""
+        from winml.modelkit.session import WinMLSession
+
+        graph = tmp_path / "model.onnx"
+        graph.touch()
         inside_native_suppression = False
+        inside_artifact_lock = False
         import_observed: list[bool] = []
         load_observed: list[bool] = []
 
         @contextmanager
-        def mark_native_suppression(*_args: object, **_kwargs: object):
+        def mark_native_suppression(*, enabled: bool):
             nonlocal inside_native_suppression
             previous = inside_native_suppression
-            inside_native_suppression = True
+            inside_native_suppression = enabled
             try:
                 yield
             finally:
                 inside_native_suppression = previous
 
+        @contextmanager
+        def check_lock(directory: Path, *, graph: Path):
+            nonlocal inside_artifact_lock
+            assert directory == graph.parent
+            assert not inside_native_suppression
+            inside_artifact_lock = True
+            yield
+            inside_artifact_lock = False
+            assert not inside_native_suppression
+
+        def open_graph(*args, **kwargs):
+            assert inside_artifact_lock
+            load_observed.append(inside_native_suppression)
+            return MagicMock()
+
         class FakeWinMLAutoModel:
             @staticmethod
-            def from_pretrained(*args: object, **kwargs: object) -> MagicMock:
-                load_observed.append(inside_native_suppression)
-                return MagicMock()
+            def from_pretrained(*args, **kwargs):
+                return WinMLSession(graph, ep_device=kwargs["ep_device"])
+
+            from_onnx = from_pretrained
 
         def fake_model_getattr(name: str) -> object:
             if name == "WinMLAutoModel":
@@ -636,10 +658,18 @@ class TestPerfUnifiedPipeline:
             "winml.modelkit.commands.perf.suppress_native_warnings",
             mark_native_suppression,
         )
+        monkeypatch.setattr(
+            "winml.modelkit.utils.native_stderr.suppress_native_warnings", mark_native_suppression
+        )
+        monkeypatch.setattr("winml.modelkit.session.session._artifact_lock", check_lock)
+        monkeypatch.setattr("winml.modelkit.session.session._build_session_options", MagicMock())
+        monkeypatch.setattr("winml.modelkit.session.session.ort.InferenceSession", open_graph)
         monkeypatch.setattr(PerfBenchmark, "_resolve_device_ep", resolve_ep_device)
 
         benchmark = PerfBenchmark(
-            BenchmarkConfig(model_id="microsoft/resnet-50", task="image-classification")
+            BenchmarkConfig(
+                model_id=str(graph) if local else "microsoft/resnet-50", task="image-classification"
+            )
         )
         benchmark._load_model()
 

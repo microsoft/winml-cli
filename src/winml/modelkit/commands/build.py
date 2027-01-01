@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 
     from ..build import BuildResult
     from ..config import WinMLBuildConfig
+    from ..export.cgc import CGCExporter
     from ..utils.constants import EPName, EPNameOrAlias
 
 logger = logging.getLogger(__name__)
@@ -1639,43 +1640,98 @@ def _run_single_build(
     start_time = time.monotonic()
 
     try:
-        if _is_onnx:
-            assert model_id is not None  # _is_onnx implies this
-            stage_timings = _build_onnx_pipeline(
-                config=config,
-                onnx_path=Path(model_id),
-                output_dir=resolved_dir,
-                rebuild=rebuild,
-                ep=ep,
-                device=device,
-                extra_kwargs=extra_kwargs,
-            )
-        else:
-            stage_timings = _build_hf_pipeline(
-                config=config,
-                model_id=model_id,
-                output_dir=resolved_dir,
-                rebuild=rebuild,
-                cache_key=cache_key,
-                ep=ep,
-                device=device,
-                extra_kwargs=extra_kwargs,
-                preloaded_hf_config=preloaded_hf_config,
-            )
+        prefix = f"{cache_key}_" if cache_key and not _is_onnx else ""
+        final_path = resolved_dir / f"{prefix}model.onnx"
+        converter = None
+        if config.convert is not None:
+            from ..export.cgc import CGCExporter
 
-        final_name = f"{cache_key}_model.onnx" if cache_key else "model.onnx"
-        final_path = resolved_dir / final_name
-        stage_timings = stage_timings or []
-        final_path = _run_convert_stage(
+            options = cli_utils.parse_options(
+                tuple(f"{key}={value}" for key, value in config.convert.options.items()),
+                CGCExporter.options_type,
+                param_hint="--cgc-options",
+            )
+            converter = CGCExporter(options)
+        from ..build.common import _build_workspace
+
+        source_path = Path(model_id) if _is_onnx and model_id else None
+        stage_prefix = f"{source_path.stem}_" if source_path else prefix
+        conversion_path = final_path.with_suffix(".mlir")
+        metadata: tuple[Path, ...] = (resolved_dir / f"{prefix}winml_build_config.json",)
+        if converter:
+            metadata += converter.output_artifacts(conversion_path)
+        with _build_workspace(
+            resolved_dir,
+            prefix=prefix,
+            stage_prefix=stage_prefix,
             config=config,
-            current_path=final_path,
-            stage_timings=stage_timings,
-        )
+            rebuild=rebuild,
+            source=source_path,
+            metadata=metadata,
+            skip_optimize=extra_kwargs.get("skip_optimize", False) or config.skip_optimize,
+            max_iterations=extra_kwargs.get("hack_max_optim_iterations", 3),
+        ) as work:
+            publish_dir = resolved_dir if work != resolved_dir else None
+            if work == resolved_dir:
+                # The workspace selected a cache hit. A concurrent swap must
+                # never turn this read into a build in the live directory.
+                if source_path is not None and not source_path.is_file():
+                    raise FileNotFoundError(f"ONNX file not found: {source_path}")
+                try:
+                    config.validate()
+                except ValueError as e:
+                    raise ValueError(f"Config validation failed: {e}") from e
+                if not final_path.is_file():
+                    raise FileNotFoundError(
+                        f"Cached artifact unavailable: {final_path}. Retry the build."
+                    )
+                _print_reused(final_path)
+                if converter is None:
+                    return
+                stage_timings = None
+            elif source_path is not None:
+                stage_timings = _build_onnx_pipeline(
+                    config=config,
+                    onnx_path=(
+                        work.parent / "input" / source_path.name if publish_dir else source_path
+                    ),
+                    output_dir=work,
+                    rebuild=rebuild,
+                    publish_dir=publish_dir,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                )
+            else:
+                stage_timings = _build_hf_pipeline(
+                    config=config,
+                    model_id=model_id,
+                    output_dir=work,
+                    rebuild=rebuild,
+                    publish_dir=publish_dir,
+                    cache_key=cache_key,
+                    ep=ep,
+                    device=device,
+                    extra_kwargs=extra_kwargs,
+                    preloaded_hf_config=preloaded_hf_config,
+                )
+
+            reused = stage_timings is None
+            stage_timings = stage_timings or []
+            if converter is not None:
+                _run_convert_stage(
+                    converter=converter,
+                    current_path=work / final_path.name,
+                    output_path=work / conversion_path.name,
+                    original_input=source_path,
+                    publish_dir=publish_dir,
+                    stage_timings=stage_timings,
+                    reused=reused,
+                )
+                final_path = conversion_path
         elapsed = time.monotonic() - start_time
         if final_path.exists() and stage_timings:
-            config_json = resolved_dir / (
-                f"{cache_key}_winml_build_config.json" if cache_key else "winml_build_config.json"
-            )
+            config_json = resolved_dir / f"{prefix}winml_build_config.json"
             print_final(
                 console,
                 elapsed,
@@ -1706,6 +1762,12 @@ def _safe_size(path: Path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+def _show_artifact(sl: Any, path: Path, publish_dir: Path | None) -> None:
+    """Show the published location and measure the file where it was built."""
+    display_path = publish_dir / path.name if publish_dir is not None else path
+    sl.artifact(str(display_path), _safe_size(path))
 
 
 def _show_io(sl: Any, config: WinMLBuildConfig) -> None:
@@ -1745,6 +1807,7 @@ def _run_optimize_stage(
     analyze_output_path: Path | None = None,
     allow_unsupported_nodes: bool = False,
     skip_optimize: bool = False,
+    publish_dir: Path | None = None,
 ) -> tuple[Path, float]:
     """Run the optimize stage inside a StageLive context.
 
@@ -1885,7 +1948,7 @@ def _run_optimize_stage(
             sl.detail(f"[dim]Autoconf {conv_str} after {analyze_iters} iteration(s)[/dim]")
 
         sl.set_done(opt_elapsed)
-        sl.artifact(str(optimized_path), _safe_size(optimized_path))
+        _show_artifact(sl, optimized_path, publish_dir)
         sl.blank()
 
     stage_timings.append(("Optimize", opt_elapsed))
@@ -1898,6 +1961,7 @@ def _run_quantize_stage(
     current_path: Path,
     quantized_path: Path,
     stage_timings: list[tuple[str, float | None]],
+    publish_dir: Path | None = None,
 ) -> Path:
     """Run the quantize stage (if quant is configured).
 
@@ -1999,7 +2063,7 @@ def _run_quantize_stage(
                 f"  [dim](weight/activation)[/dim]",
             )
 
-        sl.artifact(str(quantized_path), _safe_size(quantized_path))
+        _show_artifact(sl, quantized_path, publish_dir)
         sl.blank()
 
     stage_timings.append((stage_name, elapsed))
@@ -2012,6 +2076,7 @@ def _run_compile_stage(
     current_path: Path,
     compiled_path: Path,
     stage_timings: list[tuple[str, float | None]],
+    publish_dir: Path | None = None,
 ) -> Path:
     """Run the compile stage inside a StageLive context (if compile is configured).
 
@@ -2071,40 +2136,49 @@ def _run_compile_stage(
         except Exception:
             logger.debug("Could not load graph summary", exc_info=True)
 
-        sl.artifact(
-            str(compiled_path),
-            _safe_size(compiled_path),
-        )
+        _show_artifact(sl, compiled_path, publish_dir)
     stage_timings.append(("Compile", _compile_elapsed))
     return current_path
 
 
 def _run_convert_stage(
     *,
-    config: WinMLBuildConfig,
+    converter: CGCExporter,
     current_path: Path,
+    output_path: Path,
+    original_input: Path | None = None,
     stage_timings: list[tuple[str, float | None]],
+    publish_dir: Path | None = None,
+    reused: bool = False,
 ) -> Path:
     """Convert the final ONNX artifact to MLIR when configured."""
-    if config.convert is None:
-        return current_path
-
-    from ..export.cgc import CGCExporter
     from ..utils.console import StageLive
 
-    options = cli_utils.parse_options(
-        tuple(f"{key}={value}" for key, value in config.convert.options.items()),
-        CGCExporter.options_type,
-        param_hint="--cgc-options",
-    )
-    output_path = current_path.with_suffix(".mlir")
     with StageLive("convert", console) as sl:
         sl.set_status("Converting ONNX to MLIR...")
         started = time.monotonic()
-        CGCExporter(options).export_onnx(model=current_path, output_path=output_path)
+        if reused:
+            from ..build.common import _StagedRebuild
+
+            # Convert a private snapshot without holding the publication lock.
+            plan = _StagedRebuild(
+                output_path.parent,
+                protected={current_path.resolve()},
+                stale=set(converter.output_artifacts(output_path)),
+                skip=set(),
+                coordinate=True,
+                source=current_path,
+                verify_snapshot=True,
+                conversion_input=original_input,
+            )
+            with plan.stage() as stage:
+                snapshot = stage.parent / "input" / current_path.name
+                converter.export_onnx(model=snapshot, output_path=stage / output_path.name)
+        else:
+            converter.export_onnx(model=current_path, output_path=output_path)
         elapsed = time.monotonic() - started
         sl.set_done(elapsed)
-        sl.artifact(str(output_path), _safe_size(output_path))
+        _show_artifact(sl, output_path, publish_dir)
     stage_timings.append(("Convert", elapsed))
     return output_path
 
@@ -2125,6 +2199,7 @@ def _build_hf_pipeline(
     device: str | None,
     extra_kwargs: dict[str, Any],
     preloaded_hf_config: Any | None = None,
+    publish_dir: Path | None = None,
 ) -> list[tuple[str, float | None]] | None:
     """HF build pipeline with cascading StageLive per stage.
 
@@ -2136,9 +2211,9 @@ def _build_hf_pipeline(
     from ..onnx import copy_onnx_model
     from ..utils.console import StageLive
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
     model_label = model_id or "random-init"
 
     # ── Validate + setup ─────────────────────────────────────────
@@ -2166,12 +2241,6 @@ def _build_hf_pipeline(
         return None
 
     stage_timings: list[tuple[str, float | None]] = []
-
-    # Clean old artifacts on rebuild
-    if rebuild:
-        pattern = f"{cache_key}_*.onnx" if cache_key else "*.onnx"
-        for old in output_dir.glob(pattern):
-            old.unlink()
 
     current_path = export_path
 
@@ -2207,7 +2276,7 @@ def _build_hf_pipeline(
         if config.loader.task:
             sl.kv("Task:", f"[cyan]{config.loader.task}[/cyan]")
         _show_io(sl, config)
-        sl.artifact(str(export_path), _safe_size(export_path))
+        _show_artifact(sl, export_path, publish_dir)
         sl.blank()
 
     stage_timings.append(("Export", _export_elapsed))
@@ -2222,6 +2291,7 @@ def _build_hf_pipeline(
         max_iters=max_iters,
         stage_timings=stage_timings,
         show_io_first=False,
+        publish_dir=publish_dir,
         analyze_output_path=analyze_result_path,
         allow_unsupported_nodes=allow_unsupported_nodes,
         skip_optimize=skip_optimize or config.skip_optimize,
@@ -2244,6 +2314,7 @@ def _build_hf_pipeline(
         current_path=current_path,
         quantized_path=quantized_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Compile stage ────────────────────────────────────────────
@@ -2252,6 +2323,7 @@ def _build_hf_pipeline(
         current_path=current_path,
         compiled_path=compiled_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Finalize ─────────────────────────────────────────────────
@@ -2270,6 +2342,7 @@ def _build_onnx_pipeline(
     ep: EPNameOrAlias | None,
     device: str | None,
     extra_kwargs: dict[str, Any],
+    publish_dir: Path | None = None,
 ) -> list[tuple[str, float | None]] | None:
     """ONNX build pipeline with cascading StageLive per stage.
 
@@ -2279,9 +2352,9 @@ def _build_onnx_pipeline(
     from ..build.common import ensure_pre_quantized_stamped
     from ..onnx import copy_onnx_model, is_quantized_onnx
 
-    max_iters: int = extra_kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = extra_kwargs.pop("allow_unsupported_nodes", False)
-    skip_optimize: bool = extra_kwargs.pop("skip_optimize", False)
+    max_iters: int = extra_kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = extra_kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = extra_kwargs.get("skip_optimize", False)
 
     # ── Validate + setup ─────────────────────────────────────────
     if not onnx_path.exists():
@@ -2308,16 +2381,12 @@ def _build_onnx_pipeline(
 
     stage_timings: list[tuple[str, float | None]] = []
 
-    if rebuild:
-        for old in output_dir.glob("*.onnx"):
-            old.unlink()
-        for old in output_dir.glob("*.onnx.data"):
-            old.unlink()
-
-    # Copy input ONNX to output dir
-    current_path = output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
+    # Only first builds keep an input copy. Rebuilds read the source or its private snapshot.
+    current_path = onnx_path
+    if not rebuild and publish_dir is None:
+        current_path = output_dir / onnx_path.name
+        if current_path.resolve() != onnx_path.resolve():
+            copy_onnx_model(onnx_path, current_path)
 
     if not config.is_cgc:
         # Keep the CLI ONNX path aligned with the library build paths: if a user
@@ -2338,6 +2407,7 @@ def _build_onnx_pipeline(
         max_iters=max_iters,
         stage_timings=stage_timings,
         show_io_first=True,
+        publish_dir=publish_dir,
         analyze_output_path=analyze_result_path,
         allow_unsupported_nodes=allow_unsupported_nodes,
         skip_optimize=skip_optimize or config.skip_optimize,
@@ -2351,6 +2421,7 @@ def _build_onnx_pipeline(
         current_path=current_path,
         quantized_path=quantized_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Compile stage ────────────────────────────────────────────
@@ -2359,6 +2430,7 @@ def _build_onnx_pipeline(
         current_path=current_path,
         compiled_path=compiled_path,
         stage_timings=stage_timings,
+        publish_dir=publish_dir,
     )
 
     # ── Finalize ─────────────────────────────────────────────────

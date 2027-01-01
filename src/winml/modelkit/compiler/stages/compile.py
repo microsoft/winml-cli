@@ -166,6 +166,7 @@ class CompileStage(BaseStage):
         import onnxruntime as ort
 
         from ...session.session import _build_session_options
+        from ...utils.manifest import _artifact_lock
 
         compile_cfg = WinMLCompileConfig.from_dict(context.config)
         ep_config = compile_cfg.ep_config
@@ -205,7 +206,8 @@ class CompileStage(BaseStage):
 
         if context.use_inference_session:
             session_options.add_session_config_entry("ep.context_file_path", str(ctx_path))
-            session = ort.InferenceSession(str(model_path), sess_options=session_options)
+            with _artifact_lock(model_path.parent, graph=model_path):
+                session = ort.InferenceSession(str(model_path), sess_options=session_options)
             try:
                 context.session = session
                 context.log(f"Actual providers: {session.get_providers()}")
@@ -216,11 +218,12 @@ class CompileStage(BaseStage):
                 context.session = None
                 del session
         else:
-            ort.ModelCompiler(
-                session_options,
-                str(model_path),
-                embed_compiled_data_into_model=ep_config.embed_context,
-            ).compile_to_file(str(ctx_path))
+            with _artifact_lock(model_path.parent, graph=model_path):
+                ort.ModelCompiler(
+                    session_options,
+                    str(model_path),
+                    embed_compiled_data_into_model=ep_config.embed_context,
+                ).compile_to_file(str(ctx_path))
 
         if ctx_path.exists():
             context.output_path = ctx_path

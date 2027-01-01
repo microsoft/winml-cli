@@ -19,9 +19,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..onnx import copy_onnx_model
 from ..utils import MANIFEST_FILENAME, ManifestStage, WinMLManifest
-from .common import run_build_stages
+from .common import _build_workspace, _check_build_paths, run_build_stages
 from .hf import BuildResult
 
 
@@ -75,11 +74,8 @@ def build_onnx_model(
         ValueError: If onnx_path is not a file or config validation fails.
         RuntimeError: If a pipeline stage fails.
     """
-    hack_max_optim_iterations: int = kwargs.pop("hack_max_optim_iterations", 3)
-    allow_unsupported_nodes: bool = kwargs.pop("allow_unsupported_nodes", False)
-    onnx_kwargs = {
-        "use_external_data": kwargs.get("use_external_data", True),
-    }
+    skip_optimize: bool = kwargs.get("skip_optimize", False)
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
 
     onnx_path = Path(onnx_path)
     output_dir = Path(output_dir)
@@ -87,12 +83,7 @@ def build_onnx_model(
     # =========================================================================
     # [0] VALIDATE & SETUP
     # =========================================================================
-    if not onnx_path.exists():
-        raise FileNotFoundError(f"ONNX file not found: {onnx_path}")
-    if not onnx_path.is_file():
-        raise ValueError(f"ONNX path is not a file: {onnx_path}")
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"Output path exists but is not a directory: {output_dir}")
+    _check_build_paths(output_dir, onnx_path)
 
     try:
         config.validate()
@@ -100,7 +91,68 @@ def build_onnx_model(
         raise ValueError(f"Config validation failed before build: {e}") from e
 
     start_time = time.monotonic()
-    output_dir.mkdir(parents=True, exist_ok=True)
+
+    prefix = f"{cache_key}_" if cache_key else ""
+    final_path = output_dir / f"{prefix}model.onnx"
+    config_path = output_dir / f"{prefix}winml_build_config.json"
+    manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
+
+    with _build_workspace(
+        output_dir,
+        prefix=prefix,
+        stage_prefix=prefix,
+        config=config,
+        rebuild=rebuild,
+        source=onnx_path,
+        metadata=(config_path, manifest_path),
+        skip_optimize=skip_optimize or config.skip_optimize,
+        max_iterations=hack_max_optim_iterations,
+        expected_source_hash=kwargs.pop("_expected_source_hash", None),
+    ) as staging:
+        if staging == output_dir:
+            if not final_path.is_file():
+                raise FileNotFoundError(
+                    f"Cached model changed during reuse: {final_path}. Retry the build."
+                )
+            return BuildResult(
+                output_dir=output_dir,
+                final_onnx_path=final_path,
+                config_path=config_path,
+                reused=True,
+                elapsed=time.monotonic() - start_time,
+            )
+        result = _run_onnx_build(
+            staging.parent / "input" / onnx_path.name,
+            original_input=onnx_path,
+            config=config,
+            output_dir=staging,
+            ep=ep,
+            device=device,
+            cache_key=cache_key,
+            kwargs=kwargs,
+            start_time=start_time,
+        )
+    return result._published_to(output_dir)
+
+
+def _run_onnx_build(
+    onnx_path: Path,
+    *,
+    original_input: Path,
+    config: WinMLBuildConfig,
+    output_dir: Path,
+    ep: str | None,
+    device: str | None,
+    cache_key: str | None,
+    kwargs: dict[str, Any],
+    start_time: float,
+) -> BuildResult:
+    hack_max_optim_iterations: int = kwargs.get("hack_max_optim_iterations", 3)
+    allow_unsupported_nodes: bool = kwargs.get("allow_unsupported_nodes", False)
+    skip_optimize: bool = kwargs.get("skip_optimize", False)
+    onnx_kwargs = {
+        "use_external_data": kwargs.get("use_external_data", True),
+    }
 
     # Artifact naming — optionally prefixed when cache_key is set so that
     # multiple task/config variants can coexist in one directory.
@@ -113,46 +165,19 @@ def build_onnx_model(
     compiled_path = output_dir / _name("compiled.onnx")
     final_path = output_dir / _name("model.onnx")
     config_path = output_dir / _name("winml_build_config.json")
+    analyze_result_path = output_dir / _name("analyze_result.json")
     manifest_path = output_dir / _name(MANIFEST_FILENAME)
-
-    # Check for existing artifact (skip build if present and not rebuilding)
-    if final_path.exists() and not rebuild:
-        logger.info("Existing artifact found: %s", final_path)
-        return BuildResult(
-            output_dir=output_dir,
-            final_onnx_path=final_path,
-            config_path=config_path,
-            reused=True,
-            elapsed=time.monotonic() - start_time,
-        )
-
-    # Rebuild: clean old ONNX artifacts to prevent stale files
-    if rebuild:
-        pattern = f"{cache_key}_*.onnx" if cache_key else "*.onnx"
-        for old in output_dir.glob(pattern):
-            old.unlink()
-            logger.debug("Removed old artifact: %s", old.name)
-        data_pattern = f"{cache_key}_*.onnx.data" if cache_key else "*.onnx.data"
-        for old in output_dir.glob(data_pattern):
-            old.unlink()
-            logger.debug("Removed old external data sidecar: %s", old.name)
 
     stages_completed: list[str] = []
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Copy input ONNX to output dir as starting point
-    current_path = output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
-
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
     # Shared with build_hf_model via ``common.run_build_stages``.
     # =========================================================================
-    skip_optimize: bool = kwargs.pop("skip_optimize", False)
     stages = run_build_stages(
-        current_path=current_path,
+        current_path=onnx_path,
         optimized_path=optimized_path,
         quantized_path=quantized_path,
         compiled_path=compiled_path,
@@ -164,7 +189,7 @@ def build_onnx_model(
         hack_max_optim_iterations=hack_max_optim_iterations,
         skip_optimize=skip_optimize or config.skip_optimize,
         allow_unsupported_nodes=allow_unsupported_nodes,
-        analyze_result_path=output_dir / _name("analyze_result.json"),
+        analyze_result_path=analyze_result_path,
         onnx_kwargs=onnx_kwargs,
     )
     stages_completed.extend(stages.stages_completed)
@@ -207,7 +232,7 @@ def build_onnx_model(
 
     manifest = WinMLManifest(
         source="onnx",
-        input_onnx=str(onnx_path),
+        input_onnx=str(original_input),
         timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         elapsed_seconds=round(elapsed, 3),
         final_artifact=final_path.name,

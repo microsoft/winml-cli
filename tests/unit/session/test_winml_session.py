@@ -125,6 +125,36 @@ def _compiled_generation(session: WinMLSession, model_compiler: MagicMock) -> Pa
 class TestWinMLSessionInstantiation:
     """Test WinMLSession instantiation with EPDeviceTarget-based selection."""
 
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_ort_opens_model_under_artifact_lock(
+        self,
+        simple_matmul_onnx: Path,
+        cpu_ep_device: WinMLEPDevice,
+        monkeypatch: pytest.MonkeyPatch,
+        deferred: bool,
+    ) -> None:
+        _stub_registry(monkeypatch, cpu_ep_device)
+
+        def open_model(path, **kwargs):
+            lock.assert_called_once_with(Path(path).parent, graph=Path(path))
+            lock.return_value.__enter__.assert_called_once_with()
+            lock.return_value.__exit__.assert_not_called()
+            return MagicMock()
+
+        with (
+            patch("winml.modelkit.session.session._artifact_lock") as lock,
+            patch("winml.modelkit.session.session.ort.InferenceSession", side_effect=open_model),
+        ):
+            if deferred:
+                session = WinMLSession(simple_matmul_onnx, device="cpu")
+                lock.assert_not_called()
+                session.compile()
+            else:
+                session = WinMLSession(simple_matmul_onnx, ep_device=cpu_ep_device)
+            lock.return_value.__exit__.assert_called_once()
+            session.compile()
+            lock.assert_called_once()
+
     def test_session_init_with_npu_device(
         self, simple_matmul_onnx: Path, qnn_npu_ep_device: EPDeviceTarget, fake_ort_npu: MagicMock
     ):
@@ -202,6 +232,44 @@ class TestWinMLSessionInstantiation:
 
 class TestWinMLSessionCompilation:
     """Test WinMLSession compilation (EPContext creation)."""
+
+    def test_compile_locks_source_before_cache_lease_and_native_reads(
+        self, simple_matmul_onnx: Path, qnn_npu_ep_device: WinMLEPDevice
+    ) -> None:
+        from winml.modelkit.session.session import _EPContextCacheLease
+
+        session = WinMLSession(
+            onnx_path=simple_matmul_onnx,
+            ep_device=qnn_npu_ep_device,
+            ep_config=EPConfig(provider="qnn", enable_ep_context=True),
+        )
+        acquire = _EPContextCacheLease.acquire
+
+        def check_lock(*args, **kwargs):
+            lock.assert_called_once_with(simple_matmul_onnx.parent, graph=simple_matmul_onnx)
+            lock.return_value.__enter__.assert_called_once_with()
+            lock.return_value.__exit__.assert_not_called()
+
+        def take_lease(*args, **kwargs):
+            check_lock()
+            return acquire(*args, **kwargs)
+
+        compiler = MagicMock()
+        compiler.return_value.compile_to_file.side_effect = check_lock
+        with (
+            patch("winml.modelkit.session.session._artifact_lock") as lock,
+            patch("winml.modelkit.session.session.is_compiled_onnx", side_effect=check_lock),
+            patch.object(_EPContextCacheLease, "acquire", side_effect=take_lease),
+            patch("winml.modelkit.session.session._build_session_options"),
+            patch("winml.modelkit.session.session.ort.ModelCompiler", compiler),
+            patch("winml.modelkit.session.session.ort.InferenceSession") as runtime,
+        ):
+            # A compiler that writes no generation falls back to the source graph.
+            runtime.side_effect = lambda *args, **kwargs: check_lock() or MagicMock()
+            session.compile()
+            compiler.return_value.compile_to_file.assert_called_once()
+            assert session.running_model_path == simple_matmul_onnx
+            lock.return_value.__exit__.assert_called_once()
 
     @pytest.mark.skip(reason="Lazy init design is not implemented in source code.")
     def test_compile_creates_epcontext(
@@ -787,11 +855,11 @@ class TestWinMLSessionCompilation:
         marker_path = first_session._epcontext_cache_marker_path(ctx_path)
         assert marker_path.is_file()
 
-        def _fail_external_data(_model_path: Path) -> list[str]:
+        def _fail_external_data(_model_path: Path) -> tuple[set[str], set[str]]:
             raise PermissionError("cannot inspect external data")
 
         monkeypatch.setattr(
-            "winml.modelkit.onnx.external_data.get_external_data_files",
+            "winml.modelkit.onnx.external_data._rebuild_dependencies",
             _fail_external_data,
         )
         second_session = WinMLSession(

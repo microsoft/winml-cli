@@ -7,9 +7,9 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from .base import BaseQuantPass
@@ -146,21 +146,13 @@ class DynamicPass(BaseQuantPass):
         add_pre_process_metadata(input_model)
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        abs_model_output = str(Path(output_path).resolve())
-        if output_path.exists():
-            output_path.unlink()
-        stale_sidecar = output_path.parent / f"{output_path.name}.data"
-        if stale_sidecar.exists():
-            stale_sidecar.unlink()
-
-        # ORT writes external-data sidecars relative to the cwd, so run from the
-        # output directory (mirrors StaticPass) to keep the .data file adjacent.
-        original_cwd = Path.cwd()
-        try:
-            os.chdir(output_path.parent)
+        # ORT checks the output basename against the process CWD. A unique
+        # intermediate name avoids collisions without redirecting other readers.
+        with TemporaryDirectory(dir=output_path.parent) as work:
+            intermediate = Path(work).resolve() / f"{Path(work).name}.onnx"
             quantize_dynamic(
                 model_input=input_model,
-                model_output=abs_model_output,
+                model_output=str(intermediate),
                 weight_type=weight_type,
                 per_channel=self._config.per_channel,
                 reduce_range=self._config.reduce_range,
@@ -169,10 +161,7 @@ class DynamicPass(BaseQuantPass):
                 use_external_data_format=use_external_data,
                 extra_options=extra_options,
             )
-        finally:
-            os.chdir(original_cwd)
-
-        quantized_model = load_onnx(output_path, validate=False)
+            quantized_model = load_onnx(intermediate, validate=False)
 
         logger.info("Running shape inference on quantized model...")
         quantized_model = infer_shapes(quantized_model)

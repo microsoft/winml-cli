@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...utils.manifest import _artifact_lock
 from ...utils.python_env import ensure_venv
 from .. import EPDeviceTarget, WinMLEPDevice, WinMLEPRegistry, resolve_device
 from ..session import SessionState, WinMLSession
@@ -112,21 +113,16 @@ class WinMLQairtSession(WinMLSession):
         )
         logger.info("Virtual environment ready: %s", venv_python)
 
-        # Step 2: Compile to QNN binary
-        self._compile_to_qnn_bin(venv_python)
-        logger.info("QNN bin compiled: %s", self._bin_path)
-
-        # Step 3: Generate cache_info.json
-        self._create_context_bin_info()
-        logger.info("Cache info ready: %s", self._bin_info_path)
-
-        # Step 4: Wrap binary into ONNX with EPContext
-        self._wrap_bin_to_onnx()
-        logger.info("EPContext ONNX created: %s", self._ctx_path)
-
-        # Step 5: Create ORT InferenceSession from EPContext model
-        self._create_inference_session()
-        logger.info("Session created from EPContext model")
+        # The subprocess and the wrapper must see the same graph and weights.
+        with _artifact_lock(self._onnx_path.parent, graph=self._onnx_path):
+            self._compile_to_qnn_bin(venv_python)
+            logger.info("QNN bin compiled: %s", self._bin_path)
+            self._create_context_bin_info()
+            logger.info("Cache info ready: %s", self._bin_info_path)
+            self._wrap_bin_to_onnx()
+            logger.info("EPContext ONNX created: %s", self._ctx_path)
+            self._create_inference_session()
+            logger.info("Session created from EPContext model")
 
     def _resolve_sdk_path(self) -> Path:
         """Resolve QAIRT SDK path from environment variables."""

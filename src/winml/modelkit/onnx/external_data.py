@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import onnx
+from google.protobuf.message import Message
 from onnx import external_data_helper
 
 from .persistence import (
@@ -155,6 +156,42 @@ def has_external_data(model_path: str | Path) -> bool:
     return len(get_external_data_files(model_path)) > 0
 
 
+def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
+    """Collect weight and context files without changing tensor-copy semantics."""
+    weights: set[str] = set()
+    contexts: set[str] = set()
+    # Read only the graph so linked directories never nest two publication locks.
+    model = onnx.load(path, load_external_data=False)
+    # ONNX's copy traversal omits sparse components and function defaults.
+    # Keep references alive while comparing the protobuf wrappers by identity.
+    copied = {
+        id(t): t
+        for t in external_data_helper._get_all_tensors(model)
+        if external_data_helper.uses_external_data(t)
+    }
+    pending: list[Message] = [model]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, onnx.TensorProto):
+            if external_data_helper.uses_external_data(item):
+                name = external_data_helper.ExternalDataInfo(item).location
+                weights.add(name)
+                if id(item) not in copied:
+                    contexts.add(name)
+            continue
+        if isinstance(item, onnx.NodeProto):
+            attrs = {attr.name: attr for attr in item.attribute}
+            ref = attrs.get("ep_cache_context")
+            mode = attrs.get("embed_mode")
+            if ref is not None and ref.s and mode is not None and mode.i == 0:
+                contexts.add(ref.s.decode("utf-8"))
+        # Include sparse values and indices, subgraphs, attributes and local functions.
+        for descriptor, value in item.ListFields():
+            if descriptor.message_type is not None:
+                pending.extend((value,) if isinstance(value, Message) else value)
+    return weights, contexts
+
+
 def _update_hash_from_path_metadata(hash_obj: Any, path: Path) -> None:
     """Update *hash_obj* with a file's resolved path, size, and mtime."""
     path = path.resolve()
@@ -181,29 +218,32 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
 
     Args:
         model_path: ONNX graph whose source metadata participates in the hash.
-        strict: Raise when external-data references cannot be inspected or a
-            referenced sidecar is unavailable. Cache identities should use
-            strict mode so uncertainty forces a rebuild instead of a false hit.
+        strict: Hash the full graph, all external tensors and provider context
+            binaries. Raise if any reference cannot be inspected or read.
     """
-    model_path = Path(model_path).resolve()
+    # The hash helpers resolve each file individually. ONNX looks for weights
+    # beside the supplied graph link, even when its target lives elsewhere.
+    model_path = Path(model_path)
     hash_obj = hashlib.sha256()
     if strict:
         _update_hash_from_path_content(hash_obj, model_path)
+        weights, contexts = _rebuild_dependencies(model_path)
+        external_files = sorted(weights | contexts)
     else:
         _update_hash_from_path_metadata(hash_obj, model_path)
+        try:
+            external_files = get_external_data_files(model_path)
+        except Exception:
+            logger.debug("Could not inspect ONNX external data for hashing: %s", model_path)
+            external_files = []
 
-    try:
-        external_files = get_external_data_files(model_path)
-    except Exception:
-        if strict:
-            raise
-        logger.debug("Could not inspect ONNX external data for hashing: %s", model_path)
-        external_files = []
-
+    # Match the lexical parent used by ONNX and the private build snapshot.
+    # The graph file itself is still opened through the supplied path.
+    weight_dir = Path(os.path.abspath(model_path)).parent  # noqa: PTH100
     for location in external_files:
         data_path = Path(location)
         if not data_path.is_absolute():
-            data_path = model_path.parent / data_path
+            data_path = weight_dir / data_path
         hash_obj.update(b"\0external-data\0")
         hash_obj.update(location.replace("\\", "/").encode("utf-8"))
         hash_obj.update(b"\0")

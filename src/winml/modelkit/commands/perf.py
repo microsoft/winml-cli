@@ -50,7 +50,7 @@ from ..utils.logging import (
     suppress_third_party_progress,
 )
 from ..utils.model_input import ModelInputKind, classify_model_input
-from ..utils.native_stderr import suppress_native_warnings
+from ..utils.native_stderr import _request_session_warning_filter, suppress_native_warnings
 from ._ep_arg import EpAtSourceParamType
 from ._pre_bench import print_pre_bench_block
 
@@ -125,14 +125,23 @@ def _detail_fallback_guidance(reason: TraceFallbackReason | None) -> str:
     return guidance.get(reason, "QHAS post-processing was unavailable")
 
 
+def _session_warnings(session: Any) -> contextlib.AbstractContextManager[None]:
+    # Artifact-backed sessions acquire their own locks before redirecting native
+    # output. Other backends do not participate in the artifact protocol.
+    if isinstance(getattr(session, "running_model_path", None), Path):
+        return _request_session_warning_filter()
+    return suppress_native_warnings(enabled=True)
+
+
 class _NativeWarningFilteredPerfContext:
     """Filter native warnings from session.perf enter/exit without wrapping the loop."""
 
-    def __init__(self, perf_context: Any) -> None:
+    def __init__(self, session: Any, perf_context: Any) -> None:
+        self._session = session
         self._perf_context = perf_context
 
     def __enter__(self) -> Any:
-        with suppress_native_warnings(enabled=True):
+        with _session_warnings(self._session):
             return self._perf_context.__enter__()
 
     def __exit__(
@@ -141,12 +150,12 @@ class _NativeWarningFilteredPerfContext:
         exc: BaseException | None,
         traceback: Any,
     ) -> Any:
-        with suppress_native_warnings(enabled=True):
+        with _session_warnings(self._session):
             return self._perf_context.__exit__(exc_type, exc, traceback)
 
 
 def _native_warning_filtered_perf(session: Any, **kwargs: Any) -> _NativeWarningFilteredPerfContext:
-    return _NativeWarningFilteredPerfContext(session.perf(**kwargs))
+    return _NativeWarningFilteredPerfContext(session, session.perf(**kwargs))
 
 
 # =============================================================================
@@ -1174,7 +1183,7 @@ class PerfBenchmark:
 
         session = getattr(model, "_session", None)
         if session is not None:
-            with suppress_native_warnings(enabled=True):
+            with _session_warnings(session):
                 session.reset()
 
     @property
@@ -1346,7 +1355,7 @@ class PerfBenchmark:
         assert self._model is not None
 
         # Compile session early so model.device is resolved for display.
-        with suppress_native_warnings(enabled=True):
+        with _session_warnings(self._single._session):
             self._single._session.compile()
 
         if self._memory_tracker is not None:
@@ -1559,7 +1568,7 @@ class PerfBenchmark:
                     common_kwargs["session_options"] = lambda: _ort_options_for_dimensions(
                         dimensions
                     )
-            with suppress_native_warnings(enabled=True):
+            with _request_session_warning_filter():
                 self._model = WinMLAutoModel.from_onnx(
                     onnx_path=model_path,
                     skip_build=self.config.skip_build,
@@ -1573,7 +1582,7 @@ class PerfBenchmark:
                 runtime_session = cast(WinMLRuntimeSession, self._single._session)  # noqa: TC006
                 runtime_session.set_input_shapes(runtime_shapes)
         elif is_mlir:
-            with suppress_native_warnings(enabled=True):
+            with _request_session_warning_filter():
                 self._model = WinMLAutoModel.from_mlir(
                     mlir_path=model_path,
                     ep_device=self._ep_device,
@@ -1582,7 +1591,7 @@ class PerfBenchmark:
                     backend="cgc",
                 )
         else:
-            with suppress_native_warnings(enabled=True):
+            with _request_session_warning_filter():
                 self._model = WinMLAutoModel.from_pretrained(
                     model_id,
                     **common_kwargs,
@@ -2128,7 +2137,7 @@ def _perf_modules(
                 inputs = generate_random_inputs(io_cfg, batch_size=batch_size)
 
                 # Compile session early so session.device is resolved for display
-                with suppress_native_warnings(enabled=True):
+                with _session_warnings(session):
                     session.compile()
 
                 total_iters = warmup + iterations

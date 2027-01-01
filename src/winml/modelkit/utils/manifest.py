@@ -20,15 +20,123 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 
 logger = logging.getLogger(__name__)
+
+
+_active_lock = threading.local()
+_PUBLICATION_MARKER = ".winml-publication-in-progress"
+
+
+def _check_publication(directory: Path, graph: Path | None = None) -> None:
+    """A killed writer releases its lock but can leave a partial bundle."""
+    roots = {directory.absolute(), directory.resolve()}
+    if graph is not None:
+        # A graph symlink can cross publication roots. ONNX opens external
+        # data beside the lexical graph path, even when the graph is a link.
+        roots.add(graph.resolve().parent)
+        roots.add(Path(os.path.abspath(graph)).parent)  # noqa: PTH100
+    for root in roots:
+        for parent in (root, *root.parents):
+            marker = parent / _PUBLICATION_MARKER
+            try:
+                marker.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            raise RuntimeError(
+                f"Unfinished model publication in {parent}. Inspect {marker} and restore "
+                "the bundle before retrying. See docs/reference/output-layout.md."
+            )
+
+
+def _selected_graph(path: Path) -> os.stat_result | None:
+    """Remember the graph selected by a factory before a deferred native open."""
+    if getattr(_active_lock, "publishing", None) is False and path.is_file():
+        return path.stat()
+    return None
+
+
+def _check_selected_graph(path: Path, selected: os.stat_result | None) -> None:
+    if selected is None:
+        return
+    live = path.stat()
+    if (
+        not os.path.samestat(selected, live)
+        or selected.st_size != live.st_size
+        or selected.st_mtime_ns != live.st_mtime_ns
+    ):
+        raise RuntimeError(f"Selected model changed before loading: {path}. Reload the model.")
+
+
+def _artifact_lock_path() -> Path:
+    """Use persistent coordination state separate from user-controlled output names."""
+    override = os.environ.get("WINML_ARTIFACT_LOCK_DIR")
+    if override:
+        root = Path(override)
+        if not root.is_absolute():
+            raise ValueError("WINML_ARTIFACT_LOCK_DIR must be an absolute directory")
+        return root / "publication.sqlite3"
+    return Path.home() / ".cache" / "winml" / "artifact-locks" / "publication.sqlite3"
+
+
+@contextmanager
+def _artifact_lock(
+    directory: Path, *, publish: bool = False, graph: Path | None = None
+) -> Iterator[None]:
+    """Allow parallel loads, but exclude publication across nested or aliased paths."""
+    from filelock import ReadWriteLock, Timeout
+
+    # A load can open a session, and a cached conversion can read its own model.
+    # Never promote a reader in place as it could deadlock another reader.
+    held = getattr(_active_lock, "publishing", None)
+    if held is not None:
+        if publish and not held:
+            raise RuntimeError("Cannot publish while loading model artifacts")
+        if not held:
+            _check_publication(directory, graph)
+        yield
+        return
+
+    # The same graph may be opened via a symlink, or use weights in another
+    # output tree. One reader/writer lock avoids lock ordering across paths.
+    import sqlite3
+
+    with ExitStack() as stack:
+        try:
+            path = _artifact_lock_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = ReadWriteLock(path, is_singleton=False)
+            stack.callback(lock.close)
+            acquire = lock.acquire_write if publish else lock.acquire_read
+            try:
+                hold = acquire(timeout=0)
+            except Timeout:
+                logger.warning("Waiting for model artifact access in %s", directory)
+                hold = acquire()
+            stack.enter_context(hold)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            raise RuntimeError(
+                f"Cannot acquire model lock: {exc}. Set WINML_ARTIFACT_LOCK_DIR to the same "
+                "writable local directory for all readers and builders."
+            ) from exc
+        _check_publication(directory, graph)
+        _active_lock.publishing = publish
+        try:
+            yield
+        finally:
+            del _active_lock.publishing
+
 
 MANIFEST_FILENAME = "build_manifest.json"
 """Bare manifest filename (no cache-key prefix)."""

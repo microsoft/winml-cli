@@ -238,66 +238,75 @@ class WinMLAutoModel:
             )
 
         onnx_path = Path(onnx_path)
-        if not onnx_path.is_file():
-            raise FileNotFoundError(
-                f"ONNX model not found: {onnx_path}. Provide a valid path to an existing ONNX file."
-            )
-        logger.info("Loading WinML model from ONNX: %s", onnx_path)
+        from ..onnx import get_onnx_model_hash
+        from ..utils.manifest import _artifact_lock
 
-        # Always generate config with device/precision resolution.
-        # If user provides config, treat it as an override (merged on top).
-        from ..config import generate_onnx_build_config
+        # Resolve configuration and source identity against one generation. A direct
+        # load also constructs its session before a publisher can replace the input.
+        with _artifact_lock(onnx_path.parent, graph=onnx_path):
+            if not onnx_path.is_file():
+                raise FileNotFoundError(
+                    f"ONNX model not found: {onnx_path}. "
+                    "Provide a valid path to an existing ONNX file."
+                )
+            logger.info("Loading WinML model from ONNX: %s", onnx_path)
 
-        skip_build = skip_build or _uses_cgc_online(runtime, backend, ep_device)
-        config = generate_onnx_build_config(
-            onnx_path,
-            task=task,
-            device=ep_device.device.device_type.lower(),
-            precision=precision,
-            ep=_resolved_ep_short_name(ep_device),
-            override=config,
-            no_compile=no_compile,
-            backend=backend,
-        )
+            # Always generate config with device/precision resolution.
+            # If user provides config, treat it as an override (merged on top).
+            from ..config import generate_onnx_build_config
 
-        if compile_provider_options and not skip_build:
-            if config.compile is None:
-                raise ValueError("compile_provider_options requires compilation to be enabled.")
-            config.compile.ep_config.provider_options = {
-                **config.compile.ep_config.provider_options,
-                **compile_provider_options,
-            }
-
-        # Resolve task from explicit arg or generated config
-        resolved_task = task or (config.loader.task if config.loader else None)
-
-        # Skip build for compiled models or explicit skip.
-        # Check is_compiled_onnx directly — don't rely on config shape alone
-        # because auto+auto also produces quant=None, compile=None for raw models.
-        from ..onnx import is_compiled_onnx
-
-        if skip_build or is_compiled_onnx(onnx_path):
-            logger.info("Skipping build (compiled model or explicit skip). Using original ONNX.")
-            # TODO: run analyze_onnx for validation/lint
-            winml_class = get_winml_class(None, resolved_task)
-            return winml_class(
-                onnx_path=onnx_path,
-                config=None,
-                ep_device=ep_device,
-                provider_options=provider_options,
-                session_options=session_options,
-                ep_config=ep_config,
-                runtime=runtime,
+            skip_build = skip_build or _uses_cgc_online(runtime, backend, ep_device)
+            config = generate_onnx_build_config(
+                onnx_path,
+                task=task,
+                device=ep_device.device.device_type.lower(),
+                precision=precision,
+                ep=_resolved_ep_short_name(ep_device),
+                override=config,
+                no_compile=no_compile,
                 backend=backend,
             )
 
+            if compile_provider_options and not skip_build:
+                if config.compile is None:
+                    raise ValueError("compile_provider_options requires compilation to be enabled.")
+                config.compile.ep_config.provider_options = {
+                    **config.compile.ep_config.provider_options,
+                    **compile_provider_options,
+                }
+
+            # Resolve task from explicit arg or generated config
+            resolved_task = task or (config.loader.task if config.loader else None)
+
+            # Skip build for compiled models or explicit skip.
+            # Check is_compiled_onnx directly — don't rely on config shape alone
+            # because auto+auto also produces quant=None, compile=None for raw models.
+            from ..onnx import is_compiled_onnx
+
+            if skip_build or is_compiled_onnx(onnx_path):
+                logger.info(
+                    "Skipping build (compiled model or explicit skip). Using original ONNX."
+                )
+                # TODO: run analyze_onnx for validation/lint
+                winml_class = get_winml_class(None, resolved_task)
+                return winml_class(
+                    onnx_path=onnx_path,
+                    config=None,
+                    ep_device=ep_device,
+                    provider_options=provider_options,
+                    session_options=session_options,
+                    ep_config=ep_config,
+                    runtime=runtime,
+                    backend=backend,
+                )
+
+            source_hash = get_onnx_model_hash(onnx_path, strict=True)
+
         # Resolve output directory
         if use_cache:
-            from ..onnx import get_onnx_model_hash
-
             cache_dir_path = get_cache_dir(override=cache_dir)
             output_dir = get_model_dir(
-                f"onnx-{get_onnx_model_hash(onnx_path)}",
+                f"onnx-{source_hash}",
                 cache_dir=cache_dir_path,
             )
         else:
@@ -330,6 +339,7 @@ class WinMLAutoModel:
             ep=_resolved_ep_short_name(ep_device),
             device=ep_device.device.device_type.lower(),
             cache_key=cache_key,
+            _expected_source_hash=source_hash,
             **kwargs,
         )
 
@@ -337,16 +347,18 @@ class WinMLAutoModel:
         winml_class = get_winml_class(None, resolved_task)
         logger.info("Creating inference wrapper: %s", winml_class.__name__)
 
-        return winml_class(
-            onnx_path=result.final_onnx_path,
-            config=None,  # No HF PretrainedConfig for bare ONNX builds
-            ep_device=ep_device,
-            provider_options=provider_options,
-            session_options=session_options,
-            ep_config=ep_config,
-            runtime=runtime,
-            backend=backend,
-        )
+        final = Path(result.final_onnx_path)
+        with _artifact_lock(final.parent, graph=final):
+            return winml_class(
+                onnx_path=result.final_onnx_path,
+                config=None,  # No HF PretrainedConfig for bare ONNX builds
+                ep_device=ep_device,
+                provider_options=provider_options,
+                session_options=session_options,
+                ep_config=ep_config,
+                runtime=runtime,
+                backend=backend,
+            )
 
     @classmethod
     def from_mlir(
@@ -450,11 +462,21 @@ class WinMLAutoModel:
             ValueError: If task cannot be detected or is not supported, or if
                 an ONNX file is given without a config containing loader.task.
         """
-        from ..utils.model_input import resolve_model_input
+        from ..utils.manifest import _artifact_lock
+        from ..utils.model_input import ModelInputKind, classify_model_input, resolve_model_input
 
         if ep_config is not None and runtime != "winml-ort":
             raise ValueError("ep_config requires runtime='winml-ort'.")
-        model_input = resolve_model_input(str(model_id_or_path))
+        raw = str(model_id_or_path)
+        path = Path(raw).expanduser()
+        model_input = None
+        # Local ONNX files can briefly disappear during publication. Protect the
+        # routing decision, then release the lock before downloading or building.
+        if path.suffix.lower() == ".onnx" and path.parent.is_dir():
+            with _artifact_lock(path.parent, graph=path):
+                model_input = classify_model_input(raw)
+        if model_input is None or model_input.kind is ModelInputKind.HUB_ONNX:
+            model_input = resolve_model_input(raw)
         model_id = model_input.local_path or model_input.raw
         backend = resolve_runtime_api_backend(runtime, model_id, backend)
         logger.info("Loading WinML model from: %s", model_id)
@@ -475,12 +497,11 @@ class WinMLAutoModel:
         # =====================================================================
         # ONNX FAST PATH -- skip HF loading and export when given an .onnx file
         # =====================================================================
-        onnx_file = Path(model_id)
-        if onnx_file.suffix.lower() == ".onnx" and onnx_file.exists():
+        if model_input.kind in (ModelInputKind.ONNX_FILE, ModelInputKind.HUB_ONNX):
             if config is not None and not isinstance(config, WinMLBuildConfig):
                 raise TypeError("ONNX builds require config to be a WinMLBuildConfig.")
             return cls.from_onnx(
-                onnx_path=onnx_file,
+                onnx_path=Path(model_id),
                 ep_device=ep_device,
                 task=task,
                 config=config,

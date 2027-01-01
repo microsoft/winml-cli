@@ -31,12 +31,13 @@ import logging
 import tempfile
 import time
 from collections import deque
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest
+from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest, _artifact_lock
 from .tasks import BINARY_TYPES, TASK_REGISTRY, InputField, PipelineMapping
 from .types import Prediction, PredictionResult
 
@@ -130,6 +131,24 @@ def _sanitize_numpy(obj: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_model_path(model_path: str | Path) -> tuple[str, bool]:
+    """Resolve the input and identify raw ONNX files outside a publication swap."""
+    from ..utils.model_input import ModelInputKind, classify_model_input, resolve_model_input
+
+    value = str(model_path)
+    path = Path(value).expanduser()
+    if path.suffix == ".onnx" and path.parent.is_dir():
+        # A missing graph during replacement can look like a Hub reference.
+        with _artifact_lock(path.parent, graph=path):
+            source = classify_model_input(value)
+            if source.kind is not ModelInputKind.HUB_ONNX:
+                return source.local_path or value, path.is_file()
+
+    # Download Hub-hosted ONNX files without holding a directory lock.
+    source = resolve_model_input(value)
+    return source.local_path or value, source.kind is ModelInputKind.HUB_ONNX
+
+
 def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[Path, dict | None]:
     """Locate model.onnx and build_manifest.json inside a build/cache directory.
 
@@ -171,7 +190,16 @@ def _find_build_artifacts(build_dir: Path, *, task: str | None = None) -> tuple[
                 continue
             if not isinstance(manifest, dict):
                 continue
-        if task is None or manifest is None:
+        # A standalone build can have an ownership-only manifest without a task.
+        if (
+            task is None
+            or manifest is None
+            or (
+                onnx_path == plain_onnx
+                and not manifest.get("task")
+                and not manifest.get("cache_key")
+            )
+        ):
             candidates.append((onnx_path, manifest))
         elif manifest.get("task") == task:
             return onnx_path, manifest
@@ -347,11 +375,7 @@ class InferenceEngine:
                 no effect on raw .onnx files or pre-built build directories
                 (no build/analyze step runs in those paths).
         """
-        # Hub-hosted ONNX (e.g. ``onnx-community/sam3-tracker-ONNX/onnx/...``)
-        # is downloaded once and treated as a local .onnx path thereafter.
-        from ..utils.model_input import resolve_model_input
-
-        model_path = resolve_model_input(str(model_path)).local_path or str(model_path)
+        model_path, is_onnx = _resolve_model_path(model_path)
 
         self._model_path = str(model_path)
         self._ep = ep
@@ -385,7 +409,7 @@ class InferenceEngine:
                     )
                 else:
                     raise
-        elif path.suffix == ".onnx" and path.exists():
+        elif is_onnx:
             self._load_from_onnx(path, task=task, device=device, ep=ep, skip_build=skip_build)
         else:
             self._load_from_hf(
@@ -428,11 +452,7 @@ class InferenceEngine:
         Falls back to ``load()`` only when the task cannot be determined
         without a full model load.
         """
-        # Hub-hosted ONNX (e.g. ``onnx-community/sam3-tracker-ONNX/onnx/...``)
-        # is downloaded once and treated as a local .onnx path thereafter.
-        from ..utils.model_input import resolve_model_input
-
-        model_path = resolve_model_input(str(model_path)).local_path or str(model_path)
+        model_path, is_onnx = _resolve_model_path(model_path)
 
         self._model_path = str(model_path)
         self._device = device
@@ -443,7 +463,8 @@ class InferenceEngine:
         if path.is_dir():
             # Build dir: read manifest for task + model_id (no ORT session)
             try:
-                _, manifest = _find_build_artifacts(path, task=task)
+                with _artifact_lock(path):
+                    _, manifest = _find_build_artifacts(path, task=task)
             except FileNotFoundError:
                 manifest = None
             if manifest is not None:
@@ -451,7 +472,7 @@ class InferenceEngine:
                 self._task = task or manifest.get("task")
             else:
                 self._task = task
-        elif path.suffix == ".onnx" and path.exists():
+        elif is_onnx:
             self._model_id = str(model_path)
             self._task = task
         else:
@@ -1005,20 +1026,19 @@ class InferenceEngine:
         device: str,
         ep: str | None,
     ) -> None:
-        onnx_path, manifest = _find_build_artifacts(build_dir, task=task)
-
-        model_id: str | None = None
-        if manifest is not None:
-            model_id = manifest.get("model_id")
-            task = task or manifest.get("task")
-
-        self._model_id = model_id
-
         from ..models.winml import get_winml_class
 
         ep_device = _resolve_ep_device(device=device, ep=ep)
-        winml_class = get_winml_class(None, task or "")
-        self._model = winml_class(onnx_path=onnx_path, config=None, ep_device=ep_device)
+        # Keep discovery and the runtime open in the same build generation.
+        with _artifact_lock(build_dir):
+            onnx_path, manifest = _find_build_artifacts(build_dir, task=task)
+            model_id = manifest.get("model_id") if manifest is not None else None
+            if manifest is not None:
+                task = task or manifest.get("task")
+            winml_class = get_winml_class(None, task or "")
+            self._model = winml_class(onnx_path=onnx_path, config=None, ep_device=ep_device)
+
+        self._model_id = model_id
         self._task = task or getattr(self._model, "task", None)
 
         if model_id:
@@ -1029,9 +1049,10 @@ class InferenceEngine:
     @staticmethod
     def _resolve_model_id_from_dir(build_dir: Path) -> str | None:
         """Extract model_id from any manifest in the directory (task-agnostic)."""
-        for m in WinMLManifest.find(build_dir):
-            if m.model_id:
-                return m.model_id
+        with _artifact_lock(build_dir):
+            for m in WinMLManifest.find(build_dir):
+                if m.model_id:
+                    return m.model_id
         return None
 
     def _load_from_onnx(
@@ -1048,9 +1069,12 @@ class InferenceEngine:
         self._task = task
         self._model_id = None
         ep_device = _resolve_ep_device(device=device, ep=ep)
-        self._model = WinMLAutoModel.from_onnx(
-            onnx_path, task=task, ep_device=ep_device, skip_build=skip_build
-        )
+        # A rebuild manages its own output lock. Only a direct load needs the
+        # source directory protected through configuration and model creation.
+        with _artifact_lock(onnx_path.parent, graph=onnx_path) if skip_build else nullcontext():
+            self._model = WinMLAutoModel.from_onnx(
+                onnx_path, task=task, ep_device=ep_device, skip_build=skip_build
+            )
         logger.info("Loaded from ONNX: %s task=%s skip_build=%s", onnx_path, task, skip_build)
 
     def _load_from_hf(

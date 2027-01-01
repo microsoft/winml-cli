@@ -382,12 +382,18 @@ class TestCompileStageProcess:
             },
         )
 
+        def create_session(*args, **kwargs):
+            from winml.modelkit.utils.manifest import _active_lock
+
+            assert _active_lock.publishing is False
+            return session
+
         with (
             patch(
                 "winml.modelkit.session.session._build_session_options",
                 return_value=session_options,
             ),
-            patch("onnxruntime.InferenceSession", return_value=session) as inference_session,
+            patch("onnxruntime.InferenceSession", side_effect=create_session) as inference_session,
         ):
             CompileStage().process(context)
 
