@@ -30,7 +30,14 @@ from dataclasses import dataclass
 import onnx
 import pytest
 
-from winml.modelkit.optim.pipes import GRAPH_CAPABILITIES, ORTGraphPipe, ORTGraphPipeConfig
+from winml.modelkit.optim.pipes import (
+    GRAPH_CAPABILITIES,
+    OptimizationError,
+    ORTFusionPipe,
+    ORTFusionPipeConfig,
+    ORTGraphPipe,
+    ORTGraphPipeConfig,
+)
 
 from ..conftest import verify_capability_effect
 
@@ -406,6 +413,55 @@ class TestORTGraphPipeProcess:
 # =============================================================================
 # BASIC PROCESS TESTS (from original file)
 # =============================================================================
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "failure"])
+@pytest.mark.parametrize(
+    ("pipe", "config", "optimizer"),
+    [
+        pytest.param(
+            ORTGraphPipe(), ORTGraphPipeConfig(), "onnxruntime.InferenceSession", id="graph"
+        ),
+        pytest.param(
+            ORTFusionPipe(),
+            ORTFusionPipeConfig(enable_layer_norm=True),
+            "onnxruntime.transformers.optimizer.optimize_model",
+            id="fusion",
+        ),
+    ],
+)
+def test_process_with_loaded_external_weights(
+    pipe, config, optimizer, fail, model_with_normal_constants, tmp_path, monkeypatch
+) -> None:
+    """Temporary saves must leave the caller's loaded weights and original markers intact."""
+    from unittest.mock import patch
+
+    model = model_with_normal_constants
+    model.ir_version = 8
+    tensor = model.graph.initializer[0]
+    expected = tensor.raw_data
+    onnx.external_data_helper.set_external_data(tensor, location="source.data")
+    onnx.external_data_helper.save_external_data(tensor, str(tmp_path))
+    original = model.SerializeToString()
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(work))
+
+    if fail:
+        with (
+            patch(optimizer, side_effect=RuntimeError("optimizer failed")),
+            pytest.raises(OptimizationError, match="optimizer failed"),
+        ):
+            pipe.process(model, config)
+    else:
+        result = pipe.process(model, config)
+        assert result.graph.initializer[0].raw_data == expected
+
+    assert model.SerializeToString() == original
+    # Capability probes can pass this same model without making a second copy.
+    assert not pipe.requires_analysis_clone()
+    assert (tmp_path / "source.data").read_bytes() == expected
+    assert not list(work.iterdir())
 
 
 class TestORTGraphPipeBasic:

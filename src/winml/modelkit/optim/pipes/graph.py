@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -537,19 +538,11 @@ class ORTGraphPipe(BasePipe[ORTGraphPipeConfig]):
         if not self.should_process(config):
             return model
 
-        # Create a temporary input file for optimization.
-        input_file = None
-
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".onnx", delete=False) as f:
-                input_file = Path(f.name)
-                save_onnx(model, input_file)
+        with tempfile.TemporaryDirectory(prefix="winmlcli_ort_graph_") as temp_dir:
+            input_file = Path(temp_dir) / "input.onnx"
+            # External serialization can replace raw weights with temporary sidecar references.
+            save_onnx(deepcopy(model), input_file)
             return self._process_path(input_file, model, config)
-        finally:
-            if input_file is not None:
-                input_file.unlink(missing_ok=True)
-                data_sidecar = input_file.parent / f"{input_file.name}.data"
-                data_sidecar.unlink(missing_ok=True)
 
     def prepare_analysis_model(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Save the unchanged ORT input once for all capability probes."""
@@ -557,10 +550,8 @@ class ORTGraphPipe(BasePipe[ORTGraphPipeConfig]):
         self._analysis_temp_dir = tempfile.TemporaryDirectory(prefix="winmlcli_ort_analysis_")
         self._analysis_input_file = Path(self._analysis_temp_dir.name) / "input.onnx"
 
-        model_copy = model.__class__()
-        model_copy.CopyFrom(model)
         try:
-            save_onnx(model_copy, self._analysis_input_file)
+            save_onnx(deepcopy(model), self._analysis_input_file)
         except Exception:
             self.finish_analysis()
             raise

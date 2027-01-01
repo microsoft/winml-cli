@@ -16,13 +16,16 @@ import onnx
 import pytest
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 
-from winml.modelkit.onnx import ONNXSaveError
-from winml.modelkit.onnx.external_data import (
+from winml.modelkit.onnx import (
+    ONNXSaveError,
+    cleanup_onnx,
     copy_onnx_model,
     get_external_data_files,
     get_onnx_model_hash,
-    has_external_data,
+    load_onnx,
+    save_onnx,
 )
+from winml.modelkit.onnx.external_data import has_external_data
 
 
 if TYPE_CHECKING:
@@ -155,6 +158,49 @@ class TestCopyOnnxModel:
         for path, content in originals.items():
             assert path.read_bytes() == content
 
+    @pytest.mark.parametrize("external", [False, True])
+    def test_copy_rejects_linked_graph_and_keeps_source_permissions(self, tmp_path, external):
+        import stat
+        import subprocess
+        from pathlib import Path
+
+        def permissions(path, *options):
+            if os.name == "nt":
+                tool = Path(os.environ["SYSTEMROOT"]) / "System32" / "icacls.exe"
+                acl = subprocess.check_output([tool, path, *options])  # noqa: S603
+                return b" ".join(acl.replace(os.fsencode(path), b"").split())
+            return stat.S_IMODE(path.stat().st_mode)
+
+        src = tmp_path / "src.onnx"
+        dst = tmp_path / "dst.onnx"
+        other = tmp_path / "other.onnx"
+        onnx.save_model(
+            _make_small_model(),
+            src,
+            save_as_external_data=external,
+            location="weights.bin",
+            size_threshold=0,
+        )
+        onnx.save_model(_make_small_model(), other)
+        before = other.read_bytes()
+        dst.symlink_to(other)
+        with pytest.raises(ONNXSaveError, match="symbolic link"):
+            copy_onnx_model(src, dst)
+        assert dst.is_symlink() and other.read_bytes() == before
+        dst.unlink()
+        paths = [src, *(tmp_path / name for name in get_external_data_files(src))]
+        assert len(paths) == 1 + int(external)
+        for path in paths:
+            if os.name == "nt":
+                permissions(path, "/inheritance:d")
+                permissions(path, "/deny", "*S-1-5-7:(R)")
+            else:
+                path.chmod(0o600)
+        copy_onnx_model(src, dst)
+        copied = [dst, *(tmp_path / name for name in get_external_data_files(dst))]
+        assert [permissions(path) for path in copied] == [permissions(path) for path in paths]
+        assert onnx.load(dst) == onnx.load(src)
+
     def test_copy_rejects_hard_link_to_source(self, tmp_path: Path) -> None:
         src = tmp_path / "model.onnx"
         dst = tmp_path / "out.onnx"
@@ -210,7 +256,7 @@ class TestCopyOnnxModel:
         assert onnx.load(src) == original
 
     @pytest.mark.parametrize("overlap", [True, False])
-    def test_copy_uses_onnx_weights_after_symlink_parent_traversal(
+    def test_external_round_trip_after_symlink_parent_traversal(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: bool
     ) -> None:
         graphs = tmp_path / "graphs"
@@ -218,23 +264,22 @@ class TestCopyOnnxModel:
         inner.mkdir(parents=True)
         graph = graphs / "model.onnx"
         weights = tmp_path / "out.onnx.data"
-        for path, value in ((graph, 1.0), (tmp_path / "other.onnx", 2.0)):
-            onnx.save_model(
-                _make_filled_model(value, (4, 4)),
-                path,
-                save_as_external_data=True,
-                location=weights.name,
-                size_threshold=0,
-            )
+        save_onnx(
+            _make_filled_model(2.0, (512,)),
+            tmp_path / "other.onnx",
+            location=weights.name,
+            threshold_size=0,
+        )
+        original_weights = weights.read_bytes()
 
         if os.name == "nt":
             # Windows collapses .. before opening files. Simulate the POSIX split
             # between the graph opened by the OS and the path ONNX normalizes.
-            src = graph
+            src = inner / ".." / graph.name
             abspath = os.path.abspath
 
             def graph_abspath(path):
-                if os.fspath(path) == str(graph):
+                if os.fspath(path) == str(src):
                     return str(tmp_path / graph.name)
                 return abspath(path)
 
@@ -244,8 +289,12 @@ class TestCopyOnnxModel:
             link.symlink_to(inner, target_is_directory=True)
             src = link / ".." / graph.name
 
-        original = onnx.load(src)
-        original_weights = weights.read_bytes()
+        model = _make_filled_model(1.0, (512,))
+        expected = model.graph.initializer[0].raw_data
+        save_onnx(model, src, location=weights.name, threshold_size=0)
+        assert (graphs / weights.name).read_bytes() == expected
+        original = load_onnx(src)
+        assert original.graph.initializer[0].raw_data == expected
         if overlap:
             dst = tmp_path / "out.onnx"
             with pytest.raises(ONNXSaveError, match="overlaps"):
@@ -323,6 +372,75 @@ class TestCopyOnnxModel:
 
         assert (dst.read_bytes(), data.read_bytes()) == original
 
+    @pytest.mark.parametrize("external", [False, True])
+    @pytest.mark.parametrize("failure", ["read", "publish"])
+    def test_copy_failure_preserves_existing_bundle(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external: bool, failure: str
+    ) -> None:
+        from pathlib import Path
+
+        src = tmp_path / "src.onnx"
+        dst = tmp_path / "dst.onnx"
+        for path in (src, dst):
+            onnx.save_model(
+                _make_small_model(),
+                path,
+                save_as_external_data=external or path == dst,
+                location=f"{path.name}.data",
+                size_threshold=0,
+            )
+        before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        denied = src.with_suffix(".onnx.data") if external else src
+        original = Path.open
+
+        def fail_read(path, *args, **kwargs):
+            if path == denied:
+                raise PermissionError(errno.EACCES, "source unavailable")
+            return original(path, *args, **kwargs)
+
+        def fail_publish(path, target):
+            assert target == dst
+            assert dst.read_bytes() == before[dst]
+            raise PermissionError(errno.EACCES, "destination unavailable")
+
+        with monkeypatch.context() as patch:
+            if failure == "read":
+                patch.setattr(Path, "open", fail_read)
+            else:
+                patch.setattr(Path, "replace", fail_publish)
+            with pytest.raises(ONNXSaveError, match="unavailable"):
+                copy_onnx_model(src, dst)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+    @pytest.mark.parametrize("counts", [(4, 0), (4, 2), (0, 0)])
+    def test_zero_length_external_range_does_not_read_the_next_file(
+        self, tmp_path: Path, counts: tuple[int, int]
+    ) -> None:
+        src = tmp_path / "src.onnx"
+        dst = tmp_path / "dst.onnx"
+        model = helper.make_model(helper.make_graph([], "ranges", [], []))
+        arrays = [np.arange(n, dtype=np.float32) for n in counts]
+        for i, values in enumerate(arrays):
+            tensor = numpy_helper.from_array(values, name=f"tensor_{i}")
+            name = f"{tensor.name}.bin"
+            external_data_helper.set_external_data(tensor, location=name, offset=values.itemsize)
+            external_data_helper.save_external_data(tensor, str(tmp_path))
+            external_data_helper.set_external_data(
+                tensor, location=name, offset=values.itemsize, length=0
+            )
+            tensor.ClearField("raw_data")
+            model.graph.initializer.append(tensor)
+        onnx.save_model(model, src)
+
+        copy_onnx_model(src, dst)
+
+        loaded = onnx.load(dst).graph.initializer
+        stored = onnx.load(dst, load_external_data=False).graph.initializer
+        for tensor, reference, expected in zip(loaded, stored, arrays, strict=True):
+            assert tensor.raw_data == expected.tobytes()
+            assert external_data_helper.uses_external_data(reference) == bool(expected.size)
+        assert dst.with_suffix(".onnx.data").exists() == any(counts)
+
     def test_copy_no_external_data(self, tmp_path: Path) -> None:
         """Copy model without external data — simple file copy."""
         model = _make_small_model()
@@ -337,7 +455,8 @@ class TestCopyOnnxModel:
         loaded = onnx.load(str(dst))
         assert len(loaded.graph.node) == 1
 
-    def test_copy_with_external_data(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("linked", [False, True])
+    def test_copy_with_external_data(self, tmp_path: Path, linked: bool) -> None:
         """Copy model with external data — .onnx + .data both copied."""
         model = _make_small_model()
         src = tmp_path / "src" / "model.onnx"
@@ -350,18 +469,141 @@ class TestCopyOnnxModel:
             location="model.onnx.data",
             size_threshold=0,
         )
-        assert (src.parent / "model.onnx.data").exists()
+        weights = src.parent / "model.onnx.data"
+        if linked:
+            # A Hub snapshot may link the graph's weights to a shared blob.
+            weights.symlink_to(weights.rename(tmp_path / "blob"))
+        assert weights.exists()
 
         dst = tmp_path / "dst" / "copied.onnx"
         copy_onnx_model(src, dst)
 
         assert dst.exists()
-        assert (dst.parent / "copied.onnx.data").exists()
+        assert (dst.parent / "copied.onnx.data").read_bytes() == weights.read_bytes()
         # Verify loadable with weights
         loaded = onnx.load(str(dst))
         assert len(loaded.graph.node) == 1
         weight = numpy_helper.to_array(loaded.graph.initializer[0])
         assert weight.shape == (4, 2)
+
+    def test_consolidation_rejects_linked_weights_outside_model_directory(self, tmp_path: Path):
+        src = tmp_path / "src" / "model.onnx"
+        src.parent.mkdir()
+        model = _make_small_model()
+        model.graph.initializer.append(numpy_helper.from_array(np.arange(3), name="other"))
+        onnx.save_model(
+            model, src, save_as_external_data=True, all_tensors_to_one_file=False, size_threshold=0
+        )
+        weights = src.parent / get_external_data_files(src)[0]
+        weights.symlink_to(weights.rename(tmp_path / "blob"))
+        dst = tmp_path / "dst" / "model.onnx"
+        with pytest.raises(ONNXSaveError, match="outside model directory"):
+            copy_onnx_model(src, dst)
+        assert not list(dst.parent.iterdir())
+
+    @pytest.mark.parametrize("unreadable", [False, True])
+    def test_copy_consolidates_sparse_values_and_indices(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: bool
+    ) -> None:
+        from pathlib import Path
+
+        src = tmp_path / "src" / "model.onnx"
+        src.parent.mkdir()
+        model = _make_filled_model(1.0, (512,))
+        weight = model.graph.initializer.pop()
+        dense = numpy_helper.to_array(weight)
+        indices = np.flatnonzero(dense).astype(np.int64)
+        values = dense.ravel()[indices]
+        sparse = helper.make_sparse_tensor(
+            numpy_helper.from_array(values, name=weight.name),
+            numpy_helper.from_array(indices),
+            dense.shape,
+        )
+        for field in ("values", "indices"):
+            tensor = getattr(sparse, field)
+            external_data_helper.set_external_data(
+                tensor, location=f"{field}.data", offset=dense.itemsize
+            )
+            external_data_helper.save_external_data(tensor, str(src.parent))
+            tensor.ClearField("raw_data")
+        model.graph.sparse_initializer.append(sparse)
+        model.functions.append(
+            helper.make_function(
+                "local",
+                "Fallback",
+                [model.graph.input[0].name],
+                [model.graph.output[0].name],
+                list(model.graph.node),
+                model.opset_import,
+                attribute_protos=[helper.make_attribute("fallback", sparse.values)],
+            )
+        )
+        onnx.save_model(model, src)
+
+        dst = tmp_path / "dst" / "copied.onnx"
+        if unreadable:
+            save_onnx(_make_filled_model(2.0, (512,)), dst, threshold_size=0)
+            before = {p: p.read_bytes() for p in dst.parent.iterdir()}
+            original = Path.open
+
+            def deny_indices(path, *args, **kwargs):
+                if path == src.parent / "indices.data":
+                    raise PermissionError(errno.EACCES, "source unavailable")
+                return original(path, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "open", deny_indices)
+                with pytest.raises(ONNXSaveError, match="source unavailable"):
+                    copy_onnx_model(src, dst)
+            assert {p: p.read_bytes() for p in dst.parent.iterdir()} == before
+            return
+
+        # Only a graph retaining external references fits this simulated limit.
+        monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", values.nbytes)
+        copy_onnx_model(src, dst)
+
+        result = onnx.load(dst, load_external_data=False)
+        copied = result.graph.sparse_initializer[0]
+        default = result.functions[0].attribute_proto[0].t
+        assert get_external_data_files(dst) == [dst.name + ".data"]
+        for tensor, expected in (
+            (copied.values, values),
+            (copied.indices, indices),
+            (default, values),
+        ):
+            assert external_data_helper.uses_external_data(tensor)
+            assert not tensor.HasField("raw_data")
+            np.testing.assert_array_equal(
+                numpy_helper.to_array(tensor, base_dir=str(dst.parent)), expected
+            )
+        assert set(cleanup_onnx(dst)) == {dst, dst.with_suffix(".onnx.data")}
+        assert get_external_data_files(src) == ["indices.data", "values.data"]
+
+    def test_rejected_consolidation_preserves_linked_destination(self, tmp_path: Path) -> None:
+        src = tmp_path / "src.onnx"
+        model = _make_small_model()
+        model.graph.initializer.append(numpy_helper.from_array(np.arange(3), name="other"))
+        onnx.save_model(
+            model, src, save_as_external_data=True, all_tensors_to_one_file=False, size_threshold=0
+        )
+        dst = tmp_path / "dst.onnx"
+        sidecar = dst.with_name(f"{dst.name}.data")
+        onnx.save_model(
+            _make_small_model(),
+            dst,
+            save_as_external_data=True,
+            location=sidecar.name,
+            size_threshold=0,
+        )
+        alias = tmp_path / "alias.onnx"
+        alias.hardlink_to(dst)
+        original = dst.read_bytes(), sidecar.read_bytes()
+
+        with pytest.raises(ONNXSaveError, match="hard-linked graph"):
+            copy_onnx_model(src, dst)
+
+        assert (dst.read_bytes(), sidecar.read_bytes()) == original
+        assert dst.samefile(alias)
 
     def test_copy_creates_dst_dir(self, tmp_path: Path) -> None:
         """Destination directory is created if it doesn't exist."""
@@ -404,14 +646,7 @@ class TestCopyOnnxModel:
         assert not (tmp_path / "dst.onnx.data").exists()
 
     def test_copy_overwrites_existing_dst_with_external_data(self, tmp_path: Path) -> None:
-        """Pre-existing dst + sidecar (external data) are both overwritten.
-
-        Verifies:
-        - dst.onnx.data is byte-identical to src.onnx.data
-        - dst.onnx matches src.onnx except for the external_data.location field
-        - dst.onnx's location field points at dst.onnx.data
-        - Loaded initializer arrays are equal
-        """
+        """A replacement graph uses a fresh, byte-identical copy of the source weights."""
         src = tmp_path / "src.onnx"
         dst = tmp_path / "dst.onnx"
         src_data = tmp_path / "src.onnx.data"
@@ -441,10 +676,11 @@ class TestCopyOnnxModel:
 
         copy_onnx_model(src, dst)
 
-        # .data file byte-identical to src's sidecar
-        post_dst_data_bytes = dst_data.read_bytes()
-        assert post_dst_data_bytes == src_data_bytes
-        assert post_dst_data_bytes != pre_dst_data_bytes
+        # Readers of the old graph can still open its original weights.
+        assert dst_data.read_bytes() == pre_dst_data_bytes
+        (published,) = get_external_data_files(dst)
+        assert published != dst_data.name
+        assert (dst.parent / published).read_bytes() == src_data_bytes
 
         # .onnx file no longer matches old dst
         assert dst.read_bytes() != pre_dst_onnx_bytes
@@ -456,11 +692,11 @@ class TestCopyOnnxModel:
             src_model
         ) == _serialize_without_external_location(dst_model)
 
-        # dst.onnx's location must point at dst.onnx.data
+        # Every reference must point at the published generation.
         for tensor in external_data_helper._get_all_tensors(dst_model):
             if tensor.data_location == TensorProto.EXTERNAL:
                 info = external_data_helper.ExternalDataInfo(tensor)
-                assert info.location == "dst.onnx.data"
+                assert info.location == published
 
         # Semantic check: loaded initializer arrays are equal
         src_full = onnx.load(str(src), load_external_data=True)
@@ -484,13 +720,11 @@ class TestCopyOnnxModelDiskFull:
         unrelated.parent.mkdir()
         unrelated.touch()
 
-        def _failing_copy2(_s: object, d: object, *_a: object, **_k: object) -> None:
-            from pathlib import Path as _Path
-
-            _Path(d).write_bytes(b"")  # partial/truncated destination
+        def fail_write(source, destination):
+            destination.write(source.read(1))
             raise OSError(errno.ENOSPC, "simulated write failure")
 
-        monkeypatch.setattr(shutil, "copy2", _failing_copy2)
+        monkeypatch.setattr(shutil, "copyfileobj", fail_write)
 
         with pytest.raises(ONNXSaveError) as exc_info:
             copy_onnx_model(src, dst)

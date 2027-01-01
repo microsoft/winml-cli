@@ -86,9 +86,9 @@ a copy of `optimized.onnx`.
 
 ## External Data
 
-Models larger than **100 MiB** store weights in a separate `.onnx.data` file.
-Both files must be kept together — the `.onnx` file contains a reference to the
-data file by name.
+By default, models at or above **100 MiB** can store weights separately.
+The graph records the relative filenames. Always use those references when
+copying or moving a model.
 
 | Model Size | Files |
 |-----------|-------|
@@ -96,8 +96,25 @@ data file by name.
 | ≥ 100 MiB | `model.onnx` + `model.onnx.data` |
 
 !!! warning
-    If you move `model.onnx`, always move `model.onnx.data` alongside it.
-    The ONNX file references the data file by relative path.
+    A replacement can reference `model.onnx.<generation>.data` when the default
+    filename is already in use. An explicit location must be unused if weights
+    will be written. Use `get_external_data_files` to list the current files.
+
+### Retiring a previous weight generation
+
+Readers can still hold the old graph when a replacement is published. Direct
+saves retain its weights. Allow space for both generations. For repeated
+updates, keep a copy of the previous graph in the same directory under a
+distinct `.onnx` filename before replacing it. Copy just the graph, preserving
+the original references.
+
+After readers and writers have stopped, check all references to the old files,
+including graphs with other extensions, subdirectories and other runtimes.
+Call `cleanup_onnx` on the saved graph copy only after confirming ownership.
+As an additional check, it inspects neighboring `.onnx` and `.pb` files for
+shared weights. If a neighbor cannot be inspected, it retains the weights.
+Do not delete files by wildcard or assume that a rebuild removes every old
+generation.
 
 ---
 

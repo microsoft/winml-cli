@@ -758,6 +758,49 @@ class TestPublishStagedModel:
 
 
 class TestStaticPassQuantizationRegionHints:
+    def test_static_rewrite_publishes_current_external_weights(self, tmp_path, monkeypatch):
+        from onnxruntime.quantization import CalibrationDataReader
+
+        from winml.modelkit.onnx import get_external_data_files, save_onnx
+
+        rng = np.random.default_rng(7)
+        weights = rng.normal(size=(64, 32)).astype(np.float32)
+        sample = rng.normal(size=(1, weights.shape[0])).astype(np.float32)
+
+        class Reader(CalibrationDataReader):
+            def __init__(self):
+                self.samples = iter([{"input": sample}])
+
+            def get_next(self):
+                return next(self.samples, None)
+
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["input", "weight"], ["output"])],
+            "static_external",
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, sample.shape)],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, weights.shape[1]])],
+            [numpy_helper.from_array(weights, "weight")],
+        )
+        source = tmp_path / "input.onnx"
+        output = tmp_path / "quantized.onnx"
+        save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), source)
+        expected = {}
+
+        def save_external(model, path, **kwargs):
+            # ORT has already written a real external bundle in this workspace.
+            assert any(path.parent.glob("*.data"))
+            assert not path.exists()
+            assert not path.with_name(f"{path.name}.data").exists()
+            expected.update((t.name, t.raw_data) for t in model.graph.initializer)
+            save_onnx(model, path, threshold_size=0, **kwargs)
+
+        monkeypatch.setattr("winml.modelkit.onnx.save_onnx", save_external)
+        config = WinMLQuantizationConfig(mode="static", calibration_data=Reader())
+        assert StaticPass(config).run(source, output).success
+        published = load(output)
+        assert get_external_data_files(output) == [f"{output.name}.data"]
+        assert {t.name: t.raw_data for t in published.graph.initializer} == expected
+
     def test_external_16bit_opset_conversion_precedes_weight_loading(
         self,
         tmp_path: Path,
@@ -800,6 +843,9 @@ class TestStaticPassQuantizationRegionHints:
             return convert_version(model, target_version)
 
         monkeypatch.setattr(version_converter, "convert_version", convert_compact_model)
+        monkeypatch.setattr(
+            "os.chdir", lambda _: pytest.fail("quantization must preserve the process CWD")
+        )
         result = StaticPass(
             WinMLQuantizationConfig(
                 mode="static",
