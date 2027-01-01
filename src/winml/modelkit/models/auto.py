@@ -243,7 +243,7 @@ class WinMLAutoModel:
 
         # Resolve configuration and source identity against one generation. A direct
         # load also constructs its session before a publisher can replace the input.
-        with _artifact_lock(onnx_path.parent):
+        with _artifact_lock(onnx_path.parent, graph=onnx_path):
             if not onnx_path.is_file():
                 raise FileNotFoundError(
                     f"ONNX model not found: {onnx_path}. "
@@ -300,7 +300,7 @@ class WinMLAutoModel:
                     backend=backend,
                 )
 
-            source_hash = get_onnx_model_hash(onnx_path)
+            source_hash = get_onnx_model_hash(onnx_path, strict=True)
 
         # Resolve output directory
         if use_cache:
@@ -321,15 +321,20 @@ class WinMLAutoModel:
         from ..build import build_onnx_model
 
         cache_task = resolved_task or "onnx"
+        controls = _get_cache_build_controls(
+            skip_optimize=bool(kwargs.get("skip_optimize", False)),
+            hack_max_optim_iterations=cast("int | None", kwargs.get("hack_max_optim_iterations")),
+        )
+        controls["onnx_analysis"] = (
+            bool(config.auto),
+            _resolved_ep_short_name(ep_device).lower(),
+            ep_device.device.device_type.lower(),
+            bool(kwargs.get("allow_unsupported_nodes", False)),
+        )
         cache_key = get_cache_key(
             get_task_abbrev(cache_task),
             config.generate_cache_key(),
-            _get_cache_build_controls(
-                skip_optimize=bool(kwargs.get("skip_optimize", False)),
-                hack_max_optim_iterations=cast(
-                    "int | None", kwargs.get("hack_max_optim_iterations")
-                ),
-            ),
+            controls,
         )
         result = build_onnx_model(
             onnx_path=onnx_path,
@@ -347,7 +352,8 @@ class WinMLAutoModel:
         winml_class = get_winml_class(None, resolved_task)
         logger.info("Creating inference wrapper: %s", winml_class.__name__)
 
-        with _artifact_lock(Path(result.final_onnx_path).parent):
+        final = Path(result.final_onnx_path)
+        with _artifact_lock(final.parent, graph=final):
             return winml_class(
                 onnx_path=result.final_onnx_path,
                 config=None,  # No HF PretrainedConfig for bare ONNX builds
@@ -461,11 +467,21 @@ class WinMLAutoModel:
             ValueError: If task cannot be detected or is not supported, or if
                 an ONNX file is given without a config containing loader.task.
         """
-        from ..utils.model_input import resolve_model_input
+        from ..utils.manifest import _artifact_lock
+        from ..utils.model_input import ModelInputKind, classify_model_input, resolve_model_input
 
         if ep_config is not None and runtime != "winml-ort":
             raise ValueError("ep_config requires runtime='winml-ort'.")
-        model_input = resolve_model_input(str(model_id_or_path))
+        raw = str(model_id_or_path)
+        path = Path(raw).expanduser()
+        model_input = None
+        # Local ONNX files can briefly disappear during publication. Protect the
+        # routing decision, then release the lock before downloading or building.
+        if path.suffix.lower() == ".onnx" and path.parent.is_dir():
+            with _artifact_lock(path.parent, graph=path):
+                model_input = classify_model_input(raw)
+        if model_input is None or model_input.kind is ModelInputKind.HUB_ONNX:
+            model_input = resolve_model_input(raw)
         model_id = model_input.local_path or model_input.raw
         backend = resolve_runtime_api_backend(runtime, model_id, backend)
         logger.info("Loading WinML model from: %s", model_id)
@@ -486,12 +502,11 @@ class WinMLAutoModel:
         # =====================================================================
         # ONNX FAST PATH -- skip HF loading and export when given an .onnx file
         # =====================================================================
-        onnx_file = Path(model_id)
-        if onnx_file.suffix.lower() == ".onnx" and onnx_file.exists():
+        if model_input.kind in (ModelInputKind.ONNX_FILE, ModelInputKind.HUB_ONNX):
             if config is not None and not isinstance(config, WinMLBuildConfig):
                 raise TypeError("ONNX builds require config to be a WinMLBuildConfig.")
             return cls.from_onnx(
-                onnx_path=onnx_file,
+                onnx_path=Path(model_id),
                 ep_device=ep_device,
                 task=task,
                 config=config,

@@ -136,7 +136,7 @@ def load_onnx(
 
     path = Path(path)
     # Guard validation and external data reads with the same lock as publication.
-    with _artifact_lock(path.parent):
+    with _artifact_lock(path.parent, graph=path):
         if not path.exists():
             msg = f"ONNX model not found: {path}"
             raise FileNotFoundError(msg)

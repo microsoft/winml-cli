@@ -136,7 +136,7 @@ class TestWinMLSessionInstantiation:
         _stub_registry(monkeypatch, cpu_ep_device)
 
         def open_model(path, **kwargs):
-            lock.assert_called_once_with(Path(path).parent)
+            lock.assert_called_once_with(Path(path).parent, graph=Path(path))
             lock.return_value.__enter__.assert_called_once_with()
             lock.return_value.__exit__.assert_not_called()
             return MagicMock()
@@ -246,7 +246,7 @@ class TestWinMLSessionCompilation:
         acquire = _EPContextCacheLease.acquire
 
         def check_lock(*args, **kwargs):
-            lock.assert_called_once_with(simple_matmul_onnx.parent)
+            lock.assert_called_once_with(simple_matmul_onnx.parent, graph=simple_matmul_onnx)
             lock.return_value.__enter__.assert_called_once_with()
             lock.return_value.__exit__.assert_not_called()
 
@@ -855,11 +855,11 @@ class TestWinMLSessionCompilation:
         marker_path = first_session._epcontext_cache_marker_path(ctx_path)
         assert marker_path.is_file()
 
-        def _fail_external_data(_model_path: Path) -> list[str]:
+        def _fail_external_data(_model_path: Path) -> tuple[set[str], set[str]]:
             raise PermissionError("cannot inspect external data")
 
         monkeypatch.setattr(
-            "winml.modelkit.onnx.external_data.get_external_data_files",
+            "winml.modelkit.onnx.external_data._rebuild_dependencies",
             _fail_external_data,
         )
         second_session = WinMLSession(

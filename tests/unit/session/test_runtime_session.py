@@ -287,7 +287,7 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monke
 
     def weight_options(path: Path):
         assert path == source
-        lock.assert_called_once_with(source.parent)
+        lock.assert_called_once_with(source.parent, graph=source)
         lock.return_value.__enter__.assert_called_once_with()
         lock.return_value.__exit__.assert_not_called()
         return {}
@@ -297,7 +297,7 @@ def test_persistent_compile_normalizes_dynamic_schema_dimensions(tmp_path, monke
     )
 
     def compile_model(_model, path, **_kwargs):
-        lock.assert_called_once_with(source.parent)
+        lock.assert_called_once_with(source.parent, graph=source)
         lock.return_value.__exit__.assert_not_called()
         Path(path).write_bytes(b"ML\xefRcompiled")
 
@@ -1126,7 +1126,7 @@ def test_onnx_session_without_ep_device_uses_request_resolution(
     monkeypatch.setattr("winml.modelkit.session.runtime_session._artifact_lock", lock)
 
     def read_metadata(path: Path):
-        lock.assert_called_once_with(path.parent)
+        lock.assert_called_once_with(path.parent, graph=path)
         lock.return_value.__exit__.assert_not_called()
         return {"value_ranges": {}}
 
@@ -1145,7 +1145,7 @@ def test_onnx_session_without_ep_device_uses_request_resolution(
 
         def load_model(self, path: str) -> _Model:
             assert path.endswith(".onnx")
-            lock.assert_called_once_with(Path(path).parent)
+            lock.assert_called_once_with(Path(path).parent, graph=Path(path))
             lock.return_value.__enter__.assert_called_once_with()
             lock.return_value.__exit__.assert_not_called()
             return OrtModel()

@@ -111,6 +111,58 @@ def test_strict_model_hash_detects_content_change_with_preserved_metadata(tmp_pa
     assert get_onnx_model_hash(path, strict=True) != original_hash
 
 
+@pytest.mark.parametrize("kind", ["values", "indices", "default", "context"])
+def test_strict_hash_tracks_dependencies_beside_graph_link(tmp_path: Path, kind: str) -> None:
+    model = _make_small_model()
+    link = tmp_path / "graph.onnx"
+    external = tmp_path / f"{kind}.bin"
+    values = np.arange(8, dtype=np.float32)
+    indices = np.flatnonzero(values).astype(np.int64)
+    if kind == "context":
+        node = helper.make_node(
+            "EPContext",
+            [],
+            ["context"],
+            domain="com.microsoft",
+            embed_mode=0,
+            ep_cache_context=external.name,
+        )
+        model.graph.node.append(node)
+        external.write_bytes(values.tobytes())
+    else:
+        if kind == "default":
+            attribute = model.functions.add().attribute_proto.add()
+            attribute.CopyFrom(helper.make_attribute("default", numpy_helper.from_array(values)))
+            tensor = attribute.t
+        else:
+            sparse = model.graph.sparse_initializer.add()
+            sparse.CopyFrom(
+                helper.make_sparse_tensor(
+                    numpy_helper.from_array(values[indices], name="sparse"),
+                    numpy_helper.from_array(indices),
+                    values.shape,
+                )
+            )
+            tensor = getattr(sparse, kind)
+        external_data_helper.set_external_data(tensor, location=external.name)
+        external_data_helper.save_external_data(tensor, str(tmp_path))
+        tensor.ClearField("raw_data")
+
+    target = tmp_path / "graphs" / link.name
+    target.parent.mkdir()
+    onnx.save_model(model, target)
+    link.symlink_to(target)
+    original = get_onnx_model_hash(link, strict=True)
+    before = external.stat()
+    external.write_bytes(external.read_bytes()[::-1])
+    os.utime(external, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert get_onnx_model_hash(link, strict=True) != original
+    external.unlink()
+    with pytest.raises(FileNotFoundError):
+        get_onnx_model_hash(link, strict=True)
+    assert get_onnx_model_hash(link)
+
+
 class TestHasExternalData:
     """Tests for has_external_data()."""
 

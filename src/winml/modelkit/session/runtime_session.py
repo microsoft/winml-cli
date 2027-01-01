@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 
 from ..export.cgc.artifacts import cgc_metadata_path
-from ..utils.manifest import _artifact_lock
+from ..utils.manifest import _artifact_lock, _check_selected_graph, _selected_graph
 from ..utils.native_stderr import _session_warning_filter
 from ._runtime_import import import_runtime
 
@@ -732,6 +732,7 @@ class WinMLRuntimeSession:
         """
         self._lock = threading.RLock()
         self._model_path = Path(model_path)
+        self._selected_graph = _selected_graph(self._model_path)
         self._is_mlir = self._model_path.suffix.lower() in {".mlir", ".mlirbc"}
         self._backend = backend
         if self._backend == "cgc" and ep_device is None and device_luid is None:
@@ -798,7 +799,7 @@ class WinMLRuntimeSession:
                 raise ValueError("Input shapes must be configured before Runtime compilation.")
             if self._is_mlir or self._backend != "cgc":
                 raise ValueError("Concrete compilation shapes require source ONNX and backend=cgc.")
-            with _artifact_lock(self._model_path.parent):
+            with _artifact_lock(self._model_path.parent, graph=self._model_path):
                 if use_initializer_defaults:
                     io = get_io_config(self._model_path, include_initializer_inputs=False)
                 else:
@@ -879,7 +880,8 @@ class WinMLRuntimeSession:
             resolved_target = self._resolve_target(runtime, wr)
         try:
             # The Runtime can read model dependencies while building the stage.
-            with _artifact_lock(self._model_path.parent):
+            with _artifact_lock(self._model_path.parent, graph=self._model_path):
+                _check_selected_graph(self._model_path, self._selected_graph)
                 with _session_warning_filter():
                     if self._backend == "cgc":
                         model, ort_schema, has_named_bindings = self._load_on_cgc(
@@ -1094,7 +1096,8 @@ class WinMLRuntimeSession:
         source_model = compiled_model = builder = stage = pipeline = source_schema = None
         try:
             # External weights may still be read while lowering the source model.
-            with _artifact_lock(self._model_path.parent):
+            with _artifact_lock(self._model_path.parent, graph=self._model_path):
+                _check_selected_graph(self._model_path, self._selected_graph)
                 with _translate_native_errors("load"):
                     source_model = runtime.load_model(
                         str(self._model_path), **_cgc_external_weight_options(self._model_path)

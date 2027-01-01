@@ -2198,7 +2198,7 @@ class TestBuildPipelineStageControls:
         conflict = filename == "model.mlir.data"
         with (
             patch.object(CGCExporter, "export_onnx") as convert,
-            pytest.raises(ValueError) if conflict else nullcontext(),
+            pytest.raises(ValueError, match="protected file") if conflict else nullcontext(),
         ):
             _run_single_build(
                 config=config,
@@ -2274,10 +2274,13 @@ class TestBuildPipelineStageControls:
     def test_cached_conversion_publishes_only_converted_files(
         self, tmp_path, payloads, fail_publish
     ):
+        import hashlib
+
         from winml.modelkit.commands.build import _run_single_build
         from winml.modelkit.config import WinMLBuildConfig
         from winml.modelkit.export import WinMLExportConfig
         from winml.modelkit.export.cgc import CGCExporter
+        from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
 
         config = WinMLBuildConfig.from_dict({"export": None})
         config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
@@ -2290,6 +2293,16 @@ class TestBuildPipelineStageControls:
         metadata = tmp_path / "model_metadata.json"
         for path in (mlir, weights, metadata):
             path.write_bytes(original)
+
+        WinMLManifest(
+            final_artifact=cached.name,
+            extras={
+                "published_artifacts": {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (mlir, weights, metadata)
+                }
+            },
+        ).save(tmp_path / MANIFEST_FILENAME)
 
         def convert(model, *, output_data_file):
             assert model != cached and model.read_bytes() == current
@@ -2444,7 +2457,13 @@ class TestBuildPipelineStageControls:
                 side_effect=ImportError if conflict == "unavailable" else None,
             ),
             pytest.raises(
-                ValueError, match=r"protected file|Cannot verify conversion|Cached model changed"
+                ValueError,
+                match={
+                    "mlir": "protected file",
+                    "mlirbc": "protected file",
+                    "unavailable": "Cannot verify conversion",
+                    "snapshot": "Cached model changed",
+                }[conflict],
             ),
         ):
             _run_convert_stage(
@@ -2500,21 +2519,29 @@ class TestBuildPipelineStageControls:
         assert other.read_bytes() == original
         assert previous.read_bytes() == (tmp_path / "input.onnx").read_bytes()
 
-    @pytest.mark.parametrize("warm", [False, True])
-    def test_onnx_cache_rechecks_source_before_staging(self, tmp_path, monkeypatch, payloads, warm):
+    @pytest.mark.parametrize(("warm", "convert"), [(False, False), (True, False), (True, True)])
+    def test_onnx_cache_rechecks_source_before_staging(
+        self, tmp_path, monkeypatch, payloads, warm, convert
+    ):
         from winml.modelkit.commands.build import _run_single_build
+        from winml.modelkit.export.cgc import CGCExporter
 
         cache = tmp_path / "cache"
         monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
         config = tmp_path / "config.json"
-        config.write_text(json.dumps(self._config("onnx", "fp16")), encoding="utf-8")
+        options = self._config("onnx", "fp16")
+        if convert:
+            options["convert"] = {"target": "cgir"}
+        config.write_text(json.dumps(options), encoding="utf-8")
         source = tmp_path / "model.onnx"
         self._write_model(source, "raw")
 
         args = ["-c", str(config), "--use-cache", "--ep", "cpu", "-m", str(source)]
         if warm:
-            initial = _invoke(args)
+            with patch.object(CGCExporter, "export_onnx") as exporter:
+                initial = _invoke(args)
             assert initial.exit_code == 0, initial.output
+            assert exporter.called == convert
             payloads["compile"].reset_mock()
         before = {p: p.read_bytes() for p in cache.rglob("*_model.onnx")}
         assert bool(before) == warm
@@ -2523,11 +2550,48 @@ class TestBuildPipelineStageControls:
             self._write_model(source, "qdq")
             _run_single_build(**kwargs)
 
-        with patch("winml.modelkit.commands.build._run_single_build", side_effect=switch_source):
+        with (
+            patch.object(CGCExporter, "export_onnx") as exporter,
+            patch("winml.modelkit.commands.build._run_single_build", side_effect=switch_source),
+        ):
             result = _invoke(args)
+        exporter.assert_not_called()
         assert result.exit_code != 0
         assert "Source changed after configuration" in result.output
         assert {p: p.read_bytes() for p in cache.rglob("*_model.onnx")} == before
+        payloads["compile"].assert_not_called()
+
+    def test_onnx_cache_rejects_source_change_during_policy(self, tmp_path, monkeypatch, payloads):
+        from winml.modelkit.onnx import is_quantized_onnx
+        from winml.modelkit.utils.manifest import _active_lock
+
+        monkeypatch.setenv("WINML_CACHE_DIR", str(tmp_path / "cache"))
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps(self._config("onnx", "fp16")), encoding="utf-8")
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+
+        def switch_after_check(path):
+            assert _active_lock.publishing is False
+            result = is_quantized_onnx(path)
+            self._write_model(source, "qdq")
+            return result
+
+        with patch("winml.modelkit.onnx.is_quantized_onnx", side_effect=switch_after_check):
+            result = _invoke(
+                [
+                    "-c",
+                    str(config),
+                    "--use-cache",
+                    "--ep",
+                    "cpu",
+                    "-m",
+                    str(source),
+                    "--precision",
+                    "fp16",
+                ]
+            )
+        assert "Source changed after configuration" in result.output
         payloads["compile"].assert_not_called()
 
     def test_onnx_cache_uses_weights_beside_graph_link(self, tmp_path, monkeypatch, payloads):
@@ -2558,7 +2622,9 @@ class TestBuildPipelineStageControls:
         for path in (source, alias):
             result = _invoke([*args, "-m", str(path)])
             assert result.exit_code == 0, result.output
-            directory = get_model_dir(f"onnx-{get_onnx_model_hash(path)}", cache_dir=cache)
+            directory = get_model_dir(
+                f"onnx-{get_onnx_model_hash(path, strict=True)}", cache_dir=cache
+            )
             (artifact,) = directory.glob("*_model.onnx")
             assert onnx.load(artifact) == onnx.load(path)
         assert payloads["compile"].call_count == 2
@@ -2593,14 +2659,22 @@ class TestBuildPipelineStageControls:
             "generic",
         ]
 
-        for flags in ([], ["--no-optimize"], [], ["--no-optimize", "--rebuild"]):
+        for flags in (
+            ["--allow-unsupported-nodes"],
+            [],
+            ["--no-optimize"],
+            [],
+            ["--no-optimize", "--rebuild"],
+        ):
             result = _invoke([*args, *flags])
             assert result.exit_code == 0, result.output
 
-        assert payloads["quantize"].call_count == 3
-        directory = get_model_dir(f"onnx-{get_onnx_model_hash(source)}", cache_dir=cache)
+        assert payloads["quantize"].call_count == 4
+        directory = get_model_dir(
+            f"onnx-{get_onnx_model_hash(source, strict=True)}", cache_dir=cache
+        )
         outputs = list(directory.glob("*_model.onnx"))
-        assert len(outputs) == 2
+        assert len(outputs) == 3
         assert _find_build_artifacts(directory)[0] in outputs
         for path in outputs:
             prefix = path.name.removesuffix("model.onnx")

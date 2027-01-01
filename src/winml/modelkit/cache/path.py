@@ -24,7 +24,7 @@ from typing import Any
 # kwargs). Folding them into the cache key prevents --no-optimize / --no-analyze
 # / --max-optim-iterations from silently reusing an artifact built with
 # different settings. Keep in sync with utils.cli.build_pipeline_extra_kwargs.
-_CACHE_KEY_BUILD_CONTROLS = ("skip_optimize", "hack_max_optim_iterations")
+_CACHE_KEY_BUILD_CONTROLS = ("skip_optimize", "hack_max_optim_iterations", "onnx_analysis")
 
 
 __all__ = [
@@ -89,7 +89,7 @@ def get_cache_key(
         build_controls: Optional mapping of build-pipeline kwargs (as produced
             by ``utils.cli.build_pipeline_extra_kwargs``). Recognized
             artifact-affecting keys (``skip_optimize``,
-            ``hack_max_optim_iterations``) are folded into the key so that
+            ``hack_max_optim_iterations``, ``onnx_analysis``) are folded into the key so that
             ``--no-optimize`` / ``--no-analyze`` / ``--max-optim-iterations``
             do not silently reuse an artifact built with different settings.
             Unrecognized keys are ignored, and a default (empty) mapping leaves

@@ -27,16 +27,21 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec
 
-from google.protobuf.message import DecodeError, Message
-from onnx import NodeProto, TensorProto, external_data_helper
-from onnx import load as load_proto
+from google.protobuf.message import DecodeError
 
 from ..analyze import analyze_onnx
 from ..compiler import compile_onnx
 from ..onnx import copy_onnx_model, get_onnx_model_hash, is_quantized_onnx
+from ..onnx.external_data import _rebuild_dependencies
 from ..optim import optimize_onnx
 from ..quant import quantize_onnx
-from ..utils.manifest import _PUBLICATION_MARKER, MANIFEST_FILENAME, WinMLManifest, _artifact_lock
+from ..utils.manifest import (
+    _PUBLICATION_MARKER,
+    MANIFEST_FILENAME,
+    WinMLManifest,
+    _artifact_lock,
+    _check_publication,
+)
 
 
 if TYPE_CHECKING:
@@ -47,43 +52,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _STAGE_MARKER = ".winml-private-workspace"
-
-
-def _rebuild_dependencies(path: Path) -> tuple[set[str], set[str]]:
-    """Collect weight and context files without changing tensor-copy semantics."""
-    weights: set[str] = set()
-    contexts: set[str] = set()
-    # This scan already runs under the publisher or against a private snapshot.
-    # Read only the graph so linked directories never nest two publication locks.
-    model = load_proto(path, load_external_data=False)
-    # ONNX's copy traversal omits sparse components and function defaults.
-    # Keep references alive while comparing the protobuf wrappers by identity.
-    copied = {
-        id(t): t
-        for t in external_data_helper._get_all_tensors(model)
-        if external_data_helper.uses_external_data(t)
-    }
-    pending: list[Message] = [model]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, TensorProto):
-            if external_data_helper.uses_external_data(item):
-                name = external_data_helper.ExternalDataInfo(item).location
-                weights.add(name)
-                if id(item) not in copied:
-                    contexts.add(name)
-            continue
-        if isinstance(item, NodeProto):
-            attrs = {attr.name: attr for attr in item.attribute}
-            ref = attrs.get("ep_cache_context")
-            mode = attrs.get("embed_mode")
-            if ref is not None and ref.s and mode is not None and mode.i == 0:
-                contexts.add(ref.s.decode("utf-8"))
-        # Include sparse values and indices, subgraphs, attributes and local functions.
-        for descriptor, value in item.ListFields():
-            if descriptor.message_type is not None:
-                pending.extend((value,) if isinstance(value, Message) else value)
-    return weights, contexts
 
 
 def _input_paths(source: Path) -> set[Path]:
@@ -282,6 +250,16 @@ def _surviving_dependencies(
             # Inspect direct children only, without walking unrelated subtrees.
             # A link can expose the output through another parent's graph.
             parents = (*output_dir.absolute().parents, *output_dir.resolve().parents)
+            # A neighboring model can point at a stale stage via a sibling link.
+            # Check immediate siblings only, without walking a shared volume.
+            for parent in {output_dir.absolute().parent, output_dir.resolve().parent}:
+                for peer in parent.glob("*/*.onnx", case_sensitive=False, recurse_symlinks=False):
+                    if (
+                        peer.is_symlink()
+                        and peer.is_file()
+                        and peer.parent.resolve() != output_dir.resolve()
+                    ):
+                        dependencies[peer] = {peer.resolve()}
             for parent in dict.fromkeys(parents):
                 yield (
                     parent,
@@ -357,13 +335,15 @@ _P = ParamSpec("_P")
 
 def _check_source_identity(source: Path | None, expected: str | None) -> None:
     """Recheck a cache identity while the caller holds the artifact lock."""
-    if source is not None and expected is not None and get_onnx_model_hash(source) != expected:
-        raise ValueError(f"Source changed after configuration: {source}. Retry the build.")
+    if source is not None and expected is not None:
+        _check_publication(source.parent, graph=source)
+        if get_onnx_model_hash(source, strict=True) != expected:
+            raise ValueError(f"Source changed after configuration: {source}. Retry the build.")
 
 
 def _check_build_paths(output_dir: Path, source: Path | None = None) -> None:
     """Check relative paths before config validation while the working directory is stable."""
-    with _BUILD_CWD_LOCK, _artifact_lock(output_dir):
+    with _BUILD_CWD_LOCK, _artifact_lock(output_dir, graph=source):
         if source is not None:
             if not source.exists():
                 raise FileNotFoundError(f"ONNX file not found: {source}")
@@ -431,7 +411,7 @@ def _build_workspace(
     # carry conversion options without actually running an exporter.
     converting = any(path.suffix.lower() in {".mlir", ".mlirbc"} for path in metadata)
     if not rebuild and not converting:
-        with _artifact_lock(output_dir):
+        with _artifact_lock(output_dir, graph=final):
             if final.is_file():
                 _check_source_identity(source, expected_source_hash)
                 yield output_dir
@@ -439,7 +419,7 @@ def _build_workspace(
     protected: set[Path] = set()
     prequantized = False
     if source is not None:
-        with _artifact_lock(source.parent):
+        with _artifact_lock(source.parent, graph=source):
             resolved = source.resolve()
             if rebuild and any(resolved == stage.resolve() for stage in stages):
                 raise ValueError(
@@ -449,7 +429,7 @@ def _build_workspace(
             prequantized = is_quantized_onnx(source)
 
     if not rebuild and converting:
-        with _artifact_lock(output_dir):
+        with _artifact_lock(output_dir, graph=final):
             cached = final.is_file()
             if cached:
                 _check_source_identity(source, expected_source_hash)
@@ -471,7 +451,7 @@ def _build_workspace(
     if skip_build or config.quant is None or prequantized:
         active.remove(quantized)
     manifest_path = output_dir / f"{prefix}{MANIFEST_FILENAME}"
-    track_artifacts = compiling or manifest_path.is_file()
+    track_artifacts = compiling or converting or manifest_path.is_file()
     if track_artifacts and manifest_path not in metadata:
         metadata += (manifest_path,)
     if not compiling:
@@ -536,7 +516,7 @@ def _build_workspace(
     reserved = stages | active_sidecars | set(metadata)
     with plan.stage(
         reserved=reserved,
-        manifest_path=manifest_path if track_artifacts else None,
+        manifest_path=manifest_path,
     ) as staging:
         # Preserve a first-build input copy only for standalone output directories.
         if source is not None and not rebuild and not prefix:
@@ -578,6 +558,7 @@ class _StagedRebuild:
     input_copy: Path | None = None
     verify_snapshot: bool = False
     expected_source_hash: str | None = None
+    conversion_input: Path | None = None
 
     def _check_target(self, target: Path) -> None:
         if self.new_final is not None and self.new_final.is_file():
@@ -659,7 +640,7 @@ class _StagedRebuild:
             yield
             return
         directory = self.output_dir if publish or self.source is None else self.source.parent
-        with _artifact_lock(directory, publish=publish):
+        with _artifact_lock(directory, publish=publish, graph=self.source):
             yield
 
     @contextmanager
@@ -683,6 +664,8 @@ class _StagedRebuild:
                     shared, accepted, contexts = _stage_input(
                         self.source, stage, self.output_dir, reserved or self.stale
                     )
+                    # Snapshot retries can have selected a newer source generation.
+                    _check_source_identity(self.source, self.expected_source_hash)
                     self.skip.update(shared)
                     self.protected.update(accepted)
             yield stage
@@ -698,11 +681,11 @@ class _StagedRebuild:
             if manifest_path is not None and manifest_path in files:
                 manifest = WinMLManifest.load(files[manifest_path])
                 for dest, payload in files.items():
-                    digest = (
-                        None
-                        if dest in (reserved or ()) or dest == self.input_copy
-                        else _file_digest(payload)
-                    )
+                    # Cached conversion needs evidence before replacing any of
+                    # its graph, metadata or weight files on a subsequent run.
+                    standard = dest in (reserved or ()) or dest == self.input_copy
+                    converted = dest.name.endswith((".mlir", ".mlir.data", "_metadata.json"))
+                    digest = None if standard and not converted else _file_digest(payload)
                     artifacts[dest.relative_to(self.output_dir).as_posix()] = digest
             targets = set(files)
             if self.new_final is None:
@@ -712,10 +695,16 @@ class _StagedRebuild:
 
             # Different cache keys can publish the same provider-selected filename.
             with self._locked(publish=True):
+                if manifest_path is not None and manifest is None and manifest_path.exists():
+                    raise ValueError(
+                        f"Build manifest changed during staging: {manifest_path}. Retry the build."
+                    )
                 # An input link or the graph's dependencies can change while
                 # the compiler is using its private snapshot.
                 if self.source is not None:
                     self.protected.update(_input_paths(self.source))
+                if self.conversion_input is not None:
+                    self.protected.update(_input_paths(self.conversion_input))
                 if self.verify_snapshot and self.source is not None:
                     inputs = stage.parent / "input"
                     for snapshot in inputs.rglob("*"):
@@ -813,6 +802,31 @@ class _StagedRebuild:
                 if manifest is not None and manifest_path is not None:
                     manifest.extras["published_artifacts"] = artifacts
                     manifest.save(files[manifest_path])
+                elif self.verify_snapshot and self.source is not None:
+                    # A cached CLI conversion publishes only converted files and
+                    # its ownership record. Keep the cached graph's other metadata.
+                    prefix = self.source.name.removesuffix("model.onnx")
+                    record = self.source.with_name(prefix + MANIFEST_FILENAME)
+                    self._check_target(record)
+                    prior = WinMLManifest.load(record) if record.exists() else WinMLManifest()
+                    if prior.final_artifact not in (None, self.source.name):
+                        raise ValueError(f"Manifest belongs to a different graph: {record}")
+                    prior.final_artifact = self.source.name
+                    recorded = prior.extras.setdefault("published_artifacts", {})
+                    if not isinstance(recorded, dict):
+                        raise ValueError(f"Invalid artifact ownership in {record}")
+                    for target in targets:
+                        self._check_target(target)
+                        key = target.relative_to(self.output_dir).as_posix()
+                        if target.exists() and recorded.get(key) != _file_digest(target):
+                            raise ValueError(f"Cannot replace an unowned conversion file: {target}")
+                        if target in files:
+                            recorded[key] = _file_digest(files[target])
+                        else:
+                            recorded.pop(key, None)
+                    files[record] = stage / record.name
+                    targets.add(record)
+                    prior.save(files[record])
                 self._publish(files, targets)
         finally:
             try:
@@ -826,6 +840,8 @@ class _StagedRebuild:
     def _publish(self, files: dict[Path, Path], targets: set[Path]) -> None:
         for target in targets:
             self._check_target(target)
+        for directory in {target.parent for target in targets} - {self.output_dir}:
+            _check_publication(directory)
         # Staging is removed on every exit. Keep originals outside it until
         # publication or rollback completes, with paths intact for recovery.
         backup_dir: Path | None = None

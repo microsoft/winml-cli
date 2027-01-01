@@ -26,7 +26,7 @@ from google.protobuf.message import DecodeError
 
 from ..core.onnx_utils import get_io_config
 from ..onnx import get_onnx_model_hash, is_compiled_onnx
-from ..utils.manifest import _artifact_lock
+from ..utils.manifest import _artifact_lock, _check_selected_graph, _selected_graph
 from ..utils.native_stderr import (
     _session_warning_filter,
     get_win32_fd_handle,
@@ -468,6 +468,7 @@ class WinMLSession:
                 ep_config = replace(ep_config, provider_options=merged)
 
         self._onnx_path = Path(onnx_path)
+        self._selected_graph = _selected_graph(self._onnx_path)
         self._ep_device = ep_device
         self._ep_config = ep_config
         self._ep_monitor = ep_monitor
@@ -524,7 +525,10 @@ class WinMLSession:
                 session_option_entries=self._active_session_option_entries,
                 provider_options=self._provider_options,
             )
-            with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
+            with (
+                _artifact_lock(self._onnx_path.parent, graph=self._onnx_path),
+                _suppress_native_output(),
+            ):
                 self._session = ort.InferenceSession(self._onnx_path, sess_options=so)
             self._running_model_path = self._onnx_path
             _dev = self._ep_device.device
@@ -559,7 +563,11 @@ class WinMLSession:
 
         if not self._persist_jit:
             try:
-                with _artifact_lock(self._onnx_path.parent), _suppress_native_output():
+                with (
+                    _artifact_lock(self._onnx_path.parent, graph=self._onnx_path),
+                    _suppress_native_output(),
+                ):
+                    _check_selected_graph(self._onnx_path, self._selected_graph)
                     session = ort.InferenceSession(
                         str(self._onnx_path),
                         sess_options=_build_session_options(
@@ -597,7 +605,8 @@ class WinMLSession:
 
         # Pin the source before inspecting it or taking the cache lease. Keep it
         # stable through the native open, including fallback to the original graph.
-        with _artifact_lock(self._onnx_path.parent):
+        with _artifact_lock(self._onnx_path.parent, graph=self._onnx_path):
+            _check_selected_graph(self._onnx_path, self._selected_graph)
             if is_compiled_onnx(self._onnx_path):
                 # Input model is already an EPContext — use it directly.
                 logger.info("Model already compiled (EPContext), skipping ModelCompiler")
@@ -1313,7 +1322,7 @@ class WinMLSession:
         try:
             import onnx as _onnx
 
-            with _artifact_lock(onnx_path.parent):
+            with _artifact_lock(onnx_path.parent, graph=onnx_path):
                 model = _onnx.load(str(onnx_path), load_external_data=False)
             return {n.name: n.op_type for n in model.graph.node if n.name and n.op_type}
         except Exception as e:
@@ -1596,7 +1605,10 @@ class WinMLSession:
                 return None
 
             try:
-                with _artifact_lock(active_model_path.parent), _suppress_native_output():
+                with (
+                    _artifact_lock(active_model_path.parent, graph=active_model_path),
+                    _suppress_native_output(),
+                ):
                     self._session = ort.InferenceSession(
                         active_model_path,
                         sess_options=_build_session_options(
@@ -1631,7 +1643,10 @@ class WinMLSession:
                     session_option_entries=desired_sess_entries,
                     provider_options=new_prov,
                 )
-                with _artifact_lock(active_model_path.parent), _suppress_native_output():
+                with (
+                    _artifact_lock(active_model_path.parent, graph=active_model_path),
+                    _suppress_native_output(),
+                ):
                     self._session = ort.InferenceSession(active_model_path, sess_options=so)
                 self._provider_options = new_prov
                 self._active_session_option_entries = desired_sess_entries
@@ -1732,7 +1747,7 @@ class WinMLSession:
         if self._io_config is None:
             from ..onnx import load_onnx
 
-            with _artifact_lock(self._onnx_path.parent):
+            with _artifact_lock(self._onnx_path.parent, graph=self._onnx_path):
                 model = load_onnx(self._onnx_path, load_weights=False, validate=False)
                 value_ranges = self._load_input_value_ranges()
             self._io_config = get_io_config(model)

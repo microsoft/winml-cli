@@ -21,12 +21,6 @@ from winml.modelkit.compiler import CompileResult
 from winml.modelkit.config import WinMLBuildConfig
 
 
-@pytest.fixture
-def isolated_artifact_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep competing readers and writers local to a single test."""
-    monkeypatch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path / "locks"))
-
-
 def _config() -> WinMLBuildConfig:
     """Minimal config with autoconf enabled and no optim flags."""
     config = WinMLBuildConfig.from_dict(
@@ -251,7 +245,6 @@ def test_first_build_only_publishes_complete_stages(tmp_path: Path, failure: boo
         assert final.is_file()
 
 
-@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_concurrent_build_waits_for_stage_to_restore_cwd(tmp_path: Path, monkeypatch) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import chdir
@@ -342,6 +335,89 @@ def test_first_build_refreshes_stale_task_manifest(tmp_path: Path) -> None:
     ) as work:
         _save_graph(work / "model.onnx")
     assert WinMLManifest.load(previous).task == config.loader.task
+
+
+def test_rebuild_cannot_keep_a_concurrently_created_manifest(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _build_workspace
+    from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
+
+    config = _config()
+    config.compile = None
+    manifest = tmp_path / MANIFEST_FILENAME
+    final = tmp_path / "model.onnx"
+    with (
+        pytest.raises(ValueError, match="manifest changed"),
+        _build_workspace(tmp_path, prefix="", stage_prefix="", config=config, rebuild=True) as work,
+    ):
+        _save_graph(work / final.name)
+        _save_graph(final, "winner.bin")
+        winner = onnx.load(final)
+        WinMLManifest(task="image-classification", final_artifact=final.name).save(manifest)
+    assert onnx.load(final) == winner
+    assert WinMLManifest.load(manifest).task == "image-classification"
+
+
+def test_nested_publication_respects_child_recovery(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+    from winml.modelkit.utils.manifest import _PUBLICATION_MARKER
+
+    child = tmp_path / "child"
+    child.mkdir()
+    marker = child / _PUBLICATION_MARKER
+    marker.touch()
+    with (
+        pytest.raises(RuntimeError, match="Unfinished model publication"),
+        _StagedRebuild(tmp_path, set(), set(), set()).stage() as work,
+    ):
+        (work / child.name).mkdir()
+        (work / child.name / "context.bin").touch()
+    assert list(child.iterdir()) == [marker]
+    assert not (tmp_path / _PUBLICATION_MARKER).exists()
+
+
+def test_stale_graph_has_a_sibling_alias(tmp_path: Path) -> None:
+    from winml.modelkit.build.common import _StagedRebuild
+
+    output = tmp_path / "out"
+    output.mkdir()
+    target = output / "quantized.onnx"
+    _save_graph(target)
+    alias = tmp_path / "other" / "neighbor.onnx"
+    alias.parent.mkdir()
+    alias.symlink_to(target)
+    original = onnx.load(alias)
+    with (
+        pytest.raises(ValueError, match="protected file"),
+        _StagedRebuild(output, set(), {target}, set()).stage(),
+    ):
+        pass
+    assert onnx.load(alias) == original
+
+
+@pytest.mark.parametrize("existing", [None, "model.mlir", "model.mlir.data", "model_metadata.json"])
+def test_cached_conversion_requires_current_ownership(tmp_path: Path, existing: str | None) -> None:
+    from contextlib import nullcontext
+
+    from winml.modelkit.build.common import _StagedRebuild
+
+    source = tmp_path / "model.onnx"
+    _save_graph(source)
+    targets = {tmp_path / name for name in ("model.mlir", "model.mlir.data", "model_metadata.json")}
+    original = source.read_bytes()
+    if existing:
+        (tmp_path / existing).write_bytes(original)
+    for content in (original[::-1], original):
+        plan = _StagedRebuild(tmp_path, set(), targets, set(), source=source, verify_snapshot=True)
+        with (
+            pytest.raises(ValueError, match="unowned conversion") if existing else nullcontext(),
+            plan.stage() as work,
+        ):
+            for target in targets:
+                (work / target.name).write_bytes(content)
+        if existing:
+            assert (tmp_path / existing).read_bytes() == original
+            break
+        assert all(target.read_bytes() == content for target in targets)
 
 
 def test_competing_first_build_reports_retry(tmp_path: Path) -> None:
@@ -532,7 +608,6 @@ def test_provider_outputs_keep_relative_paths_and_existing_source(tmp_path: Path
     assert not (tmp_path / "nested" / "provider.lock").exists()
 
 
-@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_snapshot_holds_directory_lock_but_releases_it_for_compilation(tmp_path: Path) -> None:
     from filelock import Timeout
 
@@ -615,9 +690,9 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
 
     from winml.modelkit.utils.manifest import _artifact_lock
 
-    def publication_lock(path: Path, *, publish: bool = False):
+    def publication_lock(path: Path, *, publish: bool = False, graph: Path | None = None):
         if not publish:
-            return _artifact_lock(path)
+            return _artifact_lock(path, graph=graph)
         # Complete a different build after preflight but before acquiring the lock.
         locks.append(path)
         if len(locks) == 1:
@@ -630,7 +705,7 @@ def test_rebuild_rechecks_other_cache_keys_under_publication_lock(
                     skip_optimize=True,
                     rebuild=other_rebuild,
                 )
-        return _artifact_lock(path, publish=True)
+        return _artifact_lock(path, publish=True, graph=graph)
 
     with (
         patch("winml.modelkit.build.common.compile_onnx", side_effect=_compile_bundle),
@@ -1074,7 +1149,6 @@ def test_optional_copy_cannot_replace_concurrent_cache_entry(tmp_path: Path) -> 
     assert not (output / "model.onnx").exists()
 
 
-@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_cleanup_failure_keeps_publication_result(tmp_path: Path, caplog) -> None:
     from filelock import Timeout
 
@@ -1108,6 +1182,8 @@ def test_publication_lock_is_independent_of_the_worker_temp_dir(
 
     from winml.modelkit.utils.manifest import _artifact_lock, _artifact_lock_path
 
+    monkeypatch.delenv("WINML_ARTIFACT_LOCK_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     original = _artifact_lock_path()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -1117,7 +1193,6 @@ def test_publication_lock_is_independent_of_the_worker_temp_dir(
     assert not list(scratch.iterdir())
 
 
-@pytest.mark.usefixtures("isolated_artifact_lock")
 @pytest.mark.parametrize("alias", [False, True])
 def test_model_reader_waits_for_complete_publication(tmp_path: Path, alias: bool) -> None:
     from concurrent.futures import ThreadPoolExecutor
@@ -1148,7 +1223,6 @@ def test_model_reader_waits_for_complete_publication(tmp_path: Path, alias: bool
         assert future.result(timeout=10) == expected
 
 
-@pytest.mark.usefixtures("isolated_artifact_lock")
 def test_publication_excludes_nested_writers_but_permits_concurrent_readers(tmp_path: Path) -> None:
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

@@ -73,7 +73,7 @@ def test_onnx_routing_waits_for_publication(tmp_path: Path) -> None:
     ):
         lock.return_value.__enter__.side_effect = model.touch
         engine.load(model)
-        lock.assert_called_once_with(tmp_path)
+        lock.assert_called_once_with(tmp_path, graph=model)
         load.assert_called_once()
         load_hf.assert_not_called()
 

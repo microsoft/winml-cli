@@ -21,6 +21,14 @@ import pytest
 from onnx import TensorProto
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolate_artifact_lock(tmp_path_factory: pytest.TempPathFactory):
+    """Keep tests and their child processes off the developer's lock database."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("WINML_ARTIFACT_LOCK_DIR", str(tmp_path_factory.mktemp("artifact-locks")))
+        yield
+
+
 # =============================================================================
 # WINML EP INITIALIZATION GUARD
 # =============================================================================

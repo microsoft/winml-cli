@@ -93,9 +93,12 @@ class TestFromOnnx:
             assert not hasattr(_active_lock, "publishing")
             from onnx import load
 
+            before = fake_onnx.stat()
             graph = load(fake_onnx)
-            graph.doc_string = "new generation"
+            graph.graph.name = graph.graph.name[::-1]
             save_model(graph, fake_onnx)
+            os.utime(fake_onnx, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert fake_onnx.stat().st_size == before.st_size
             return build_onnx_model(**kwargs)
 
         with (
@@ -526,12 +529,22 @@ class TestFromPretrainedDelegatesToFromOnnx:
     """Test that from_pretrained delegates .onnx files to from_onnx."""
 
     def test_delegates_onnx_to_from_onnx(
-        self, fake_onnx: Path, tmp_path: Path, cpu_ep_device: EPDeviceTarget
+        self, fake_onnx: Path, cpu_ep_device: EPDeviceTarget, monkeypatch: pytest.MonkeyPatch
     ):
-        """from_pretrained with .onnx file delegates to from_onnx."""
-        with patch.object(WinMLAutoModel, "from_onnx") as mock_from_onnx:
-            mock_from_onnx.return_value = MagicMock()
+        """Classify the file under a read lock, then release it before building."""
+        from winml.modelkit.utils.manifest import _active_lock
+        from winml.modelkit.utils.model_input import classify_model_input
 
+        def classify(value):
+            assert _active_lock.publishing is False
+            return classify_model_input(value)
+
+        def delegate(**kwargs):
+            assert not hasattr(_active_lock, "publishing")
+            return MagicMock()
+
+        monkeypatch.setattr("winml.modelkit.utils.model_input.classify_model_input", classify)
+        with patch.object(WinMLAutoModel, "from_onnx", side_effect=delegate) as mock_from_onnx:
             WinMLAutoModel.from_pretrained(
                 str(fake_onnx),
                 cpu_ep_device,
@@ -746,10 +759,10 @@ class TestFromPretrainedBuildConfigTarget:
 
 
 class TestFromOnnxCacheDirAndKey:
-    """Verify from_onnx uses metadata-addressed model dirs and passes cache_key."""
+    """Verify from_onnx uses content-addressed model dirs and passes cache_key."""
 
-    def test_uses_metadata_hash_for_model_dir(self, fake_onnx: Path, tmp_path: Path):
-        """from_onnx uses the ONNX metadata hash as model_id for get_model_dir."""
+    def test_uses_content_hash_for_model_dir(self, fake_onnx: Path, tmp_path: Path):
+        """The cache and staging validator must use the same source identity."""
         from winml.modelkit.onnx import get_onnx_model_hash
 
         with (
@@ -775,8 +788,9 @@ class TestFromOnnxCacheDirAndKey:
 
         mock_get_model_dir.assert_called_once()
         model_id_arg = mock_get_model_dir.call_args.args[0]
-        expected_hash = get_onnx_model_hash(fake_onnx)
+        expected_hash = get_onnx_model_hash(fake_onnx, strict=True)
         assert model_id_arg == f"onnx-{expected_hash}"
+        assert mock_build.call_args.kwargs["_expected_source_hash"] == expected_hash
         assert model_id_arg != str(fake_onnx.resolve())
 
     def test_replacing_same_path_metadata_gets_different_model_dir(self, tmp_path: Path):
@@ -833,37 +847,23 @@ class TestFromOnnxCacheDirAndKey:
 
         assert get_onnx_model_hash(onnx_path) != original_hash
 
-    def test_missing_external_data_does_not_crash_cache_resolution(
-        self, fake_onnx: Path, tmp_path: Path
-    ):
-        """Missing external data sidecars do not crash from_onnx cache-dir resolution."""
+    def test_missing_external_data_prevents_cache_reuse(self, fake_onnx: Path, cpu_ep_device):
+        """A missing weight permits a metadata probe but cannot establish a cache hit."""
+        from winml.modelkit.onnx import get_onnx_model_hash
+
         with (
             patch("winml.modelkit.onnx.is_compiled_onnx", return_value=False),
             patch("winml.modelkit.onnx.is_quantized_onnx", return_value=False),
             patch(
-                "winml.modelkit.onnx.external_data.get_external_data_files",
-                return_value=["missing.data"],
-            ),
-            patch(
-                "winml.modelkit.session.resolve_device",
-                return_value=EPDeviceTarget(ep="CPUExecutionProvider", device="cpu"),
+                "winml.modelkit.onnx.external_data._rebuild_dependencies",
+                return_value=({"missing.data"}, set()),
             ),
             patch("winml.modelkit.build.build_onnx_model") as mock_build,
-            patch("winml.modelkit.models.auto.get_winml_class") as mock_get_class,
-            patch("winml.modelkit.models.auto.get_model_dir") as mock_get_model_dir,
         ):
-            mock_build.return_value = _make_build_result(tmp_path)
-            mock_get_class.return_value = lambda **kw: MagicMock()
-            mock_get_model_dir.return_value = tmp_path / "model_dir"
-
-            WinMLAutoModel.from_onnx(
-                fake_onnx,
-                task="image-classification",
-                device="cpu",
-            )
-
-        mock_get_model_dir.assert_called_once()
-        assert mock_get_model_dir.call_args.args[0].startswith("onnx-")
+            assert get_onnx_model_hash(fake_onnx)
+            with pytest.raises(FileNotFoundError, match=r"missing.data"):
+                WinMLAutoModel.from_onnx(fake_onnx, ep_device=cpu_ep_device)
+        mock_build.assert_not_called()
 
     def test_passes_cache_key_to_build_onnx_model(self, fake_onnx: Path, tmp_path: Path):
         """from_onnx computes and passes a cache_key to build_onnx_model."""
@@ -920,7 +920,9 @@ class TestFromOnnxCacheDirAndKey:
         from winml.modelkit.cache import get_cache_key
 
         call_kwargs = mock_build.call_args.kwargs
-        assert call_kwargs["cache_key"] == get_cache_key("onnx", "feedfacefeedface")
+        assert call_kwargs["cache_key"] == get_cache_key(
+            "onnx", "feedfacefeedface", {"onnx_analysis": (True, "cpu", "cpu", False)}
+        )
 
     def test_build_controls_change_cache_key(self, fake_onnx: Path, tmp_path: Path):
         """Artifact-changing build controls must produce distinct shared-helper keys."""
@@ -965,12 +967,12 @@ class TestFromOnnxCacheDirAndKey:
         assert skip_opt_key == get_cache_key(
             task_abbrev,
             config_hash,
-            {"skip_optimize": True},
+            {"skip_optimize": True, "onnx_analysis": (True, "cpu", "cpu", False)},
         )
         assert no_analyze_key == get_cache_key(
             task_abbrev,
             config_hash,
-            {"hack_max_optim_iterations": 0},
+            {"hack_max_optim_iterations": 0, "onnx_analysis": (True, "cpu", "cpu", False)},
         )
         assert skip_opt_key != no_analyze_key
 

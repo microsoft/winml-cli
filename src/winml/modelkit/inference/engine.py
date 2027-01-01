@@ -139,7 +139,7 @@ def _resolve_model_path(model_path: str | Path) -> tuple[str, bool]:
     path = Path(value).expanduser()
     if path.suffix == ".onnx" and path.parent.is_dir():
         # A missing graph during replacement can look like a Hub reference.
-        with _artifact_lock(path.parent):
+        with _artifact_lock(path.parent, graph=path):
             source = classify_model_input(value)
             if source.kind is not ModelInputKind.HUB_ONNX:
                 return source.local_path or value, path.is_file()
@@ -1080,7 +1080,7 @@ class InferenceEngine:
         ep_device = _resolve_ep_device(device=device, ep=ep)
         # A rebuild manages its own output lock. Only a direct load needs the
         # source directory protected through configuration and model creation.
-        with _artifact_lock(onnx_path.parent) if skip_build else nullcontext():
+        with _artifact_lock(onnx_path.parent, graph=onnx_path) if skip_build else nullcontext():
             self._model = WinMLAutoModel.from_onnx(
                 onnx_path, task=task, ep_device=ep_device, skip_build=skip_build
             )
