@@ -2322,6 +2322,40 @@ class TestBuildPipelineStageControls:
         assert other.read_bytes() == original
         assert previous.read_bytes() == (tmp_path / "input.onnx").read_bytes()
 
+    def test_onnx_cache_uses_weights_beside_graph_link(self, tmp_path, monkeypatch, payloads):
+        import numpy as np
+        import onnx
+
+        from winml.modelkit.cache import get_model_dir
+        from winml.modelkit.onnx import get_onnx_model_hash
+
+        cache = tmp_path / "cache"
+        monkeypatch.setenv("WINML_CACHE_DIR", str(cache))
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps(self._config("onnx", "fp16")), encoding="utf-8")
+        source = tmp_path / "model.onnx"
+        self._write_model(source, "raw")
+        model = onnx.load(source)
+        values = np.arange(16, dtype=np.float32)
+        model.graph.initializer.append(onnx.numpy_helper.from_array(values, name="weights"))
+        onnx.save_model(
+            model, source, save_as_external_data=True, location="weights.bin", size_threshold=0
+        )
+        alias = tmp_path / "other" / source.name
+        alias.parent.mkdir()
+        alias.symlink_to(source)
+        values[::-1].tofile(alias.parent / "weights.bin")
+
+        args = ["-c", str(config), "--use-cache", "--ep", "cpu", "--no-optimize", "--no-quant"]
+        for path in (source, alias):
+            result = _invoke([*args, "-m", str(path)])
+            assert result.exit_code == 0, result.output
+            directory = get_model_dir(f"onnx-{get_onnx_model_hash(path)}", cache_dir=cache)
+            (artifact,) = directory.glob("*_model.onnx")
+            assert onnx.load(artifact) == onnx.load(path)
+        assert payloads["compile"].call_count == 2
+        assert get_onnx_model_hash(source, strict=True) != get_onnx_model_hash(alias, strict=True)
+
     @pytest.mark.parametrize("absolute", [False, True])
     def test_onnx_cache_separates_controls_and_tasks(
         self, tmp_path, payloads, monkeypatch, absolute

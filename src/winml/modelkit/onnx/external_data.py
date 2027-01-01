@@ -178,7 +178,9 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
             referenced sidecar is unavailable. Cache identities should use
             strict mode so uncertainty forces a rebuild instead of a false hit.
     """
-    model_path = Path(model_path).resolve()
+    # The hash helpers resolve each file individually. ONNX looks for weights
+    # beside the supplied graph link, even when its target lives elsewhere.
+    model_path = Path(model_path)
     hash_obj = hashlib.sha256()
     if strict:
         _update_hash_from_path_content(hash_obj, model_path)
