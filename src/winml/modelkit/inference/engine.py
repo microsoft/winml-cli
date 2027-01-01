@@ -302,6 +302,8 @@ class InferenceEngine:
         self._device: str = "auto"
         self._ep: str | None = None
         self._model_path: str | None = None  # original arg for reload()
+        self._skip_build = True
+        self._allow_unsupported_nodes = False
         self._request_count: int = 0
         self._last_request_at: datetime | None = None
         self._load_start: float = time.time()
@@ -356,6 +358,8 @@ class InferenceEngine:
         self._model_path = str(model_path)
         self._ep = ep
         self._device = device
+        self._skip_build = skip_build
+        self._allow_unsupported_nodes = allow_unsupported_nodes
         self._load_start = time.time()
 
         path = Path(model_path)
@@ -437,6 +441,8 @@ class InferenceEngine:
         self._model_path = str(model_path)
         self._device = device
         self._ep = ep
+        self._skip_build = True
+        self._allow_unsupported_nodes = False
 
         path = Path(model_path)
 
@@ -487,6 +493,8 @@ class InferenceEngine:
             task=self._task,
             device=self._device,
             ep=self._ep,
+            skip_build=self._skip_build,
+            allow_unsupported_nodes=self._allow_unsupported_nodes,
         )
 
     def switch_ep(self, ep: str) -> None:

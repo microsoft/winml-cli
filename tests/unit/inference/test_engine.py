@@ -345,6 +345,30 @@ class TestImageToTextInvocation:
 
 
 class TestLoadForwardsAllowUnsupportedNodes:
+    @pytest.mark.parametrize(
+        "loader,option,value",
+        [
+            ("_load_from_onnx", "skip_build", False),
+            ("_load_from_hf", "allow_unsupported_nodes", True),
+        ],
+    )
+    def test_reload_preserves_build_options(self, tmp_path, loader, option, value):
+        engine = InferenceEngine()
+        source = tmp_path / "input.onnx"
+        source.touch()
+        model = source if loader == "_load_from_onnx" else "test/model"
+        with (
+            patch.object(engine, loader) as load,
+            patch.object(engine, "_create_pipeline", return_value=None),
+        ):
+            engine.load(model, **{option: value})
+            engine.unload()
+            engine.reload()
+            engine.switch_ep("cpu")
+
+        assert [call.kwargs[option] for call in load.call_args_list] == [value] * 3
+        assert load.call_args.kwargs["ep"] == "cpu"
+
     def test_load_from_onnx_forwards_skip_build(self) -> None:
         """``skip_build`` reaches WinMLAutoModel.from_onnx unchanged."""
         engine = InferenceEngine()
