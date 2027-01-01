@@ -95,7 +95,7 @@ def export_pytorch(
     )
     with warnings.catch_warnings(), ExitStack() as stack:
         warnings.filterwarnings("ignore")
-        staged = output_path
+        staged = None
         if normalize:
             # Keep the monitor on the requested path but publish just one bundle.
             workspace = stack.enter_context(tempfile.TemporaryDirectory(dir=output_path.parent))
@@ -110,7 +110,7 @@ def export_pytorch(
             **kwargs,
         )
 
-        if normalize:
+        if staged is not None:
             from ..onnx import copy_onnx_model
 
             normalized = staged.with_name(f"normalized_{staged.name}")

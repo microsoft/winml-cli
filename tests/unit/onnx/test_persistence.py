@@ -1204,13 +1204,14 @@ class TestSaveOnnx:
 class TestCleanupOnnx:
     """Tests for cleanup_onnx."""
 
-    def test_retire_only_weights_exclusive_to_previous_graph(self, tmp_path):
+    @pytest.mark.parametrize("suffix", [".onnx", ".pb"])
+    def test_retire_only_weights_exclusive_to_previous_graph(self, tmp_path, suffix):
         live = tmp_path / "model.onnx"
         save_onnx(_make_model_with_initializer(), live, threshold_size=0)
         first = live.read_bytes()
         retired = tmp_path / "previous.onnx"
         retired.write_bytes(first)
-        neighbor = tmp_path / "neighbor.onnx"
+        neighbor = tmp_path / f"neighbor{suffix}"
         neighbor.write_bytes(first)
         expected = load_onnx(neighbor)
         (initial,) = get_external_data_files(live)
@@ -1796,6 +1797,27 @@ def _restrict_test_file(target: Path) -> None:
     # the two test policies distinct without granting anyone access.
     _permissions(target, "/inheritance:d")
     _permissions(target, "/deny", "*S-1-5-7:(R)")
+
+
+def test_inline_edits_cannot_discard_weight_permissions(tmp_path):
+    import os
+
+    path = tmp_path / "model.onnx"
+    model = _make_model_with_initializer()
+    data = model.graph.initializer[0].raw_data
+    save_onnx(model, path, threshold_size=0)
+    weights = path.with_suffix(".onnx.data")
+    if os.name == "nt":
+        _restrict_test_file(weights)
+    else:
+        path.chmod(0o644)
+        weights.chmod(0o600)
+    assert _permissions(path) != _permissions(weights)
+    original = path.read_bytes(), weights.read_bytes()
+    model.graph.initializer[0].raw_data = data
+    with pytest.raises(ONNXSaveError, match="different access controls"):
+        save_onnx(model, path)
+    assert (path.read_bytes(), weights.read_bytes()) == original
 
 
 def test_external_write_rejects_incompatible_weight_permissions(tmp_path):

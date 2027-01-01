@@ -108,10 +108,11 @@ updates, keep a copy of the previous graph in the same directory under a
 distinct `.onnx` filename before replacing it. Copy just the graph, preserving
 the original references.
 
-After readers and writers have stopped, confirm that no other directory or
-runtime uses the old files. Call `cleanup_onnx` on the saved graph copy. It
-checks neighboring ONNX graphs and removes only unshared files referenced by
-the retired graph. If a neighbor cannot be inspected, it retains the weights.
+After readers and writers have stopped, check all references to the old files,
+including graphs with other extensions, subdirectories and other runtimes.
+Call `cleanup_onnx` on the saved graph copy only after confirming ownership.
+As an additional check, it inspects neighboring `.onnx` and `.pb` files for
+shared weights. If a neighbor cannot be inspected, it retains the weights.
 Do not delete files by wildcard or assume that a rebuild removes every old
 generation.
 

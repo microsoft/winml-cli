@@ -690,6 +690,19 @@ def save_onnx(
         selected.update((id(t), t) for t in loaded)
 
     try:
+        if existing is not None:
+            # A populated external tensor can fall back to inline storage.
+            # Do not silently broaden access by moving its bytes into the graph.
+            for tensor in inline_edits + loaded:
+                if id(tensor) in selected:
+                    continue
+                original = path.parent / ExternalDataInfo(tensor).location
+                if _access_policy(original.resolve()) != _access_policy(path):
+                    raise ONNXSaveError(
+                        "Cannot inline external weights with different access controls. "
+                        "Choose an unused sidecar location.",
+                        path=path,
+                    )
         if not selected:
             with _GraphFile.staged(path) as graph, _inline_tensor_edits(inline_edits + loaded):
                 onnx.save_model(model, graph)
@@ -725,8 +738,9 @@ def save_onnx(
 def cleanup_onnx(path: str | Path) -> list[Path]:
     """Retire an ONNX graph and its unshared weights in an idle model directory.
 
-    Call only after stopping readers and writers and checking references outside
-    this directory. A retained graph copy can identify a previous generation.
+    Call only after stopping readers and writers and checking all other references,
+    including nonstandard graph names and other directories. A retained graph copy
+    can identify a previous generation.
     Never infer ownership from a filename pattern.
 
     Args:
@@ -759,7 +773,7 @@ def cleanup_onnx(path: str | Path) -> list[Path]:
     protected: set[Path] = set()
     if data_locations:
         for peer in path.parent.iterdir():
-            if peer == path or peer.suffix.lower() != ".onnx":
+            if peer == path or peer.suffix.lower() not in {".onnx", ".pb"}:
                 continue
             try:
                 other = onnx.load(peer, load_external_data=False)
