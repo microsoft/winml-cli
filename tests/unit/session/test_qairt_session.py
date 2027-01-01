@@ -11,8 +11,9 @@ QAIRT SDK or QNN EP. All external dependencies are mocked.
 from __future__ import annotations
 
 import json
+import platform
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -82,6 +83,51 @@ class TestResolveSdkPath:
 
         with pytest.raises(FileNotFoundError, match="QAIRT SDK path not found"):
             WinMLQairtSession(onnx_path=simple_matmul_onnx)
+
+
+class TestQairtEnvironment:
+    @pytest.mark.parametrize("initial_setup", ["interrupted", "older_requirements"])
+    def test_repairs_incomplete_environment_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_setup: str
+    ) -> None:
+        from winml.modelkit.session.qairt import qairt_session
+        from winml.modelkit.utils import python_env
+
+        requirements = qairt_session.QAIRT_DEPENDENCIES
+        version = ".".join(platform.python_version_tuple()[:2])
+        installed: set[str] = set()
+        interrupted = initial_setup == "interrupted"
+
+        def run(args: list[str], **kwargs) -> CompletedProcess:
+            nonlocal interrupted
+            if args[1] == "venv":
+                scripts = Path(args[2]) / "Scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "python.exe").touch()
+            elif args[1] == "--version":
+                return CompletedProcess(args, 0, stdout=f"Python {platform.python_version()}")
+            elif args[1:3] == ["pip", "install"]:
+                if interrupted:
+                    interrupted = False
+                    raise CalledProcessError(1, args, stderr=b"install interrupted")
+                assert installed != set(requirements), "reinstalled unchanged requirements"
+                installed.update(args[5:])
+            else:
+                pytest.fail(f"Unexpected command {args}")
+            return CompletedProcess(args, 0)
+
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: tmp_path / "uv.exe")
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        if interrupted:
+            with pytest.raises(RuntimeError, match="install interrupted"):
+                python_env.ensure_venv(tmp_path, "venv-winml", version, requirements)
+        else:
+            python_env.ensure_venv(tmp_path, "venv-winml", version, requirements[:-1])
+
+        interpreter = python_env.ensure_venv(tmp_path, "venv-winml", version, requirements)
+        assert interpreter.is_file()
+        assert installed == set(requirements)
+        assert python_env.ensure_venv(tmp_path, "venv-winml", version, requirements) == interpreter
 
 
 class TestCompileIdempotency:
