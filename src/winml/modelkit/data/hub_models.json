@@ -24,7 +24,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -56,7 +56,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -88,7 +88,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -120,7 +120,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -152,7 +152,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -184,7 +184,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -216,7 +216,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -248,7 +248,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -280,7 +280,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -312,7 +312,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -344,7 +344,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -376,7 +376,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -408,7 +408,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -440,7 +440,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -472,7 +472,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -504,7 +504,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -536,7 +536,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -568,7 +568,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -600,7 +600,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -632,7 +632,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -664,7 +664,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -696,7 +696,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -728,7 +728,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -760,7 +760,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -792,7 +792,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -824,7 +824,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -856,7 +856,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -888,7 +888,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -920,7 +920,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -952,7 +952,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -984,7 +984,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1016,7 +1016,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1048,7 +1048,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1080,7 +1080,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1112,7 +1112,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1144,7 +1144,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1176,7 +1176,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1208,7 +1208,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1240,7 +1240,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1272,7 +1272,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1304,7 +1304,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1336,7 +1336,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [
@@ -1368,7 +1368,7 @@
         "vitisai": [
           "NPU"
         ],
-        "trtrtx": [
+        "nvtensorrtrtx": [
           "GPU"
         ],
         "migraphx": [

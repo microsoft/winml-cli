@@ -21,11 +21,13 @@ from winml.modelkit.commands.catalog import (
     _filter_models,
     _fmt_model_id,
     _fmt_size,
+    _load_catalog,
     _make_ep_col_fn_for_device,
     _make_ep_col_fn_for_ep,
     _type_color,
     catalog,
 )
+from winml.modelkit.utils import normalize_ep_name
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +343,17 @@ def test_catalog_real_catalog_loads(runner, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_catalog_ep_keys_are_routable(runner: CliRunner) -> None:
+    """Every packaged EP key and its full provider name must select the advertised models."""
+    models = _load_catalog()["models"]
+    for alias in sorted({key for model in models for key in model["supported_eps"]}):
+        expected = {model["model_id"] for model in models if alias in model["supported_eps"]}
+        for ep in (alias, normalize_ep_name(alias)):
+            result = runner.invoke(catalog, ["--ep", ep, "--format", "json"])
+            assert result.exit_code == 0, result.output
+            assert {model["model_id"] for model in json.loads(result.output)} == expected
+
+
 def test_filter_by_ep_none_returns_all():
     result = _filter_by_ep(MINIMAL_CATALOG["models"], None)
     assert len(result) == 4
@@ -585,6 +598,17 @@ def test_cli_device_filter_shows_eps_col(runner, patched_catalog):
     result = runner.invoke(catalog, ["--device", "NPU"])
     assert result.exit_code == 0
     assert "EPs" in result.output
+
+
+@pytest.mark.parametrize("device", ["CPU", "GPU", "NPU"])
+def test_catalog_matches_device_on_the_requested_provider(runner, patched_catalog, device):
+    models = MINIMAL_CATALOG["models"]
+    for alias in sorted({key for model in models for key in model["supported_eps"]}):
+        expected = [model for model in models if device in model["supported_eps"].get(alias, [])]
+        for ep in (alias, normalize_ep_name(alias)):
+            result = runner.invoke(catalog, ["--ep", ep, "--device", device, "--format", "json"])
+            assert result.exit_code == 0, result.output
+            assert json.loads(result.output) == expected, (ep, device)
 
 
 def test_cli_ep_and_device_hides_extra_col(runner, patched_catalog):
