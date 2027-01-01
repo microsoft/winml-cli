@@ -277,6 +277,31 @@ class TestWeightAdjustment:
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
 
+    @pytest.mark.parametrize("shadow", [False, True])
+    def test_outer_pattern_with_nested_constant(self, shadow):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        epsilon = graph.initializer[1]
+        name = epsilon.name if shadow else "local"
+        constant = helper.make_node("Constant", [], [name], value=epsilon)
+        if shadow:
+            epsilon.CopyFrom(numpy_helper.from_array(np.asarray(1, np.float32), epsilon.name))
+        value = helper.make_tensor_value_info("value", TensorProto.FLOAT, [])
+        identity = helper.make_node("Identity", [name], [value.name])
+        branch = helper.make_graph([constant, identity], "branch", [], [value])
+        graph.initializer.append(numpy_helper.from_array(np.asarray(True), "condition"))
+        graph.node.append(
+            helper.make_node(
+                "If", ["condition"], ["choice"], then_branch=branch, else_branch=branch
+            )
+        )
+        if shadow:
+            # Conflicting definitions violate ONNX SSA. Leave unchecked graphs untouched.
+            original = model.SerializeToString()
+            assert _apply_fusion(model).SerializeToString() == original
+        else:
+            _assert_no_fusion(model)
+
     def test_loop_input_shadows_outer_initializer(self):
         body = _make_rmsnorm_model(hidden_size=2, seq_len=2).graph
         # Axis 2 is last for the outer initializer but not the Loop state.

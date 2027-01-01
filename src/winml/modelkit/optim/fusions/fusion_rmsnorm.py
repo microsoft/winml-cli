@@ -55,10 +55,8 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
     def __init__(self, model: OnnxModel) -> None:
         super().__init__(model, "LpNormalization", "Mul", "FuseRMSNorm")
         self._graph_inputs = {value.name for value in model.graph().input}
-        self._main_outputs = (
-            model.output_name_to_node(exclude_subgraphs=True) if len(model.graphs()) > 1 else None
-        )
-        self._fused_shapes: dict[tuple[str, str], list[int | str]] = {}
+        self._has_subgraphs = len(model.graphs()) > 1
+        self._fused_shapes: dict[str, list[int | str]] = {}
 
     def fuse(
         self,
@@ -67,11 +65,10 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         output_name_to_node: dict[str, NodeProto],
     ) -> None:
         """Match RMSNorm pattern and replace with LpNormalization."""
-        # ORT's shape lookup uses the main graph. A nested input can shadow an outer name.
-        if self._main_outputs is not None:
-            if self._main_outputs.get(node.output[0]) is not node:
-                return
-            output_name_to_node = self._main_outputs
+        # ORT looks up shapes on the main graph but searches all graphs for constants.
+        # With subgraphs, even an outer match can pick up a shadowed name.
+        if self._has_subgraphs:
+            return
 
         # The weight Mul: Mul(weight_initializer, normalized_output)
         weight_index = self._find_weight_input(node)
@@ -104,7 +101,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
         # A prior fusion preserves shape even if value_info leaves a dimension symbolic.
         shape = self.model.get_shape(root_input)
-        cached = self._fused_shapes.get((self.this_graph_name, root_input))
+        cached = self._fused_shapes.get(root_input)
         if cached is not None:
             if shape is not None and (
                 len(shape) != len(cached)
@@ -203,7 +200,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         self.nodes_to_add.extend([l2norm_node, new_mul])
         self.node_name_to_graph_name[l2norm_name] = self.this_graph_name
         self.node_name_to_graph_name[new_mul_name] = self.this_graph_name
-        self._fused_shapes[self.this_graph_name, node.output[0]] = shape
+        self._fused_shapes[node.output[0]] = shape
 
         self.increase_counter("RMSNorm")
 
