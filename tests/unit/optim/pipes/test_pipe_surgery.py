@@ -347,6 +347,303 @@ class TestSurgeryPipeIntegration:
         assert PIPES[-1].name == "surgery"
 
 
+class TestRemoveIsNaNInAttentionMask:
+    @staticmethod
+    def _model(fill: np.ndarray, *, reverse: bool = False) -> onnx.ModelProto:
+        from onnx import TensorProto, helper
+
+        shape = (1, 4)
+        branches = ["prob", "fill"] if reverse else ["fill", "prob"]
+        out_shape = np.broadcast_shapes(shape, fill.shape)
+        graph = helper.make_graph(
+            [
+                helper.make_node("Softmax", ["logits"], ["prob"]),
+                helper.make_node("IsNaN", ["prob"], ["mask"]),
+                helper.make_node("Where", ["mask", *branches], ["guarded"]),
+                helper.make_node("Identity", ["guarded"], ["out"]),
+            ],
+            "softmax_guard",
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, shape)],
+            [helper.make_tensor_value_info("out", TensorProto.FLOAT, out_shape)],
+            initializer=[numpy_helper.from_array(fill, "fill")],
+        )
+        return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+
+    @staticmethod
+    def _rewrite(model: onnx.ModelProto) -> onnx.ModelProto:
+        onnx.checker.check_model(model, full_check=True)
+        config = SurgeryPipeConfig(remove_isnan_in_attention_mask=True)
+        result = SurgeryPipe().process(model, config)
+        onnx.checker.check_model(result, full_check=True)
+        return result
+
+    @staticmethod
+    def _session(model: onnx.ModelProto):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        return ort.InferenceSession(
+            model.SerializeToString(), options, providers=["CPUExecutionProvider"]
+        )
+
+    @pytest.mark.parametrize(
+        ("reverse", "fill_shape"), [(False, ()), (False, (4,)), (True, ()), (False, (3, 1))]
+    )
+    def test_only_removes_shape_preserving_zero_guard(self, reverse, fill_shape) -> None:
+        fill = np.zeros(fill_shape, dtype=np.float32)
+        model = self._model(fill, reverse=reverse)
+        result = self._rewrite(model)
+        logits = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
+        feeds = {"logits": logits}
+        np.testing.assert_array_equal(
+            self._session(result).run(None, feeds)[0], self._session(model).run(None, feeds)[0]
+        )
+        if not reverse and np.broadcast_shapes(logits.shape, fill.shape) == logits.shape:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize("fill_shape,constant", [((1,), False), ((4,), True), ((3, 1), False)])
+    def test_symbolic_batch_preserves_broadcast_shape(self, fill_shape, constant):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if len(fill_shape) == 1:
+            model.graph.output[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if constant:
+            fill = model.graph.initializer.pop()
+            model.graph.node.insert(
+                0, onnx.helper.make_node("Constant", [], [fill.name], value=fill)
+            )
+
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        rng = np.random.default_rng(7)
+        expands = False
+        for batch in (1, 3):
+            logits = rng.standard_normal((batch, 4), dtype=np.float32)
+            expected = original.run(None, {"logits": logits})[0]
+            assert np.isfinite(expected).all()
+            np.testing.assert_array_equal(rewritten.run(None, {"logits": logits})[0], expected)
+            expands |= expected.shape != logits.shape
+        if expands:
+            assert result == model
+        else:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize(
+        ("op_type", "fill_shape", "override"),
+        [("Reshape", (3, 1), (1, 4)), ("Expand", (3, 1), (1, 4)), ("Reshape", (1, 1), (4,))],
+    )
+    def test_overridable_shape_preserves_broadcast(self, op_type, fill_shape, override):
+        from winml.modelkit.optim import optimize_onnx
+
+        data = np.random.default_rng(7).standard_normal((3, 4), dtype=np.float32)
+        model = self._model(np.zeros(fill_shape, dtype=data.dtype))
+        graph = model.graph
+        graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.input.append(
+            onnx.helper.make_tensor_value_info("target", onnx.TensorProto.INT64, [None])
+        )
+        graph.initializer.append(
+            numpy_helper.from_array(np.asarray(data.shape, np.int64), "target")
+        )
+        graph.node[0].input[0] = "reshaped"
+        graph.node.insert(0, onnx.helper.make_node(op_type, ["logits", "target"], ["reshaped"]))
+        graph.node[-1].op_type = "Neg"
+        graph.output[0].type.tensor_type.shape.dim[0].Clear()
+        onnx.checker.check_model(model, full_check=True)
+
+        original = self._session(model)
+        result = optimize_onnx(model, remove_isnan_in_attention_mask=True)
+        rewritten = self._session(result)
+        for feeds in (
+            {"logits": data},
+            {"logits": data[:1], "target": np.asarray(override, np.int64)},
+        ):
+            expected = original.run(None, feeds)[0]
+            assert np.isfinite(expected).all()
+            np.testing.assert_array_equal(rewritten.run(None, feeds)[0], expected)
+
+    @pytest.mark.parametrize("ort_graph", [False, True])
+    def test_runtime_squeeze_preserves_output_rank(self, ort_graph):
+        from winml.modelkit.optim import optimize_onnx
+
+        model = self._model(np.zeros((1, 1), dtype=np.float32))
+        graph = model.graph
+        for value in (graph.input[0], graph.output[0]):
+            value.type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.node[0].input[0] = "squeezed"
+        graph.node.insert(0, onnx.helper.make_node("Squeeze", ["logits"], ["squeezed"]))
+        graph.node[-1].op_type = "Neg"
+        onnx.checker.check_model(model, full_check=True)
+
+        original = self._session(model)
+        result = optimize_onnx(
+            model, remove_isnan_in_attention_mask=True, ort_graph_optimization=ort_graph
+        )
+        rewritten = self._session(result)
+        rng = np.random.default_rng(7)
+        for batch in (1, 3):
+            feeds = {"logits": rng.standard_normal((batch, 4), dtype=np.float32)}
+            np.testing.assert_array_equal(
+                rewritten.run(None, feeds)[0], original.run(None, feeds)[0]
+            )
+
+    def test_overridable_zero_fill_keeps_guard(self):
+        fill = np.zeros((4,), dtype=np.float32)
+        model = self._model(fill)
+        model.graph.input.append(
+            onnx.helper.make_tensor_value_info("fill", onnx.TensorProto.FLOAT, fill.shape)
+        )
+        before = model.graph.SerializeToString()
+        original = self._session(model)
+        result = self._rewrite(model)
+        assert result.graph.SerializeToString() == before
+        feeds = {"logits": np.full((1, 4), np.nan, dtype=np.float32), "fill": np.ones_like(fill)}
+        np.testing.assert_array_equal(
+            self._session(result).run(None, feeds)[0], original.run(None, feeds)[0]
+        )
+
+    def test_unrelated_overridable_initializer_keeps_safe_rewrite(self):
+        model = self._model(np.zeros((4,), dtype=np.float32))
+        default = np.random.default_rng(7).standard_normal((1, 4), dtype=np.float32)
+        model.graph.initializer.append(numpy_helper.from_array(default, "bias"))
+        model.graph.input.append(
+            onnx.helper.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, default.shape)
+        )
+        model.graph.node[-1].op_type = "Add"
+        model.graph.node[-1].input.append("bias")
+        result = self._rewrite(model)
+        assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize(
+        "overridable,fill_shape", [(False, (4,)), (False, (3, 1)), (True, (3, 1))]
+    )
+    def test_initializer_logits_preserve_broadcast(self, overridable, fill_shape):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        rng = np.random.default_rng(7)
+        logits = rng.standard_normal((3 if overridable else 1, 4), dtype=np.float32)
+        model.graph.initializer.append(numpy_helper.from_array(logits, "logits"))
+        feeds: list[dict[str, np.ndarray]] = [{}]
+        if overridable:
+            model.graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+            # The default fits the fill, but an override can expand a one-row batch.
+            feeds.append({"logits": logits[:1]})
+        else:
+            del model.graph.input[0]
+
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        expands = False
+        for feed in feeds:
+            expected = original.run(None, feed)[0]
+            np.testing.assert_array_equal(rewritten.run(None, feed)[0], expected)
+            expands |= expected.shape != feed.get("logits", logits).shape
+        if expands:
+            assert result == model
+        else:
+            assert not {"IsNaN", "Where"}.intersection(node.op_type for node in result.graph.node)
+
+    @pytest.mark.parametrize(
+        "opset,axis,fill_shape,removed",
+        [
+            (12, 1, (1, 1), True),
+            (12, -1, (1, 1), False),
+            (13, -1, (1, 1), False),
+            (17, -1, (1,), True),
+            (17, 1, (1, 1), True),
+            (17, -2, (1, 1), True),
+            (17, -1, (3, 1), False),
+        ],
+    )
+    def test_intermediate_logits_with_singleton_fill(self, opset, axis, fill_shape, removed):
+        model = self._model(np.zeros(fill_shape, dtype=np.float32))
+        model.opset_import[0].version = opset
+        graph = model.graph
+        graph.input[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        if fill_shape[0] == 1:
+            graph.output[0].type.tensor_type.shape.dim[0].dim_param = "batch"
+        graph.input.append(onnx.helper.make_tensor_value_info("bias", onnx.TensorProto.FLOAT, [4]))
+        # Exercise the installed schema's default by omitting the attribute when possible.
+        schema = onnx.defs.get_schema(graph.node[0].op_type, opset)
+        if axis != schema.attributes["axis"].default_value.i:
+            graph.node[0].attribute.append(onnx.helper.make_attribute("axis", axis))
+        graph.node[0].input[0] = "combined"
+        graph.node.insert(0, onnx.helper.make_node("Add", ["logits", "bias"], ["combined"]))
+        result = self._rewrite(model)
+        original, rewritten = self._session(model), self._session(result)
+        rng = np.random.default_rng(7)
+        for batch in (1, 3):
+            feeds = {
+                "logits": rng.standard_normal((batch, 4), dtype=np.float32),
+                "bias": rng.standard_normal(4, dtype=np.float32),
+            }
+            np.testing.assert_array_equal(
+                rewritten.run(None, feeds)[0], original.run(None, feeds)[0]
+            )
+        assert all(node.op_type not in {"IsNaN", "Where"} for node in result.graph.node) is removed
+
+    def test_clamping_alone_preserves_fully_masked_rows(self):
+        model = self._model(np.zeros((), dtype=np.float32))
+        feeds = {"logits": np.full((1, 4), -np.inf, dtype=np.float32)}
+        guarded = self._session(model).run(None, feeds)[0]
+        unguarded = self._session(self._rewrite(model)).run(None, feeds)[0]
+        assert np.isnan(unguarded).all()
+        assert np.isfinite(guarded).all()
+        result = SurgeryPipe().process(model, SurgeryPipeConfig(clamp_constant_values=True))
+        np.testing.assert_array_equal(self._session(result).run(None, feeds)[0], guarded)
+
+    def test_preserves_unrelated_sparse_initializer_metadata(self) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        values = numpy_helper.from_array(np.ones(1, dtype=np.float32), "sparse")
+        indices = numpy_helper.from_array(np.zeros(1, dtype=np.int64))
+        sparse = onnx.helper.make_sparse_tensor(values, indices, [4])
+        model.graph.sparse_initializer.append(sparse)
+        info = onnx.helper.make_sparse_tensor_value_info(values.name, values.data_type, sparse.dims)
+        model.graph.value_info.append(info)
+
+        result = self._rewrite(model)
+        assert info in result.graph.value_info
+
+    def test_preserves_nonzero_fallback(self) -> None:
+        model = self._model(np.ones((), dtype=np.float32))
+        assert self._rewrite(model) == model
+
+    @pytest.mark.parametrize("name", ["guarded", "mask"])
+    def test_preserves_graph_outputs(self, name: str) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        dtype = onnx.TensorProto.BOOL if name == "mask" else onnx.TensorProto.FLOAT
+        model.graph.output.append(onnx.helper.make_tensor_value_info(name, dtype, [1, 4]))
+        assert self._rewrite(model).graph.output == model.graph.output
+
+    def test_preserves_shared_mask(self) -> None:
+        model = self._model(np.zeros((), dtype=np.float32))
+        model.graph.node.append(onnx.helper.make_node("Not", ["mask"], ["valid"]))
+        model.graph.output.append(
+            onnx.helper.make_tensor_value_info("valid", onnx.TensorProto.BOOL, [1, 4])
+        )
+        assert self._rewrite(model) == model
+
+    @pytest.mark.parametrize("name", ["guarded", "mask"])
+    def test_preserves_nested_capture(self, name: str) -> None:
+        from onnx import TensorProto, helper
+
+        model = self._model(np.zeros((), dtype=np.float32))
+        dtype = TensorProto.BOOL if name == "mask" else TensorProto.FLOAT
+        branch = helper.make_graph(
+            [helper.make_node("Identity", [name], ["captured"])],
+            "branch",
+            [],
+            [helper.make_tensor_value_info("captured", dtype, [1, 4])],
+        )
+        model.graph.input.append(helper.make_tensor_value_info("condition", TensorProto.BOOL, []))
+        model.graph.node.append(
+            helper.make_node("If", ["condition"], ["extra"], then_branch=branch, else_branch=branch)
+        )
+        model.graph.output.append(helper.make_tensor_value_info("extra", dtype, [1, 4]))
+        assert self._rewrite(model) == model
+
+
 # =============================================================================
 # UNTIE-CONSTANT-BATCHED-MATMUL TESTS
 # =============================================================================

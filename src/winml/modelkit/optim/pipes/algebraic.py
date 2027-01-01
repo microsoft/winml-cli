@@ -327,7 +327,8 @@ def _static_shape(index: _GraphIndex, name: str) -> tuple[int, ...] | None:
     return cast("tuple[int, ...]", shape)
 
 
-def _shape_broadcasts_to(shape: tuple[int, ...], target_shape: tuple[int, ...]) -> bool:
+def _shape_broadcasts_to(shape: tuple[int, ...], target_shape: tuple[int | None, ...]) -> bool:
+    """Only singleton dimensions are safe against an unknown target dimension."""
     if len(shape) > len(target_shape):
         return False
     padded_shape = (1,) * (len(target_shape) - len(shape)) + shape
@@ -398,6 +399,7 @@ def _prune_stale_value_info(model: onnx.ModelProto) -> None:
     graph = model.graph
     defined = {value.name for value in graph.input if value.name}
     defined.update(initializer.name for initializer in graph.initializer)
+    defined.update(sparse.values.name for sparse in graph.sparse_initializer)
     defined.update(output for node in graph.node for output in node.output if output)
     remaining = [value for value in graph.value_info if value.name in defined]
     del graph.value_info[:]

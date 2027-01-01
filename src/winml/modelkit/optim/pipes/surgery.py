@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 
 from ..capabilities import surgery
+from . import algebraic
 from .base import BasePipe, PipeConfig, caps_dict
 
 
@@ -56,9 +57,8 @@ class SurgeryPipeConfig(PipeConfig):
         clamp_constant_values: Whether to clamp extreme float constants
         clamp_min: Minimum value for constant clamping (default: -1e3)
         clamp_max: Maximum value for constant clamping (default: 1e3)
-        fix_nan_attention_mask: Replace -inf attention mask with finite value
-            and remove Softmax->IsNaN->Where NaN guard patterns
-        mask_value: Replacement value for -inf (default: -1e3)
+        remove_isnan_in_attention_mask: Remove zero-fill NaN guards only when
+            the caller guarantees finite Softmax outputs for all supported inputs.
         untie_constant_batched_matmul: Make a batched MatMul's constant operand
             runtime-valued so OpenVINO GPU can select a gemm implementation
         verbose: Enable verbose logging
@@ -101,7 +101,7 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
                 - clamp_constant_values: Enable/disable constant clamping
                 - clamp_min: Minimum value for clamping (default: -1e3)
                 - clamp_max: Maximum value for clamping (default: 1e3)
-                - remove_isnan_in_attention_mask: Remove IsNaN guard patterns
+                - remove_isnan_in_attention_mask: Caller guarantees finite Softmax outputs
                 - verbose: Enable verbose logging
 
         Returns:
@@ -265,8 +265,8 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
         Pattern: Softmax → IsNaN → Where(isnan, 0, softmax_out)
         Remove IsNaN + guard Where, use Softmax output directly.
 
-        These guards are dead code when clamp_constant_values has already
-        replaced -inf with a finite value (Softmax never produces NaN).
+        Callers must guarantee finite Softmax outputs. A fully masked runtime
+        row can still produce NaNs after constant clamping.
 
         Args:
             model: ONNX model (modified in place).
@@ -275,40 +275,65 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
         Returns:
             Model with IsNaN guard patterns removed.
         """
-        guard_count = 0
-
-        # Build output→node map
-        output_to_node: dict[str, onnx.NodeProto] = {}
-        for node in model.graph.node:
-            for out in node.output:
-                output_to_node[out] = node
-
-        nodes_to_remove: list[onnx.NodeProto] = []
+        index = algebraic._GraphIndex.build(model)
+        # Softmax changed its default axis from 1 to -1 in opset 13.
+        opset = algebraic._strict_default_opset_version(model)
+        default_axis = 1 if opset is not None and opset < 13 else -1
+        input_shapes = {
+            value.name: algebraic._value_info_shape(value) for value in model.graph.input
+        }
+        remove_ids: set[int] = set()
         rewire_map: dict[str, str] = {}
 
-        for node in list(model.graph.node):
-            if node.op_type != "IsNaN":
+        for node in model.graph.node:
+            if node.domain or node.op_type != "IsNaN":
                 continue
-            producer = output_to_node.get(node.input[0])
-            if producer is None or producer.op_type != "Softmax":
+            softmax_out = node.input[0]
+            producer = index.producers.get(softmax_out)
+            if producer is None or producer.domain or producer.op_type != "Softmax":
                 continue
-            softmax_out = producer.output[0]
             isnan_out = node.output[0]
-
-            # Find guard Where consuming IsNaN output
-            guard_wheres = [
-                n for n in model.graph.node if n.op_type == "Where" and isnan_out in n.input
-            ]
-            if len(guard_wheres) != 1:
+            guard_where = algebraic._single_unobserved_consumer(index, isnan_out)
+            if (
+                guard_where is None
+                or guard_where.domain
+                or guard_where.op_type != "Where"
+                or guard_where.input[0] != isnan_out
+                or guard_where.input[2] != softmax_out
+            ):
                 continue
-            guard_where = guard_wheres[0]
-            if softmax_out not in guard_where.input:
-                continue
 
+            # Where broadcasts all three operands. Even a zero fill can expand the result.
+            fill = algebraic._constant_array(index, guard_where.input[1])
+            if fill is None or np.any(fill):
+                continue
+            if fill.ndim:
+                # Inferred intermediate shapes can specialize a runtime rank or default.
+                source = producer.input[0]
+                shape = input_shapes.get(source)
+                if source not in input_shapes and source in index.initializers:
+                    shape = tuple(index.initializers[source].dims)
+                if shape is None:
+                    # A valid Softmax axis proves a lower bound on rank even when
+                    # the logits come from a dynamic intermediate. A singleton fill
+                    # within that bound cannot expand any dimension.
+                    axis = algebraic._attribute(producer, "axis", default_axis)
+                    min_rank = axis + 1 if axis >= 0 else -axis
+                    if fill.size != 1 or fill.ndim > min_rank:
+                        continue
+                elif not algebraic._shape_broadcasts_to(fill.shape, shape):
+                    continue
+
+            # Rewiring top-level inputs cannot preserve graph outputs or implicit captures.
             guard_out = guard_where.output[0]
-            nodes_to_remove.extend([node, guard_where])
+            if guard_out in index.graph_outputs or any(
+                attr.HasField("g") or attr.graphs
+                for consumer in index.consumers.get(guard_out, [])
+                for attr in consumer.attribute
+            ):
+                continue
+            remove_ids.update((id(node), id(guard_where)))
             rewire_map[guard_out] = softmax_out
-            guard_count += 1
             if verbose:
                 logger.info(
                     "  remove-isnan: remove %s + %s, rewire %s -> %s",
@@ -318,26 +343,19 @@ class SurgeryPipe(BasePipe[SurgeryPipeConfig]):
                     softmax_out,
                 )
 
-        # Apply rewiring
+        if not rewire_map:
+            return model
+
         for node in model.graph.node:
             for i, inp in enumerate(node.input):
                 if inp in rewire_map:
                     node.input[i] = rewire_map[inp]
-        for graph_out in model.graph.output:
-            if graph_out.name in rewire_map:
-                graph_out.name = rewire_map[graph_out.name]
-
-        # Remove dead nodes
-        remove_ids = {id(n) for n in nodes_to_remove}
-        remaining = [n for n in model.graph.node if id(n) not in remove_ids]
-        del model.graph.node[:]
-        model.graph.node.extend(remaining)
-
-        if guard_count:
-            logger.info(
-                "SurgeryPipe: remove-isnan-in-attention-mask: %d IsNaN+Where guards removed",
-                guard_count,
-            )
+        algebraic._remove_nodes(model, remove_ids)
+        algebraic._prune_stale_value_info(model)
+        logger.info(
+            "SurgeryPipe: remove-isnan-in-attention-mask: %d IsNaN+Where guards removed",
+            len(rewire_map),
+        )
 
         return model
 
