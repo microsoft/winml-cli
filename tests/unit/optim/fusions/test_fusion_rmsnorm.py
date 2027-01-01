@@ -16,6 +16,7 @@ from __future__ import annotations
 import numpy as np
 import onnx
 import onnxruntime as ort
+import pytest
 from onnx import TensorProto, helper, numpy_helper
 from onnxruntime.transformers.onnx_model import OnnxModel
 
@@ -141,10 +142,29 @@ def _count_op(model: onnx.ModelProto, op_type: str) -> int:
 def _run_inference(model: onnx.ModelProto, inputs: dict[str, np.ndarray]):
     """Run ONNX inference and return outputs as dict."""
     model_bytes = model.SerializeToString()
-    sess = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+    options = ort.SessionOptions()
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    sess = ort.InferenceSession(
+        model_bytes, sess_options=options, providers=["CPUExecutionProvider"]
+    )
     output_names = [o.name for o in sess.get_outputs()]
     results = sess.run(output_names, inputs)
     return dict(zip(output_names, results, strict=False))
+
+
+def _assert_no_fusion(model: onnx.ModelProto) -> None:
+    """Compare the optimized graph with the original on the same nonzero input."""
+    onnx.checker.check_model(model, full_check=True)
+    x = model.graph.input[0]
+    shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+    feeds = {x.name: np.random.default_rng(42).uniform(0.25, 2, shape).astype(np.float32)}
+    expected = _run_inference(model, feeds)
+
+    result = _apply_fusion(model)
+    actual = _run_inference(result, feeds)
+    for name, reference in expected.items():
+        np.testing.assert_allclose(actual[name], reference, rtol=1e-4, atol=1e-5)
+    assert "LpNormalization" not in _get_op_types(result)
 
 
 # =============================================================================
@@ -154,6 +174,19 @@ def _run_inference(model: onnx.ModelProto, inputs: dict[str, np.ndarray]):
 
 class TestFusionRMSNormBasic:
     """Basic fusion matching and replacement tests."""
+
+    @pytest.mark.parametrize("opset", [17, 18])
+    def test_positive_last_axis_and_default_keepdims(self, opset):
+        model = _make_rmsnorm_model()
+        _, reduction, add, _, _, mul = model.graph.node
+        del reduction.attribute[:]
+        reduction.attribute.append(helper.make_attribute("axes", [2]))
+        for node in (add, mul):
+            node.input.reverse()
+
+        result = _apply_fusion(onnx.version_converter.convert_version(model, opset))
+
+        assert "LpNormalization" in _get_op_types(result)
 
     def test_basic_rmsnorm_fusion(self):
         """Verify LpNormalization is created and old RMSNorm nodes removed."""
@@ -233,6 +266,51 @@ class TestWeightAdjustment:
 
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
+
+    def test_reversed_division(self):
+        model = _make_rmsnorm_model()
+        div = next(n for n in model.graph.node if n.op_type == "Div")
+        div.input.reverse()
+        _assert_no_fusion(model)
+
+    def test_constant_power_base_with_variable_exponent(self):
+        model = _make_rmsnorm_model(hidden_size=1)
+        power, _, _, _, div, _ = model.graph.node
+        power.input.reverse()
+        div.input[0] = power.input[0]
+        model.graph.initializer[0].dims.extend([1, 1, 1])
+        _assert_no_fusion(model)
+
+    @pytest.mark.parametrize(
+        ("axes", "keepdims", "opset"),
+        [([1], 1, 17), ([-2], 1, 18), ([1, 2], 1, 18), (None, 1, 17), ([-1], 0, 17)],
+    )
+    def test_incompatible_reduction(self, axes, keepdims, opset):
+        # Equal dimensions keep the graph broadcastable even without keepdims.
+        model = _make_rmsnorm_model(hidden_size=8, seq_len=8)
+        reduction = next(n for n in model.graph.node if n.op_type == "ReduceMean")
+        del reduction.attribute[:]
+        if axes is not None:
+            reduction.attribute.append(helper.make_attribute("axes", axes))
+        reduction.attribute.append(helper.make_attribute("keepdims", keepdims))
+        _assert_no_fusion(onnx.version_converter.convert_version(model, opset))
+
+    @pytest.mark.parametrize("shape", [(), (1,), (8, 1)])
+    def test_broadcast_weight_does_not_define_normalization_width(self, shape):
+        model = _make_rmsnorm_model(weight_value=np.ones(shape, dtype=np.float32))
+        _assert_no_fusion(model)
+
+    def test_weight_expands_input_width(self):
+        model = _make_rmsnorm_model()
+        model.graph.input[0].type.tensor_type.shape.dim[-1].dim_value = 1
+        _assert_no_fusion(model)
+
+    @pytest.mark.parametrize("operand", [0, 1])
+    def test_add_runtime_input_or_large_constant(self, operand):
+        model = _make_rmsnorm_model()
+        power, _, add, *_ = model.graph.node
+        add.input[1] = power.input[operand]
+        _assert_no_fusion(model)
 
     def test_no_match_without_weight_initializer(self):
         """Mul without initializer input should NOT trigger fusion."""

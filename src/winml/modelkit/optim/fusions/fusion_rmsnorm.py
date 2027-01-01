@@ -54,6 +54,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
     def __init__(self, model: OnnxModel) -> None:
         super().__init__(model, "LpNormalization", "Mul", "FuseRMSNorm")
+        self._fused_shapes: dict[tuple[str, str], list[int | str]] = {}
 
     def fuse(
         self,
@@ -71,7 +72,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         path = self.model.match_parent_path(
             node,
             ["Div", "Sqrt", "Add", "ReduceMean", "Pow"],
-            [None, None, 0, None, None],
+            [1 - weight_index, 1, 0, None, 0],
             output_name_to_node,
         )
         if path is None:
@@ -79,24 +80,45 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
         div_node, sqrt_node, add_node, reduce_mean, pow_node = path
 
-        # Validate Pow exponent is 2.0
-        if not self.model.has_constant_input(pow_node, 2.0):
-            return
-
-        # Get root input (the tensor being normalized)
+        # The numerator must be the base of the square.
         root_input = pow_node.input[0]
-
-        # Validate root feeds into Div (skip connection)
-        if root_input not in div_node.input:
+        if div_node.input[0] != root_input:
             return
 
-        # Get weight tensor and hidden size
+        # Sequential matches may lack intermediate value_info. Each fusion preserves shape.
+        shape = self.model.get_shape(root_input) or self._fused_shapes.get(
+            (self.this_graph_name, root_input)
+        )
+        if not shape or not isinstance(shape[-1], int) or shape[-1] <= 0:
+            return
+        hidden_size = shape[-1]
+
+        exponent = self.model.get_constant_value(pow_node.input[1])
+        if exponent is None or exponent.size != 1 or exponent.item() != 2:
+            return
+
+        # LpNormalization drops the offset. Use ORT FusionSimplifiedLayerNormalization's
+        # epsilon range and reject constants that would expand the input rank.
+        _, epsilon = self.model.get_constant_input(add_node)
+        if epsilon is None or epsilon.size != 1 or not 0 < epsilon.item() <= 1e-4:
+            return
+        if max(exponent.ndim, epsilon.ndim) > len(shape):
+            return
+
+        # ReduceMean defaults to keepdims=1. Opset 18 moved axes to the second input.
+        if self.model.get_node_attribute(reduce_mean, "keepdims") not in (None, 1):
+            return
+        axes = self.model.get_node_attribute(reduce_mean, "axes")
+        if len(reduce_mean.input) > 1:
+            axes = self.model.get_constant_value(reduce_mean.input[1])
+        if np.shape(axes) != (1,) or axes[0] not in (-1, len(shape) - 1):
+            return
+
         weight_name = node.input[weight_index]
         weight_init = self.model.get_initializer(weight_name)
-        if weight_init is None:
+        if weight_init is None or tuple(weight_init.dims) != (hidden_size,):
             return
         weight_array = numpy_helper.to_array(weight_init)
-        hidden_size = weight_array.shape[-1]
 
         # Collect all nodes to remove
         all_nodes = [node, div_node, sqrt_node, add_node, reduce_mean, pow_node]
@@ -156,6 +178,7 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         self.nodes_to_add.extend([l2norm_node, new_mul])
         self.node_name_to_graph_name[l2norm_name] = self.this_graph_name
         self.node_name_to_graph_name[new_mul_name] = self.this_graph_name
+        self._fused_shapes[self.this_graph_name, node.output[0]] = shape
 
         self.increase_counter("RMSNorm")
 
