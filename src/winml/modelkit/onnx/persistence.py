@@ -17,7 +17,6 @@ import logging
 import os
 import stat
 import sys
-import tempfile
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
@@ -402,35 +401,51 @@ class _GraphFile(os.PathLike[str]):
 
 
 @contextmanager
-def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterator[_GraphFile]:
-    """Commit the new weights when their graph replaces the destination."""
+def _external_write(
+    model: onnx.ModelProto, sidecar: Path, path: Path, *, exact: bool = False
+) -> Iterator[tuple[_GraphFile, Path]]:
+    """Reserve a new weight generation, then publish its graph in a single rename."""
+    if sidecar.is_symlink():
+        raise ONNXSaveError(
+            f"Cannot write external weights through a symbolic link: {sidecar}", path=path
+        )
+    if sidecar.resolve() == path.resolve():
+        raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
     markers = {
         id(t): (t, t.data_location if t.HasField("data_location") else None, list(t.external_data))
         for t in _get_all_tensors(model)
         if t.HasField("raw_data")
     }
-    backup = None
-    if sidecar.is_file():
-        # ONNX appends to an existing file. Keep the old bytes until publication.
-        backup = Path(tempfile.mkdtemp(dir=sidecar.parent)) / sidecar.name
+    if sidecar.exists():
+        if path.exists() and path.lstat().st_nlink > 1:
+            raise ONNXSaveError(
+                f"Cannot replace weights for hard-linked graph {path}. Choose an unused sidecar.",
+                path=path,
+            )
+        if exact or not sidecar.is_file():
+            raise ONNXSaveError(f"Choose an unused sidecar location: {sidecar}", path=path)
+        # Readers of the previous graph can open their weights even after the
+        # graph switches. Never remove or truncate a previous generation here.
+        previous = sidecar
+        sidecar = previous.with_name(f"{previous.stem}.{uuid4().hex}{previous.suffix}")
+        os.close(_create_replacement(previous, sidecar, previous.lstat()))
+    else:
+        # Reserve the name before ONNX opens it in append mode. A concurrent
+        # writer that already owns this path must not be cleaned up on failure.
+        sidecar.touch(exist_ok=False)
     graph = None
     try:
-        if backup is not None:
-            sidecar.replace(backup)
-            original = backup.lstat()
-            if stat.S_ISREG(original.st_mode):
-                os.close(_create_replacement(backup, sidecar, original))
         with _GraphFile.staged(path) as graph:
-            yield graph
+            yield graph, sidecar
             # The per-tensor cutoff can leave the model fully inline.
-            if backup is not None and not any(
-                uses_external_data(tensor) for tensor, _, _ in markers.values()
+            if not sidecar.stat().st_size and not any(
+                uses_external_data(tensor)
+                and path.parent / ExternalDataInfo(tensor).location == sidecar
+                for tensor in _model_tensors(model)
             ):
-                sidecar.unlink(missing_ok=True)
+                sidecar.unlink()
     except BaseException as failure:
         if graph is not None and graph.published is not False:
-            if graph.published is None and backup is not None:
-                failure.add_note(f"Original weights retained at {backup}")
             raise
         try:
             for tensor, location, entries in markers.values():
@@ -448,17 +463,8 @@ def _external_write(model: onnx.ModelProto, sidecar: Path, path: Path) -> Iterat
                 tensor.ClearField("external_data")
                 tensor.external_data.extend(entries)
         finally:
-            if backup is None:
-                _cleanup_partial_save(sidecar)
-            else:
-                if backup.exists(follow_symlinks=False):
-                    backup.replace(sidecar)
-                backup.parent.rmdir()
+            _cleanup_partial_save(sidecar)
         raise
-    finally:
-        if graph is not None and graph.published and backup is not None:
-            backup.unlink()
-            backup.parent.rmdir()
 
 
 def save_onnx(
@@ -491,8 +497,10 @@ def save_onnx(
             externally marked tensors have raw data and can be rewritten.
         threshold_size: Byte threshold above which external data is used.
             Set to ``0`` to always use external data.  Defaults to 100 MiB.
-        location: Custom filename for the external data sidecar.
-            Defaults to ``{filename}.data``.
+        location: Explicit sidecar filename. A new write requires an unused name.
+            The default is ``{filename}.data``. If occupied, the new graph points to
+            a uniquely named sibling so existing readers can finish. Retire old
+            generations only after all readers and other references are gone.
 
     Raises:
         ONNXSaveError: The graph destination overlaps external weights or a write fails.
@@ -560,18 +568,6 @@ def save_onnx(
             threshold_size <= 0 or get_model_size(model) >= threshold_size
         )
 
-    if save_external and ext_path.is_symlink():
-        raise ONNXSaveError(
-            f"Cannot write external weights through a symbolic link: {ext_path}", path=path
-        )
-    if save_external and ext_path.resolve() == destination:
-        raise ONNXSaveError(f"Graph and sidecar destinations overlap: {path}", path=path)
-    if save_external and existing is not None and existing.st_nlink > 1 and ext_path.is_file():
-        raise ONNXSaveError(
-            f"Cannot replace weights for a hard-linked graph: {path}. Choose an unused sidecar.",
-            path=path,
-        )
-
     try:
         if not save_external:
             with _GraphFile.staged(path) as graph, _inline_tensor_edits(inline_edits + loaded):
@@ -579,18 +575,21 @@ def save_onnx(
             return
 
         with (
-            _external_write(model, ext_path, path) as graph,
+            _external_write(model, ext_path, path, exact=bool(location)) as (graph, sidecar),
             _inline_tensor_edits(inline_edits),
         ):
             # Let ONNX select tensors using its normal cutoff. Supplying a
             # location during selection checks the process CWD in ONNX 1.20.
             # Set our destination only after selection, including small edits
             # already marked external. save_model writes beside the staged graph.
+            ext_location = sidecar.relative_to(path.parent).as_posix()
             convert_model_to_external_data(model, size_threshold=1024, convert_attribute=mixed)
             for tensor in _get_all_tensors(model):
                 if tensor.HasField("raw_data") and uses_external_data(tensor):
                     set_external_data(tensor, location=ext_location)
             onnx.save_model(model, graph)
+    except ONNXSaveError:
+        raise
     except (EncodeError, ValueError) as error:
         raise ONNXSaveError(
             f"Cannot serialize ONNX model to {path}: {error}. "
@@ -623,7 +622,7 @@ def cleanup_onnx(path: str | Path) -> list[Path]:
     # Load graph only (no weights) to discover external data locations
     model = onnx.load(str(path), load_external_data=False)
     data_locations: set[str] = set()
-    for tensor in _get_all_tensors(model):
+    for tensor in _model_tensors(model):
         for entry in tensor.external_data:
             if entry.key == "location":
                 data_locations.add(entry.value)

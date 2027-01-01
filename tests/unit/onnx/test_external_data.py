@@ -16,13 +16,16 @@ import onnx
 import pytest
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 
-from winml.modelkit.onnx import ONNXSaveError, load_onnx, save_onnx
-from winml.modelkit.onnx.external_data import (
+from winml.modelkit.onnx import (
+    ONNXSaveError,
+    cleanup_onnx,
     copy_onnx_model,
     get_external_data_files,
     get_onnx_model_hash,
-    has_external_data,
+    load_onnx,
+    save_onnx,
 )
+from winml.modelkit.onnx.external_data import has_external_data
 
 
 if TYPE_CHECKING:
@@ -366,10 +369,15 @@ class TestCopyOnnxModel:
         weight = numpy_helper.to_array(loaded.graph.initializer[0])
         assert weight.shape == (4, 2)
 
-    def test_copy_consolidates_sparse_values_and_indices(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("unreadable", [False, True])
+    def test_copy_consolidates_sparse_values_and_indices(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: bool
+    ) -> None:
+        from pathlib import Path
+
         src = tmp_path / "src" / "model.onnx"
         src.parent.mkdir()
-        model = _make_small_model()
+        model = _make_filled_model(1.0, (512,))
         weight = model.graph.initializer.pop()
         dense = numpy_helper.to_array(weight)
         indices = np.flatnonzero(dense).astype(np.int64)
@@ -381,20 +389,63 @@ class TestCopyOnnxModel:
         )
         for field in ("values", "indices"):
             tensor = getattr(sparse, field)
-            external_data_helper.set_external_data(tensor, location=f"{field}.data")
+            external_data_helper.set_external_data(
+                tensor, location=f"{field}.data", offset=dense.itemsize
+            )
             external_data_helper.save_external_data(tensor, str(src.parent))
             tensor.ClearField("raw_data")
         model.graph.sparse_initializer.append(sparse)
+        model.functions.append(
+            helper.make_function(
+                "local",
+                "Fallback",
+                [model.graph.input[0].name],
+                [model.graph.output[0].name],
+                list(model.graph.node),
+                model.opset_import,
+                attribute_protos=[helper.make_attribute("fallback", sparse.values)],
+            )
+        )
         onnx.save_model(model, src)
 
         dst = tmp_path / "dst" / "copied.onnx"
+        if unreadable:
+            save_onnx(_make_filled_model(2.0, (512,)), dst, threshold_size=0)
+            before = {p: p.read_bytes() for p in dst.parent.iterdir()}
+            original = Path.open
+
+            def deny_indices(path, *args, **kwargs):
+                if path == src.parent / "indices.data":
+                    raise PermissionError(errno.EACCES, "source unavailable")
+                return original(path, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "open", deny_indices)
+                with pytest.raises(ONNXSaveError, match="source unavailable"):
+                    copy_onnx_model(src, dst)
+            assert {p: p.read_bytes() for p in dst.parent.iterdir()} == before
+            return
+
+        # Only a graph retaining external references fits this simulated limit.
+        monkeypatch.setattr(onnx.checker, "MAXIMUM_PROTOBUF", values.nbytes)
         copy_onnx_model(src, dst)
 
-        copied = onnx.load(dst, load_external_data=False).graph.sparse_initializer[0]
-        for tensor, expected in ((copied.values, values), (copied.indices, indices)):
-            assert not external_data_helper.uses_external_data(tensor)
-            assert not tensor.external_data
-            np.testing.assert_array_equal(numpy_helper.to_array(tensor), expected)
+        result = onnx.load(dst, load_external_data=False)
+        copied = result.graph.sparse_initializer[0]
+        default = result.functions[0].attribute_proto[0].t
+        assert get_external_data_files(dst) == [dst.name + ".data"]
+        for tensor, expected in (
+            (copied.values, values),
+            (copied.indices, indices),
+            (default, values),
+        ):
+            assert external_data_helper.uses_external_data(tensor)
+            assert not tensor.HasField("raw_data")
+            np.testing.assert_array_equal(
+                numpy_helper.to_array(tensor, base_dir=str(dst.parent)), expected
+            )
+        assert set(cleanup_onnx(dst)) == {dst, dst.with_suffix(".onnx.data")}
+        assert get_external_data_files(src) == ["indices.data", "values.data"]
 
     def test_rejected_consolidation_preserves_linked_destination(self, tmp_path: Path) -> None:
         src = tmp_path / "src.onnx"

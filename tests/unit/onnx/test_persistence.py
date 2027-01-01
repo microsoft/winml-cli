@@ -904,6 +904,44 @@ class TestSaveOnnx:
         actual = numpy_helper.to_array(reloaded.graph.initializer[0])
         np.testing.assert_array_equal(actual, expected)
 
+    def test_external_replacement_keeps_previous_generation_readable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from pathlib import Path
+
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, threshold_size=0)
+        previous = load_onnx(path)
+        old_graph = load_onnx(path, load_weights=False)
+        old_weights = path.with_suffix(".onnx.data")
+        original = old_weights.read_bytes()
+        replacement = _make_model_with_two_initializers()
+        replace = Path.replace
+
+        def inspect_before_publish(sibling, destination):
+            if destination == path:
+                assert load_onnx(path) == previous
+                assert old_weights.read_bytes() == original
+            return replace(sibling, destination)
+
+        monkeypatch.setattr(Path, "replace", inspect_before_publish)
+        save_onnx(replacement, path, threshold_size=0)
+        assert old_weights.read_bytes() == original
+        external_data_helper.load_external_data_for_model(old_graph, str(tmp_path))
+        assert old_graph == previous
+        assert get_external_data_files(path) != [old_weights.name]
+        assert load_onnx(path, load_weights=False) == replacement
+
+    def test_explicit_location_collision_requires_an_unused_path(self, tmp_path: Path) -> None:
+        path = tmp_path / "model.onnx"
+        save_onnx(_make_model_with_initializer(), path, location="weights.bin", threshold_size=0)
+        previous = {p: p.read_bytes() for p in tmp_path.iterdir()}
+        with pytest.raises(ONNXSaveError, match="unused sidecar"):
+            save_onnx(
+                _make_model_with_two_initializers(), path, location="weights.bin", threshold_size=0
+            )
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == previous
+
     def test_regular_inline_save_does_not_measure_the_proto_twice(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1475,7 +1513,14 @@ class TestSaveOnnxDiskFull:
         with pytest.raises(KeyboardInterrupt):
             save_onnx(model, path, threshold_size=0)
 
-        assert set(tmp_path.iterdir()) == {path, path.with_suffix(".onnx.data")}
+        (published,) = get_external_data_files(path)
+        assert set(tmp_path.iterdir()) == {
+            path,
+            path.with_suffix(".onnx.data"),
+            tmp_path / published,
+        }
+        if existing:
+            assert published != path.name + ".data"
         assert load_onnx(path, load_weights=False) == model
         saved = load_onnx(path)
         for tensor, values in zip(saved.graph.initializer, expected, strict=True):
@@ -1602,12 +1647,16 @@ def test_graph_publication_preserves_permissions(
     weights = permissions(sidecar) if external else None
     save = onnx.save_model
 
+    old_weights = sidecar.read_bytes() if external else None
+
     def inspect_staged(model, graph):
         assert graph.path != path
         assert permissions(graph.path) == original
         if external:
-            assert sidecar.stat().st_size == 0
-            assert permissions(sidecar) == weights
+            assert sidecar.read_bytes() == old_weights
+            (candidate,) = tmp_path.glob("model.onnx.*.data")
+            assert candidate.stat().st_size == 0
+            assert permissions(candidate) == weights
         save(model, graph)
 
     monkeypatch.setattr(onnx, "save_model", inspect_staged)
@@ -1619,6 +1668,9 @@ def test_graph_publication_preserves_permissions(
         np.testing.assert_array_equal(numpy_helper.to_array(tensor), values)
     assert permissions(path) == original
     if external:
+        (published,) = get_external_data_files(path)
+        assert published != sidecar.name
+        assert permissions(tmp_path / published) == weights
         assert permissions(sidecar) == weights
     else:
         assert saved == updated
@@ -1629,8 +1681,9 @@ def test_sidecar_permission_failure_restores_original(tmp_path, monkeypatch):
     save_onnx(_make_model_with_initializer(), path, threshold_size=0)
     before = {entry: entry.read_bytes() for entry in tmp_path.iterdir()}
 
-    def deny(backup, candidate, original):
-        assert candidate == path.with_suffix(".onnx.data")
+    def deny(previous, candidate, original):
+        assert previous == path.with_suffix(".onnx.data")
+        assert candidate != previous
         raise PermissionError("cannot preserve permissions")
 
     with monkeypatch.context() as patch:
@@ -1639,6 +1692,7 @@ def test_sidecar_permission_failure_restores_original(tmp_path, monkeypatch):
             save_onnx(_make_model_with_two_initializers(), path, threshold_size=0)
     assert {entry: entry.read_bytes() for entry in tmp_path.iterdir()} == before
 
-    # A successful retry with only small tensors must not leave an empty sidecar.
+    # An inline retry must not leave an empty generation or remove the old one.
     save_onnx(_make_model_with_initializer((2,)), path, threshold_size=0)
-    assert set(tmp_path.iterdir()) == {path}
+    assert set(tmp_path.iterdir()) == set(before)
+    assert not get_external_data_files(path)
