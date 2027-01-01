@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 import time
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
@@ -38,6 +40,9 @@ from .. import __version__
 from ..cli import main as winml_cli
 from ..utils._security import _disable_remote_code_execution
 from ._security import SameOriginMiddleware
+
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -313,20 +318,41 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
             status_code=503,
             detail=f"Server busy. Command '{command}' is waiting for a slot. Try again later.",
         ) from exc
+
+    abandoned = Event()
+
+    def invoke_if_requested() -> CliResponse:
+        # A shielded call can still be queued when the request ends.
+        if abandoned.is_set():
+            raise asyncio.CancelledError
+        return _invoke(command, args)
+
     try:
-        # CliRunner is synchronous — run in executor to avoid blocking event loop
-        loop = asyncio.get_running_loop()
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _invoke, command, args),
-            timeout=_EXEC_TIMEOUT_SEC,
-        )
-    except TimeoutError as exc:
+        worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
+    except BaseException:
+        sem.release()
+        raise
+
+    # Cancelling the request cannot stop a running CliRunner thread. Keep its slot
+    # until the executor finishes, even if the client has already gone away.
+    worker.add_done_callback(lambda _: sem.release())
+
+    def log_late_failure(done: asyncio.Future[CliResponse]) -> None:
+        error = None if done.cancelled() else done.exception()
+        if error is not None and not isinstance(error, asyncio.CancelledError):
+            logger.error("CLI command '%s' failed after the request ended", command, exc_info=error)
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(worker), timeout=_EXEC_TIMEOUT_SEC)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        abandoned.set()
+        worker.add_done_callback(log_late_failure)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise HTTPException(
             status_code=504,
             detail=f"Command '{command}' timed out after {_EXEC_TIMEOUT_SEC}s.",
         ) from exc
-    finally:
-        sem.release()
 
 
 # ---------------------------------------------------------------------------
