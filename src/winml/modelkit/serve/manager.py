@@ -255,6 +255,7 @@ class ModelSlotManager:
         self._idle_timeout = idle_timeout_sec
         self._default_device = default_device
         self._slots: dict[str, ModelSlot] = {}
+        self._retired: dict[int, ModelSlot] = {}  # multiple generations can share a model ID
         self._lock = asyncio.Lock()  # guards _slots mutations
         self._loading: set[str] = set()  # model IDs currently being loaded
 
@@ -283,7 +284,7 @@ class ModelSlotManager:
             async with slot.lock:
                 yield slot.engine
         finally:
-            await self._release_slot(resolved)
+            await self._release_slot(slot)
 
     async def list_models(self) -> list[dict]:
         """Return metadata for all currently loaded model slots."""
@@ -318,8 +319,7 @@ class ModelSlotManager:
                 raise KeyError(model_id)
             if slot.refcount > 0:
                 raise RuntimeError(f"Model '{model_id}' is in use (refcount={slot.refcount})")
-            slot.engine.unload()
-            del self._slots[model_id]
+            self._evict_slot(slot)
 
     def get_engine(self, model_id: str | None = None) -> InferenceEngine | None:
         """Get engine for a model_id, or the first available engine."""
@@ -351,11 +351,9 @@ class ModelSlotManager:
         return slot.engine, status
 
     def shutdown(self) -> None:
-        """Release all resources on server shutdown."""
-        for slot in self._slots.values():
-            if slot.expiry_task and not slot.expiry_task.done():
-                slot.expiry_task.cancel()
-            slot.engine.unload()
+        """Stop routing requests and release each engine when its last lease returns."""
+        for slot in (*self._slots.values(), *self._retired.values()):
+            self._retire_slot(slot)
         self._slots.clear()
 
     async def load_model(
@@ -402,7 +400,7 @@ class ModelSlotManager:
                 alias=alias,
                 description=description,
             )
-            self._slots[model_id] = slot
+            self._publish_slot(slot)
             logger.info("ModelSlotManager: loaded %s (alias=%s)", model_id, alias)
 
     # ------------------------------------------------------------------
@@ -462,13 +460,8 @@ class ModelSlotManager:
         # Also decides whether *this* coroutine is the designated loader.
         am_loader = False
         async with self._lock:
-            slot = self._slots.get(model_id)
+            slot = self._claim_slot(model_id)
             if slot is not None:
-                if slot.expiry_task and not slot.expiry_task.done():
-                    slot.expiry_task.cancel()
-                    slot.expiry_task = None
-                slot.refcount += 1
-                slot.last_used = time.monotonic()
                 return slot
 
             if not load_if_missing:
@@ -497,81 +490,132 @@ class ModelSlotManager:
                     self._loading.discard(model_id)
                 raise
 
-            # Atomically publish the slot and remove from _loading
+            # An explicit load may have selected an engine while this one was loading.
             async with self._lock:
                 self._loading.discard(model_id)
-                slot = ModelSlot(model_id=model_id, engine=engine)
-                self._slots[model_id] = slot
-                logger.info("ModelSlotManager: loaded %s", model_id)
-                slot.refcount += 1
-                slot.last_used = time.monotonic()
-                return slot
+                slot = self._claim_slot(model_id)
+                if slot is None:
+                    slot = ModelSlot(model_id=model_id, engine=engine, refcount=1)
+                    self._publish_slot(slot)
+                    logger.info("ModelSlotManager: loaded %s", model_id)
+                    return slot
+
+            # Release the duplicate outside the lock. If cleanup fails or is
+            # cancelled, borrow() has not yet taken responsibility for our lease.
+            def report_failure(done: asyncio.Future[None]) -> None:
+                if not done.cancelled() and (error := done.exception()) is not None:
+                    logger.error("Failed to unload duplicate model %s", model_id, exc_info=error)
+
+            cleanup = None
+            try:
+                cleanup = loop.run_in_executor(None, engine.unload)
+                await asyncio.shield(cleanup)
+            except BaseException as error:
+                if isinstance(error, asyncio.CancelledError) and cleanup is not None:
+                    cleanup.add_done_callback(report_failure)
+                await self._release_slot(slot)
+                raise
+            return slot
 
         # Another coroutine is loading this model —
         # poll until the slot appears (the loader will finish shortly)
         while True:
             await asyncio.sleep(0.1)
             async with self._lock:
-                slot = self._slots.get(model_id)
+                slot = self._claim_slot(model_id)
                 if slot is not None:
-                    if slot.expiry_task and not slot.expiry_task.done():
-                        slot.expiry_task.cancel()
-                        slot.expiry_task = None
-                    slot.refcount += 1
-                    slot.last_used = time.monotonic()
                     return slot
                 if model_id not in self._loading:
                     raise RuntimeError(f"Model '{model_id}' failed to load")
 
-    async def _release_slot(self, model_id: str) -> None:
-        async with self._lock:
-            slot = self._slots.get(model_id)
-            if slot is None:
-                return
-            slot.refcount = max(0, slot.refcount - 1)
+    def _claim_slot(self, model_id: str) -> ModelSlot | None:
+        """Acquire an existing slot under the manager lock."""
+        slot = self._slots.get(model_id)
+        if slot is not None:
+            if slot.expiry_task is not None:
+                slot.expiry_task.cancel()
+                slot.expiry_task = None
+            slot.refcount += 1
             slot.last_used = time.monotonic()
+        return slot
 
-            if slot.refcount == 0 and self._idle_timeout > 0:
-                # Cancel any previous expiry task to avoid leaked timers
-                if slot.expiry_task and not slot.expiry_task.done():
-                    slot.expiry_task.cancel()
-                slot.expiry_task = asyncio.get_running_loop().create_task(
-                    self._expire_slot(model_id, self._idle_timeout)
-                )
+    def _publish_slot(self, slot: ModelSlot) -> None:
+        """Install a loaded slot and retire the previous timer under the manager lock."""
+        previous = self._slots.get(slot.model_id)
+        self._slots[slot.model_id] = slot
+        # A concurrent borrow can finish before or after publication. Carry over
+        # its idle policy, leaving fresh explicit loads untimed until first use.
+        if previous is not None:
+            if previous.refcount or previous.expiry_task is not None:
+                self._schedule_expiry(slot)
+            self._retire_slot(previous)
+
+    def _retire_slot(self, slot: ModelSlot) -> None:
+        """Keep displaced engines accounted for while borrowers still own them."""
+        if slot.expiry_task is not None:
+            slot.expiry_task.cancel()
+            slot.expiry_task = None
+        self._retired[id(slot)] = slot
+        if slot.refcount == 0:
+            slot.engine.unload()
+            del self._retired[id(slot)]
+
+    async def _release_slot(self, slot: ModelSlot) -> None:
+        async with self._lock:
+            slot.refcount = max(0, slot.refcount - 1)
+            # A concurrent load may have published a different slot under the same ID.
+            if self._slots.get(slot.model_id) is not slot:
+                if slot.refcount == 0:
+                    self._retire_slot(slot)
+                return
+            slot.last_used = time.monotonic()
+            self._schedule_expiry(slot)
+
+    def _schedule_expiry(self, slot: ModelSlot) -> None:
+        """Arm an idle slot's timer while holding the manager lock."""
+        if slot.refcount == 0 and self._idle_timeout > 0:
+            if slot.expiry_task is not None:
+                slot.expiry_task.cancel()
+            slot.expiry_task = asyncio.create_task(
+                self._expire_slot(slot.model_id, self._idle_timeout)
+            )
 
     async def _expire_slot(self, model_id: str, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
             async with self._lock:
                 slot = self._slots.get(model_id)
-                if slot and slot.refcount == 0:
+                # A reloaded model can reuse this ID with a different timer.
+                if slot and slot.refcount == 0 and slot.expiry_task is asyncio.current_task():
                     logger.info("ModelSlotManager: idle timeout — evicting %s", model_id)
-                    slot.engine.unload()
-                    del self._slots[model_id]
+                    self._evict_slot(slot)
         except asyncio.CancelledError:
-            # Slot was re-acquired before expiry — expected.
+            # The slot was re-acquired or removed before expiry.
             pass
 
-    async def _maybe_evict(self, exclude: str) -> None:
-        """Evict LRU idle slot if total memory would exceed budget."""
-        total = sum(s.memory_mb for s in self._slots.values())
-        if total < self._budget:
-            return
+    def _evict_slot(self, slot: ModelSlot) -> None:
+        """Unload an idle slot and retire its timer while holding the manager lock."""
+        slot.engine.unload()
+        if slot.expiry_task is not None and slot.expiry_task is not asyncio.current_task():
+            slot.expiry_task.cancel()
+        del self._slots[slot.model_id]
 
-        # Candidates: idle slots (refcount == 0), sorted LRU first
+    async def _maybe_evict(self, exclude: str) -> None:
+        """Evict idle slots in LRU order until process RSS falls below budget."""
         candidates = sorted(
             (s for s in self._slots.values() if s.refcount == 0 and s.model_id != exclude),
             key=lambda s: s.last_used,
         )
         for slot in candidates:
+            # Each engine reports process RSS, including retired engines. Sample
+            # it once per decision since unloading may free only part of the RSS.
+            if slot.memory_mb < self._budget:
+                break
             logger.info(
                 "ModelSlotManager: evicting %s (LRU, memory budget exceeded)",
                 slot.model_id,
             )
-            slot.engine.unload()
-            del self._slots[slot.model_id]
-            if sum(s.memory_mb for s in self._slots.values()) < self._budget:
-                break
+            self._evict_slot(slot)
 
 
 def _fmt_monotonic(t: float) -> str:
