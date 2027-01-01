@@ -54,6 +54,10 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
     def __init__(self, model: OnnxModel) -> None:
         super().__init__(model, "LpNormalization", "Mul", "FuseRMSNorm")
+        self._graph_inputs = {value.name for value in model.graph().input}
+        self._main_outputs = (
+            model.output_name_to_node(exclude_subgraphs=True) if len(model.graphs()) > 1 else None
+        )
         self._fused_shapes: dict[tuple[str, str], list[int | str]] = {}
 
     def fuse(
@@ -63,6 +67,12 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         output_name_to_node: dict[str, NodeProto],
     ) -> None:
         """Match RMSNorm pattern and replace with LpNormalization."""
+        # ORT's shape lookup uses the main graph. A nested input can shadow an outer name.
+        if self._main_outputs is not None:
+            if self._main_outputs.get(node.output[0]) is not node:
+                return
+            output_name_to_node = self._main_outputs
+
         # The weight Mul: Mul(weight_initializer, normalized_output)
         weight_index = self._find_weight_input(node)
         if weight_index is None:
@@ -80,15 +90,31 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
         div_node, sqrt_node, add_node, reduce_mean, pow_node = path
 
+        # Initializers listed as graph inputs are defaults that callers can override.
+        weight_name = node.input[weight_index]
+        if self._graph_inputs.intersection(
+            (weight_name, pow_node.input[1], *add_node.input, *reduce_mean.input[1:])
+        ):
+            return
+
         # The numerator must be the base of the square.
         root_input = pow_node.input[0]
         if div_node.input[0] != root_input:
             return
 
-        # Sequential matches may lack intermediate value_info. Each fusion preserves shape.
-        shape = self.model.get_shape(root_input) or self._fused_shapes.get(
-            (self.this_graph_name, root_input)
-        )
+        # A prior fusion preserves shape even if value_info leaves a dimension symbolic.
+        shape = self.model.get_shape(root_input)
+        cached = self._fused_shapes.get((self.this_graph_name, root_input))
+        if cached is not None:
+            if shape is not None and (
+                len(shape) != len(cached)
+                or any(
+                    isinstance(a, int) and isinstance(b, int) and a != b
+                    for a, b in zip(shape, cached, strict=True)
+                )
+            ):
+                return
+            shape = cached
         if not shape or not isinstance(shape[-1], int) or shape[-1] <= 0:
             return
         hidden_size = shape[-1]
@@ -114,7 +140,6 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         if np.shape(axes) != (1,) or axes[0] not in (-1, len(shape) - 1):
             return
 
-        weight_name = node.input[weight_index]
         weight_init = self.model.get_initializer(weight_name)
         if weight_init is None or tuple(weight_init.dims) != (hidden_size,):
             return

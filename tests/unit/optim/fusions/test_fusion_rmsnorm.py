@@ -152,19 +152,29 @@ def _run_inference(model: onnx.ModelProto, inputs: dict[str, np.ndarray]):
     return dict(zip(output_names, results, strict=False))
 
 
-def _assert_no_fusion(model: onnx.ModelProto) -> None:
+def _apply_and_compare(
+    model: onnx.ModelProto, overrides: dict[str, np.ndarray] | None = None
+) -> onnx.ModelProto:
     """Compare the optimized graph with the original on the same nonzero input."""
     onnx.checker.check_model(model, full_check=True)
     x = model.graph.input[0]
     shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
     feeds = {x.name: np.random.default_rng(42).uniform(0.25, 2, shape).astype(np.float32)}
+    feeds.update(overrides or {})
     expected = _run_inference(model, feeds)
 
     result = _apply_fusion(model)
     actual = _run_inference(result, feeds)
     for name, reference in expected.items():
         np.testing.assert_allclose(actual[name], reference, rtol=1e-4, atol=1e-5)
-    assert "LpNormalization" not in _get_op_types(result)
+    return result
+
+
+def _assert_no_fusion(
+    model: onnx.ModelProto, overrides: dict[str, np.ndarray] | None = None
+) -> None:
+    result = _apply_and_compare(model, overrides)
+    assert not OnnxModel(result).get_nodes_by_op_type("LpNormalization")
 
 
 # =============================================================================
@@ -184,7 +194,7 @@ class TestFusionRMSNormBasic:
         for node in (add, mul):
             node.input.reverse()
 
-        result = _apply_fusion(onnx.version_converter.convert_version(model, opset))
+        result = _apply_and_compare(onnx.version_converter.convert_version(model, opset))
 
         assert "LpNormalization" in _get_op_types(result)
 
@@ -266,6 +276,72 @@ class TestWeightAdjustment:
 
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
+
+    def test_loop_input_shadows_outer_initializer(self):
+        body = _make_rmsnorm_model(hidden_size=2, seq_len=2).graph
+        # Axis 2 is last for the outer initializer but not the Loop state.
+        reduction = body.node[1]
+        next(a for a in reduction.attribute if a.name == "axes").ints[0] = 2
+        state_shape = [1, 1, 2, 2]
+        for value in (body.input[0], body.output[0]):
+            value.CopyFrom(
+                helper.make_tensor_value_info(value.name, TensorProto.FLOAT, state_shape)
+            )
+        shadowed = numpy_helper.from_array(np.ones(state_shape[1:], np.float32), body.input[0].name)
+        body.input.insert(0, helper.make_tensor_value_info("cond", TensorProto.BOOL, []))
+        body.input.insert(0, helper.make_tensor_value_info("iteration", TensorProto.INT64, []))
+        body.output.insert(0, helper.make_tensor_value_info("next_cond", TensorProto.BOOL, []))
+        body.node.append(helper.make_node("Identity", ["cond"], ["next_cond"]))
+        loop = helper.make_node("Loop", ["count", "run", "state"], ["result"], body=body)
+        graph = helper.make_graph(
+            [loop],
+            "outer",
+            [helper.make_tensor_value_info("state", TensorProto.FLOAT, state_shape)],
+            [helper.make_tensor_value_info("result", TensorProto.FLOAT, state_shape)],
+            initializer=[
+                shadowed,
+                numpy_helper.from_array(np.asarray(1, np.int64), "count"),
+                numpy_helper.from_array(np.asarray(True), "run"),
+            ],
+        )
+        _assert_no_fusion(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]))
+
+    @pytest.mark.parametrize(
+        ("name", "override"), [("axes", 1), ("pow_exp", 3), ("epsilon", 1), ("weight", 0)]
+    )
+    def test_overridable_initializer(self, name, override):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        if name == "axes":
+            model.opset_import[0].version = 18
+            reduction = graph.node[1]
+            del reduction.attribute[:]
+            reduction.input.append(name)
+            graph.initializer.append(numpy_helper.from_array(np.asarray([-1], np.int64), name))
+        default = next(tensor for tensor in graph.initializer if tensor.name == name)
+        graph.input.append(helper.make_tensor_value_info(name, default.data_type, default.dims))
+        _assert_no_fusion(model, {name: np.full_like(numpy_helper.to_array(default), override)})
+
+    @pytest.mark.parametrize(
+        ("name", "value", "shape"),
+        [
+            ("pow_exp", 2, (2,)),
+            ("epsilon", 1e-6, (2,)),
+            ("epsilon", 0, ()),
+            ("epsilon", -1e-6, ()),
+            ("pow_exp", 2, (1, 1, 1, 1)),
+            ("epsilon", 1e-6, (1, 1, 1, 1)),
+        ],
+    )
+    def test_invalid_normalization_constant(self, name, value, shape):
+        model = _make_rmsnorm_model(hidden_size=2)
+        tensor = next(t for t in model.graph.initializer if t.name == name)
+        tensor.CopyFrom(numpy_helper.from_array(np.full(shape, value, np.float32), name))
+        if len(shape) == 4:
+            model.graph.output[0].type.tensor_type.shape.dim.insert(
+                0, onnx.TensorShapeProto.Dimension(dim_value=1)
+            )
+        _assert_no_fusion(model)
 
     def test_reversed_division(self):
         model = _make_rmsnorm_model()
@@ -426,6 +502,23 @@ class TestNoMatch:
 
 class TestMultipleInstances:
     """Tests for models with multiple RMSNorm patterns."""
+
+    def test_symbolic_intermediate_uses_preserved_shape(self):
+        model = _make_multi_rmsnorm_model()
+        first_output = model.graph.node[5].output[0]
+        model.graph.value_info.append(
+            helper.make_tensor_value_info(first_output, TensorProto.FLOAT, [1, 8, "hidden"])
+        )
+        assert _count_op(_apply_and_compare(model), "LpNormalization") == 3
+
+    @pytest.mark.parametrize("shape", [[1, 8, 32], [1, 1, 8, 64], [1, 4, 64]])
+    def test_contradictory_intermediate_shape(self, shape):
+        model = _make_multi_rmsnorm_model(num_layers=2)
+        first_output = model.graph.node[5].output[0]
+        model.graph.value_info.append(
+            helper.make_tensor_value_info(first_output, TensorProto.FLOAT, shape)
+        )
+        assert _count_op(_apply_fusion(model), "LpNormalization") == 1
 
     def test_multiple_rmsnorm_instances(self):
         """Model with multiple RMSNorm patterns should all be fused."""
