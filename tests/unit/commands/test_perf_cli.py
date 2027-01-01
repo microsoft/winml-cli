@@ -619,7 +619,7 @@ class TestPerfUnifiedPipeline:
                 inside_native_suppression = previous
 
         @contextmanager
-        def check_lock(directory: Path):
+        def check_lock(directory: Path, *, graph: Path):
             nonlocal inside_artifact_lock
             assert directory == graph.parent
             assert not inside_native_suppression

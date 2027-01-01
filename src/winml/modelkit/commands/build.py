@@ -1723,6 +1723,7 @@ def _run_single_build(
                     converter=converter,
                     current_path=work / final_path.name,
                     output_path=work / conversion_path.name,
+                    original_input=source_path,
                     publish_dir=publish_dir,
                     stage_timings=stage_timings,
                     reused=reused,
@@ -2145,6 +2146,7 @@ def _run_convert_stage(
     converter: CGCExporter,
     current_path: Path,
     output_path: Path,
+    original_input: Path | None = None,
     stage_timings: list[tuple[str, float | None]],
     publish_dir: Path | None = None,
     reused: bool = False,
@@ -2167,6 +2169,7 @@ def _run_convert_stage(
                 coordinate=True,
                 source=current_path,
                 verify_snapshot=True,
+                conversion_input=original_input,
             )
             with plan.stage() as stage:
                 snapshot = stage.parent / "input" / current_path.name

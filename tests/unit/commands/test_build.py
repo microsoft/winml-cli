@@ -2198,7 +2198,7 @@ class TestBuildPipelineStageControls:
         conflict = filename == "model.mlir.data"
         with (
             patch.object(CGCExporter, "export_onnx") as convert,
-            pytest.raises(ValueError) if conflict else nullcontext(),
+            pytest.raises(ValueError, match="protected file") if conflict else nullcontext(),
         ):
             _run_single_build(
                 config=config,
@@ -2274,10 +2274,13 @@ class TestBuildPipelineStageControls:
     def test_cached_conversion_publishes_only_converted_files(
         self, tmp_path, payloads, fail_publish
     ):
+        import hashlib
+
         from winml.modelkit.commands.build import _run_single_build
         from winml.modelkit.config import WinMLBuildConfig
         from winml.modelkit.export import WinMLExportConfig
         from winml.modelkit.export.cgc import CGCExporter
+        from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
 
         config = WinMLBuildConfig.from_dict({"export": None})
         config.convert = WinMLExportConfig(target="cgir", options={"external_weights": True})
@@ -2290,6 +2293,16 @@ class TestBuildPipelineStageControls:
         metadata = tmp_path / "model_metadata.json"
         for path in (mlir, weights, metadata):
             path.write_bytes(original)
+
+        WinMLManifest(
+            final_artifact=cached.name,
+            extras={
+                "published_artifacts": {
+                    path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (mlir, weights, metadata)
+                }
+            },
+        ).save(tmp_path / MANIFEST_FILENAME)
 
         def convert(model, *, output_data_file):
             assert model != cached and model.read_bytes() == current
@@ -2444,7 +2457,13 @@ class TestBuildPipelineStageControls:
                 side_effect=ImportError if conflict == "unavailable" else None,
             ),
             pytest.raises(
-                ValueError, match=r"protected file|Cannot verify conversion|Cached model changed"
+                ValueError,
+                match={
+                    "mlir": "protected file",
+                    "mlirbc": "protected file",
+                    "unavailable": "Cannot verify conversion",
+                    "snapshot": "Cached model changed",
+                }[conflict],
             ),
         ):
             _run_convert_stage(

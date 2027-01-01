@@ -265,6 +265,11 @@ the same model pattern more than once.
   require CGC for this check. Native compilation takes a shared lock. An
   unrelated publisher may wait until compilation and loading finish.
 
+Publication checks the output tree, its logical and physical ancestors and
+graph links in immediate sibling directories. A filesystem has no general
+index of incoming symbolic links. Keep models referenced from unrelated
+trees in dedicated output directories and coordinate external readers.
+
 ### Using a read-only home directory
 
 If the default lock directory is unavailable, set `WINML_ARTIFACT_LOCK_DIR`

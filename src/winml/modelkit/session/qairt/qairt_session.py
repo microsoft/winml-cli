@@ -114,7 +114,7 @@ class WinMLQairtSession(WinMLSession):
         logger.info("Virtual environment ready: %s", venv_python)
 
         # The subprocess and the wrapper must see the same graph and weights.
-        with _artifact_lock(self._onnx_path.parent):
+        with _artifact_lock(self._onnx_path.parent, graph=self._onnx_path):
             self._compile_to_qnn_bin(venv_python)
             logger.info("QNN bin compiled: %s", self._bin_path)
             self._create_context_bin_info()
