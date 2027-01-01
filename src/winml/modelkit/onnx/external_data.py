@@ -202,10 +202,13 @@ def get_onnx_model_hash(model_path: str | Path, *, strict: bool = False) -> str:
         logger.debug("Could not inspect ONNX external data for hashing: %s", model_path)
         external_files = []
 
+    # Match the lexical parent used by ONNX and the private build snapshot.
+    # The graph file itself is still opened through the supplied path.
+    weight_dir = Path(os.path.abspath(model_path)).parent  # noqa: PTH100
     for location in external_files:
         data_path = Path(location)
         if not data_path.is_absolute():
-            data_path = model_path.parent / data_path
+            data_path = weight_dir / data_path
         hash_obj.update(b"\0external-data\0")
         hash_obj.update(location.replace("\\", "/").encode("utf-8"))
         hash_obj.update(b"\0")

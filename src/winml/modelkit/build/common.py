@@ -355,6 +355,12 @@ _BUILD_CWD_LOCK = threading.RLock()
 _P = ParamSpec("_P")
 
 
+def _check_source_identity(source: Path | None, expected: str | None) -> None:
+    """Recheck a cache identity while the caller holds the artifact lock."""
+    if source is not None and expected is not None and get_onnx_model_hash(source) != expected:
+        raise ValueError(f"Source changed after configuration: {source}. Retry the build.")
+
+
 def _check_build_paths(output_dir: Path, source: Path | None = None) -> None:
     """Check relative paths before config validation while the working directory is stable."""
     with _BUILD_CWD_LOCK, _artifact_lock(output_dir):
@@ -427,6 +433,7 @@ def _build_workspace(
     if not rebuild and not converting:
         with _artifact_lock(output_dir):
             if final.is_file():
+                _check_source_identity(source, expected_source_hash)
                 yield output_dir
                 return
     protected: set[Path] = set()
@@ -445,6 +452,7 @@ def _build_workspace(
         with _artifact_lock(output_dir):
             cached = final.is_file()
             if cached:
+                _check_source_identity(source, expected_source_hash)
                 for retained in _surviving_dependencies(output_dir, set()).values():
                     protected.update(retained)
                 for path in metadata:
@@ -671,13 +679,7 @@ class _StagedRebuild:
             if self.source is not None:
                 # Copy the graph and dependencies from one published generation.
                 with self._locked():
-                    if (
-                        self.expected_source_hash is not None
-                        and get_onnx_model_hash(self.source) != self.expected_source_hash
-                    ):
-                        raise ValueError(
-                            f"Source changed after configuration: {self.source}. Retry the build."
-                        )
+                    _check_source_identity(self.source, self.expected_source_hash)
                     shared, accepted, contexts = _stage_input(
                         self.source, stage, self.output_dir, reserved or self.stale
                     )

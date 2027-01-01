@@ -246,6 +246,10 @@ class TestCopyOnnxModel:
 
         original = onnx.load(src)
         original_weights = weights.read_bytes()
+        identity = get_onnx_model_hash(src, strict=True)
+        weights.write_bytes(original_weights[::-1])
+        assert get_onnx_model_hash(src, strict=True) != identity
+        weights.write_bytes(original_weights)
         if overlap:
             dst = tmp_path / "out.onnx"
             with pytest.raises(ONNXSaveError, match="overlaps"):

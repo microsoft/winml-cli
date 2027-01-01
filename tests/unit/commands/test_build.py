@@ -2500,7 +2500,8 @@ class TestBuildPipelineStageControls:
         assert other.read_bytes() == original
         assert previous.read_bytes() == (tmp_path / "input.onnx").read_bytes()
 
-    def test_onnx_cache_rechecks_source_before_staging(self, tmp_path, monkeypatch, payloads):
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_onnx_cache_rechecks_source_before_staging(self, tmp_path, monkeypatch, payloads, warm):
         from winml.modelkit.commands.build import _run_single_build
 
         cache = tmp_path / "cache"
@@ -2510,15 +2511,23 @@ class TestBuildPipelineStageControls:
         source = tmp_path / "model.onnx"
         self._write_model(source, "raw")
 
+        args = ["-c", str(config), "--use-cache", "--ep", "cpu", "-m", str(source)]
+        if warm:
+            initial = _invoke(args)
+            assert initial.exit_code == 0, initial.output
+            payloads["compile"].reset_mock()
+        before = {p: p.read_bytes() for p in cache.rglob("*_model.onnx")}
+        assert bool(before) == warm
+
         def switch_source(**kwargs):
             self._write_model(source, "qdq")
             _run_single_build(**kwargs)
 
         with patch("winml.modelkit.commands.build._run_single_build", side_effect=switch_source):
-            result = _invoke(["-c", str(config), "--use-cache", "--ep", "cpu", "-m", str(source)])
+            result = _invoke(args)
         assert result.exit_code != 0
         assert "Source changed after configuration" in result.output
-        assert not list(cache.rglob("*_model.onnx"))
+        assert {p: p.read_bytes() for p in cache.rglob("*_model.onnx")} == before
         payloads["compile"].assert_not_called()
 
     def test_onnx_cache_uses_weights_beside_graph_link(self, tmp_path, monkeypatch, payloads):
