@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import onnx
+from google.protobuf.message import Message
+from onnx.external_data_helper import uses_external_data
 from rich.console import Console
 
 from .artifacts import cgc_metadata_path
@@ -23,6 +26,8 @@ from .foundry import FoundryToolboxUnavailableError, create_foundry_compiler
 
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from _foundry import CompilerError
     from torch import nn
 
@@ -46,6 +51,21 @@ class CGCExportResult:
     input_names: tuple[str, ...]
     output_names: tuple[str, ...]
     export_stats: dict[str, Any] | None = None
+
+
+def _external_data_locations(message: Message) -> Iterator[str]:
+    """Include nested and sparse tensors, which ONNX's tensor iterator can omit."""
+    if isinstance(message, onnx.TensorProto):
+        if not uses_external_data(message):
+            return
+        for entry in message.external_data:
+            if entry.key == "location":
+                yield entry.value
+        return
+    for field, value in message.ListFields():
+        if field.message_type is not None:
+            for child in (value,) if isinstance(value, Message) else value:
+                yield from _external_data_locations(child)
 
 
 def _supports_compile_torch() -> bool:
@@ -252,7 +272,6 @@ class CGCExporter:
             raise FileNotFoundError(f"ONNX model not found: {source_path}")
 
         output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.console.print("\n" + "=" * 80)
         self.console.print("[bold cyan]ONNX to CGC export process[/bold cyan]")
@@ -263,6 +282,23 @@ class CGCExporter:
         export_start = time.monotonic()
 
         model_proto = onnx.load(str(source_path), load_external_data=False)
+        locations = set(_external_data_locations(model_proto))
+        resolved_source = source_path.resolve()
+        # ONNX collapses .. lexically for weights, while POSIX follows symlinks first.
+        lexical_parent = Path(os.path.abspath(source_path)).parent  # noqa: PTH100
+        data_dirs = {source_path.parent.resolve(), resolved_source.parent, lexical_parent}
+        inputs = {resolved_source}
+        # Keep both spellings when a location crosses a symlink before '..'.
+        candidates = locations | {os.path.normpath(name) for name in locations}
+        inputs.update((base / name).resolve() for base in data_dirs for name in candidates)
+        for artifact in self.output_artifacts(output_path):
+            if artifact.resolve() in inputs or (
+                artifact.exists()
+                and any(artifact.samefile(path) for path in inputs if path.exists())
+            ):
+                raise ValueError(f"CGC output overlaps an ONNX input file: {artifact}")
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         initializer_names = {initializer.name for initializer in model_proto.graph.initializer}
         initializer_names.update(
             initializer.values.name for initializer in model_proto.graph.sparse_initializer

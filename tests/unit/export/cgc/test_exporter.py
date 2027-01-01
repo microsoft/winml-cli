@@ -4,6 +4,7 @@
 # --------------------------------------------------------------------------
 
 import json
+import os
 import sys
 from enum import Enum
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
-from onnx import ModelProto, TensorProto, helper, numpy_helper, save_model
+from onnx import ModelProto, TensorProto, checker, helper, load, numpy_helper, save_model
 
 from winml.modelkit.export import InputTensorSpec, WinMLExportConfig
 from winml.modelkit.export.cgc import (
@@ -341,12 +342,192 @@ class _ExternalMlirCompiler:
         return _MlirModule(b"module { cgc.test }")
 
 
-def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("output_name", "weights_name", "alias"),
+    [
+        ("source.onnx", "params.bin", None),
+        ("model.mlir", "model.mlir", None),
+        ("model.mlir", "model.mlir.data", None),
+        ("model.mlir", "model_metadata.json", None),
+        ("model.mlir", "params.bin", "source.onnx"),
+        ("model.mlir", "params.bin", "params.bin"),
+    ],
+)
+def test_export_rejects_input_collisions(tmp_path, output_name, weights_name, alias):
+    source = tmp_path / "source.onnx"
+    output = tmp_path / output_name
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=weights_name, size_threshold=0
+    )
+    if alias is not None:
+        output.hardlink_to(tmp_path / alias)
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions(external_weights=True)).export_onnx(source, output)
+
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
+    checker.check_model(str(source))
+
+
+def test_export_protects_sparse_weights(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=output.name, size_threshold=0
+    )
+    model = load(source, load_external_data=False)
+    weight = model.graph.initializer.pop(0)
+    indices = numpy_helper.from_array(np.arange(weight.dims[0], dtype=np.int64))
+    model.graph.sparse_initializer.append(helper.make_sparse_tensor(weight, indices, weight.dims))
+    save_model(model, source)
+    checker.check_model(str(source))
+    original = output.read_bytes()
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+
+    assert output.read_bytes() == original
+
+
+@pytest.mark.parametrize("lexical", [True, False])
+def test_export_protects_nested_weights_after_parent_traversal(tmp_path, monkeypatch, lexical):
+    graphs = tmp_path / "graphs"
+    inner = graphs / "inner"
+    inner.mkdir(parents=True)
+    graph = graphs / "source.onnx"
+    location = "weights/model.mlir"
+    resolved_weights = graphs / location
+    lexical_weights = tmp_path / location
+    resolved_weights.parent.mkdir()
+    lexical_weights.parent.mkdir()
+
+    model = _make_model()
+    weight = model.graph.initializer.pop(0)
+    constant = helper.make_node("Constant", [], ["value"], value=weight)
+    value = helper.make_tensor_value_info("value", weight.data_type, weight.dims)
+    branch = helper.make_graph([constant], "branch", [], [value])
+    model.graph.input.append(helper.make_tensor_value_info("condition", TensorProto.BOOL, []))
+    model.graph.node.insert(
+        0,
+        helper.make_node(
+            "If", ["condition"], [weight.name], then_branch=branch, else_branch=branch
+        ),
+    )
+    save_model(
+        model,
+        graph,
+        save_as_external_data=True,
+        convert_attribute=True,
+        location=location,
+        size_threshold=0,
+    )
+    checker.check_model(str(graph))
+    lexical_weights.write_bytes(resolved_weights.read_bytes())
+
+    if os.name == "nt":
+        # Windows collapses .. before opening the graph. Simulate ONNX's lexical base.
+        source = graph
+        abspath = os.path.abspath
+
+        def graph_abspath(path):
+            if os.fspath(path) == str(graph):
+                return str(tmp_path / graph.name)
+            return abspath(path)
+
+        monkeypatch.setattr(os.path, "abspath", graph_abspath)
+    else:
+        link = tmp_path / "link"
+        link.symlink_to(inner, target_is_directory=True)
+        source = link / ".." / graph.name
+
+    original = {path: path.read_bytes() for path in (graph, lexical_weights, resolved_weights)}
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(
+            source, lexical_weights if lexical else resolved_weights
+        )
+
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
+
+
+def test_export_protects_lexically_normalized_weight_location(tmp_path, monkeypatch):
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    save_model(
+        _make_model(), source, save_as_external_data=True, location=output.name, size_threshold=0
+    )
+    original = output.read_bytes()
+    model = load(source, load_external_data=False)
+    relative = f"link/../{output.name}"
+    for entry in model.graph.initializer[0].external_data:
+        if entry.key == "location":
+            entry.value = relative
+    save_model(model, source)
+
+    inner = tmp_path / "other" / "inner"
+    inner.mkdir(parents=True)
+    if os.name == "nt":
+        # Simulate POSIX symlink traversal for the unnormalized weight path.
+        resolve = Path.resolve
+
+        def resolve_location(path, *args, **kwargs):
+            if path == tmp_path / relative:
+                return inner.parent / output.name
+            return resolve(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve_location)
+    else:
+        (tmp_path / "link").symlink_to(inner, target_is_directory=True)
+
+    with (
+        patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler),
+        pytest.raises(ValueError, match="overlaps"),
+    ):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+    assert output.read_bytes() == original
+
+
+def test_export_ignores_stale_location_on_inline_tensor(tmp_path: Path) -> None:
+    source = tmp_path / "source.onnx"
+    output = tmp_path / "model.mlir"
+    model = _make_model()
+    weight = model.graph.initializer[0]
+    weight.data_location = TensorProto.DEFAULT
+    weight.external_data.add(key="location", value=output.name)
+    save_model(model, source)
+    original = source.read_bytes()
+
+    with patch("winml.modelkit.export.cgc.exporter.create_foundry_compiler", _ExternalMlirCompiler):
+        CGCExporter(CGCOptions()).export_onnx(source, output)
+
+    assert output.is_file()
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("external_source", [False, True])
+def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path, external_source: bool) -> None:
     source = tmp_path / "source.onnx"
     output = tmp_path / "model.mlir"
     sidecar = output.with_name(f"{output.name}.data")
     metadata = tmp_path / "model_metadata.json"
-    save_model(_make_model(), str(source))
+    save_model(
+        _make_model(),
+        source,
+        save_as_external_data=external_source,
+        location="params.bin",
+        size_threshold=0,
+    )
+    original = {path: path.read_bytes() for path in tmp_path.iterdir()}
     sidecar.write_bytes(b"old weights")
 
     with patch(
@@ -358,6 +539,8 @@ def test_external_mlir_overwrite_replaces_sidecar(tmp_path: Path) -> None:
             output,
         )
 
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
     assert output.read_text(encoding="utf-8") == "module { cgc.test }"
     assert sidecar.read_bytes() == b"new weights"
     assert json.loads(metadata.read_text(encoding="utf-8"))["format"] == "cgc-input-ir"
