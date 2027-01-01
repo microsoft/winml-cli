@@ -25,6 +25,14 @@ if TYPE_CHECKING:
 from ..onnx import load_onnx
 
 
+def _hierarchy_sidecar_path(onnx_path: str) -> Path:
+    model = Path(onnx_path)
+    sidecar = model.with_name(f"{model.stem}_hierarchy.json")
+    if sidecar.exists() and sidecar.samefile(model):
+        raise ValueError(f"Hierarchy sidecar points to the ONNX model: {sidecar}")
+    return sidecar
+
+
 class ONNXUtils:
     """Utilities for ONNX model manipulation and analysis."""
 
@@ -210,7 +218,7 @@ class ONNXUtils:
         Returns:
             Path to created sidecar file
         """
-        sidecar_path = onnx_path.replace(".onnx", "_hierarchy.json")
+        sidecar_path = _hierarchy_sidecar_path(onnx_path)
 
         sidecar_data = {
             "version": "1.0",
@@ -227,12 +235,10 @@ class ONNXUtils:
             "metadata": metadata,
         }
 
-        from pathlib import Path
-
-        with Path(sidecar_path).open("w") as f:
+        with sidecar_path.open("w", encoding="utf-8") as f:
             json.dump(sidecar_data, f, indent=2)
 
-        return sidecar_path
+        return str(sidecar_path)
 
     @staticmethod
     def validate_hierarchy_consistency(onnx_path: str) -> dict[str, Any]:
@@ -250,11 +256,11 @@ class ONNXUtils:
             onnx_hierarchy = ONNXUtils.extract_hierarchy_metadata(onnx_model)
 
             # Load sidecar hierarchy
-            sidecar_path = onnx_path.replace(".onnx", "_hierarchy.json")
-            if not Path(sidecar_path).exists():
+            sidecar_path = _hierarchy_sidecar_path(onnx_path)
+            if not sidecar_path.exists():
                 return {"consistent": False, "error": "Sidecar file not found"}
 
-            with Path(sidecar_path).open() as f:
+            with sidecar_path.open(encoding="utf-8") as f:
                 sidecar_data = json.load(f)
 
             sidecar_hierarchy = sidecar_data.get("node_tags", {})

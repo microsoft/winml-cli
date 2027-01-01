@@ -6,10 +6,43 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
+import onnx
+import pytest
 from onnx import TensorProto, helper
 
-from winml.modelkit.core.onnx_utils import get_io_config
+from winml.modelkit.core import get_io_config
+from winml.modelkit.core.onnx_utils import ONNXUtils
+
+
+class TestHierarchySidecar:
+    @pytest.mark.parametrize("relative_path", ["model.ONNX", "a.onnx/model.onnx", "v.onnx.2.onnx"])
+    def test_round_trip_preserves_model(self, tmp_path: Path, relative_path: str) -> None:
+        model_path = tmp_path / relative_path
+        model_path.parent.mkdir(exist_ok=True)
+        tensor = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+        graph = helper.make_graph([], "test", [tensor], [tensor])
+        onnx.save_model(helper.make_model(graph), model_path)
+        original = model_path.read_bytes()
+
+        created = ONNXUtils.create_sidecar_file(str(model_path), {}, {})
+
+        assert model_path.read_bytes() == original
+        assert Path(created) == model_path.with_name(f"{model_path.stem}_hierarchy.json")
+        assert ONNXUtils.validate_hierarchy_consistency(str(model_path))["consistent"]
+
+    def test_rejects_sidecar_linked_to_model(self, tmp_path: Path) -> None:
+        model_path = tmp_path / "model.onnx"
+        onnx.save_model(helper.make_model(helper.make_graph([], "test", [], [])), model_path)
+        original = model_path.read_bytes()
+        (tmp_path / "model_hierarchy.json").hardlink_to(model_path)
+
+        with pytest.raises(ValueError):
+            ONNXUtils.create_sidecar_file(str(model_path), {}, {})
+
+        assert model_path.read_bytes() == original
 
 
 class TestGetIoConfig:
