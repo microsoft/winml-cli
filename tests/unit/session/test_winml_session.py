@@ -1545,6 +1545,71 @@ class TestWinMLSessionProviders:
 class TestWinMLSessionInference:
     """Test WinMLSession inference execution."""
 
+    @pytest.mark.parametrize("task", [None, "feature-extraction", "question-answering"])
+    @pytest.mark.parametrize("schema_only", [False, True])
+    def test_onnx_directory_task_preserves_raw_tensors(
+        self,
+        tmp_path,
+        simple_matmul_onnx,
+        sample_input,
+        cpu_ep_device,
+        cpu_winml_session,
+        monkeypatch,
+        task,
+        schema_only,
+    ):
+        from winml.modelkit.build import build_onnx_model
+        from winml.modelkit.config import WinMLBuildConfig
+        from winml.modelkit.inference import InferenceEngine
+
+        _stub_registry(monkeypatch, cpu_ep_device)
+        result = build_onnx_model(
+            simple_matmul_onnx,
+            config=WinMLBuildConfig.from_dict({"loader": {"task": task}, "export": None}),
+            output_dir=tmp_path / "out",
+            skip_optimize=True,
+        )
+        engine = InferenceEngine()
+        # Loading a raw model must also clear a previously discovered pipeline schema.
+        engine.load_schema_only(simple_matmul_onnx, task="image-classification")
+        assert engine.user_input_schema is not None
+        if schema_only:
+            engine.load_schema_only(result.output_dir)
+        else:
+            engine.load(result.output_dir, device="cpu", ep="cpu")
+            prediction = engine.predict(inputs=sample_input)
+            expected = cpu_winml_session.run(sample_input)
+            assert prediction.predictions == {
+                name: value.tolist() for name, value in expected.items()
+            }
+            overridden = engine.predict(inputs=sample_input, task="text-classification")
+            assert overridden.predictions == prediction.predictions
+        assert engine.task == task
+        assert engine.user_input_schema is None
+        assert engine.pipeline_mapping is None
+        assert engine.pipeline_params is None
+
+    def test_directory_with_model_id_keeps_pipeline(
+        self, simple_matmul_onnx, cpu_ep_device, monkeypatch
+    ):
+        from winml.modelkit.inference import TASK_REGISTRY, InferenceEngine
+        from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
+
+        _stub_registry(monkeypatch, cpu_ep_device)
+        model = simple_matmul_onnx.rename(simple_matmul_onnx.with_name("model.onnx"))
+        task = "feature-extraction"
+        manifest = WinMLManifest(source="hf", model_id="test/model", task=task)
+        manifest.save(model.parent / MANIFEST_FILENAME)
+        engine = InferenceEngine()
+        with (
+            patch("transformers.AutoConfig.from_pretrained"),
+            patch("winml.modelkit.inference.pipeline.create_pipeline"),
+        ):
+            engine.load(model.parent, device="cpu", ep="cpu")
+        assert engine.model_id == manifest.model_id
+        assert engine.user_input_schema == TASK_REGISTRY[task].user_inputs
+        assert engine.pipeline_mapping == TASK_REGISTRY[task].mapping
+
     def test_basic_inference(
         self,
         cpu_winml_session: WinMLSession,

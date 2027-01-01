@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import base64
 from contextlib import asynccontextmanager
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from winml.modelkit.inference import TASK_REGISTRY, InputField, Prediction, PredictionResult
 from winml.modelkit.serve.app import _register_routes
 from winml.modelkit.serve.manager import SingleModelManager
+from winml.modelkit.utils import MANIFEST_FILENAME, WinMLManifest
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +94,41 @@ def _make_app(engine: MagicMock) -> FastAPI:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("keyed", [False, True])
+def test_discovery_uses_loaded_input_schema(tmp_path: Path, raw: bool, keyed: bool) -> None:
+    task = "feature-extraction"
+    engine = _make_engine(task, schema=None) if raw else _make_engine(task)
+    if raw:
+        engine.model_id = None
+    engine.model_path = str(tmp_path)
+    prefix = "variant_" if keyed else ""
+    manifest = WinMLManifest(source="onnx" if raw else "hf", task=task, model_id=engine.model_id)
+    manifest.save(tmp_path / f"{prefix}{MANIFEST_FILENAME}")
+    if keyed:
+        # The loaded variant can differ from the directory's plain manifest.
+        WinMLManifest(source="hf", task="question-answering", model_id="other/model").save(
+            tmp_path / MANIFEST_FILENAME
+        )
+
+    fields = engine.user_input_schema or []
+    names = {field.name for field in fields}
+    with TestClient(_make_app(engine)) as client:
+        for endpoint in ("/v1/schema", "/v1/models/loaded/schema"):
+            schema = client.get(endpoint).json()
+            assert schema["task"] == engine.task
+            assert {field["name"] for field in schema["user_inputs"]} == names
+        override = "question-answering"
+        schema = client.get("/v1/schema", params={"task": override}).json()
+        expected = [] if raw else TASK_REGISTRY[override].user_inputs
+        assert {item["name"] for item in schema["user_inputs"]} == {f.name for f in expected}
+        tool = client.get("/v1/tools").json()["tools"][0]["function"]
+        mcp = client.get("/v1/mcp-schema").json()["tools"][0]
+        assert tool["parameters"] == mcp["inputSchema"]
+        assert set(tool["parameters"]["properties"]) == names
+        assert set(tool["parameters"]["required"]) == {f.name for f in fields if f.required}
 
 
 class TestPredictJsonBasic:

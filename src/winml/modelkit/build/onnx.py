@@ -141,10 +141,12 @@ def build_onnx_model(
     stages_skipped: list[str] = []
     stage_timings: dict[str, float] = {}
 
-    # Copy input ONNX to output dir as starting point
-    current_path = output_dir / onnx_path.name
-    if current_path.resolve() != onnx_path.resolve():
-        copy_onnx_model(onnx_path, current_path)
+    # A raw copy in a keyed directory can be mistaken for a built model.
+    current_path = onnx_path
+    if not cache_key:
+        current_path = output_dir / onnx_path.name
+        if current_path.resolve() != onnx_path.resolve():
+            copy_onnx_model(onnx_path, current_path)
 
     # =========================================================================
     # [1]-[4] OPTIMIZE -> QUANTIZE -> COMPILE -> FINALIZE
@@ -207,6 +209,7 @@ def build_onnx_model(
 
     manifest = WinMLManifest(
         source="onnx",
+        task=config.loader.task,
         input_onnx=str(onnx_path),
         timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         elapsed_seconds=round(elapsed, 3),

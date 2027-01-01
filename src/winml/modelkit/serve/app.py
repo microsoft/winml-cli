@@ -643,10 +643,9 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
     async def model_schema(model_id: str, task: str | None = None) -> dict[str, Any]:
         """Return the request/response schema for a specific model.
 
-        User inputs from TASK_REGISTRY, pipeline parameters discovered
-        from the loaded pipeline's _sanitize_parameters signature.
-        Optional ``task`` query param overrides the model's default task
-        for input schema resolution (e.g. sentence-similarity vs feature-extraction).
+        The loaded pipeline provides user inputs and parameters. An optional
+        task override selects another registered input schema for pipeline models.
+        Raw ONNX models accept tensors directly.
         """
         manifest = _load_manifest(model_id)
         if manifest is None:
@@ -754,23 +753,11 @@ def _register_routes(app: FastAPI, *, mode: str) -> None:
 
 
 def _manifest_from_engine(engine: InferenceEngine) -> dict[str, Any]:
-    """Build manifest dict from engine, trying build_manifest.json first."""
-    if engine.model_path:
-        from ..utils.manifest import MANIFEST_FILENAME, WinMLManifest
-
-        manifest_file = Path(engine.model_path) / MANIFEST_FILENAME
-        if manifest_file.exists():
-            try:
-                return WinMLManifest.load(manifest_file).to_dict()
-            except (json.JSONDecodeError, TypeError, ValueError, OSError) as e:
-                logger.warning("Failed to load manifest: %s", e)
-
+    """Describe the loaded variant, which may differ from the directory's plain manifest."""
     return {
         "model_id": engine.model_id or "unknown",
         "task": engine.task or "unknown",
-        "parameters": {},
-        "model_io": {},
-        "processing": {},
+        "user_inputs": engine.user_input_schema,
     }
 
 
@@ -779,23 +766,21 @@ def _build_model_schema(
     engine: InferenceEngine | None = None,
     task_override: str | None = None,
 ) -> dict[str, Any]:
-    """Build request/response schema from TASK_REGISTRY + engine.
-
-    User inputs come from TASK_REGISTRY[task]. Pipeline parameters come from
-    the engine's _discover_pipeline_params (if available).
-    When *task_override* is provided, user_inputs are resolved from that task
-    instead (e.g. ``sentence-similarity`` for a ``feature-extraction`` model).
-    """
+    """Describe the loaded model's inputs, honoring pipeline task overrides."""
     from ..inference.tasks import TASK_REGISTRY
 
-    task = task_override or manifest.get("task", "")
+    task = manifest.get("task", "")
     model_id = manifest.get("model_id", "unknown")
 
-    # User inputs from registry
+    # Task metadata alone does not give a raw ONNX model a preprocessing pipeline.
+    fields = engine.user_input_schema if engine is not None else None
+    if engine is None or (task_override and fields is not None):
+        task = task_override or task
+        spec = TASK_REGISTRY.get(task)
+        fields = spec.user_inputs if spec else None
     user_inputs: list[dict[str, Any]] = []
-    spec = TASK_REGISTRY.get(task)
-    if spec:
-        for f in spec.user_inputs:
+    if fields:
+        for f in fields:
             entry: dict[str, Any] = {
                 "name": f.name,
                 "type": f.type,

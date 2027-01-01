@@ -5,8 +5,8 @@
 
 """APISchemaGenerator — registry-driven OpenAI tool generation.
 
-Generates OpenAI function-calling tool definitions from TASK_REGISTRY.
-User inputs come from the registry; pipeline parameters from the manifest.
+Generates OpenAI function-calling tool definitions using the loaded engine's
+input schema, with the task registry as a fallback for standalone manifests.
 """
 
 from __future__ import annotations
@@ -32,8 +32,7 @@ _TYPE_MAP: dict[str, dict[str, Any]] = {
 class APISchemaGenerator:
     """Generate OpenAI-compatible tool definitions from TASK_REGISTRY + manifest.
 
-    The registry provides user_inputs (what the model needs).
-    The manifest provides model_id, task, and optional pipeline parameters.
+    The manifest provides model_id, task and optional input fields.
     """
 
     def __init__(self, manifest: dict) -> None:
@@ -88,8 +87,10 @@ class APISchemaGenerator:
         required: list[str] = []
 
         spec = TASK_REGISTRY.get(self.task)
-        if spec:
-            for field in spec.user_inputs:
+        # An explicit None from the loaded engine means raw tensor inputs.
+        fields = self.manifest.get("user_inputs", spec.user_inputs if spec else None)
+        if fields:
+            for field in fields:
                 prop = dict(_TYPE_MAP.get(field.type, {"type": "string"}))
                 # Binary types get an encoding hint prepended to description
                 if field.type in BINARY_TYPES:
