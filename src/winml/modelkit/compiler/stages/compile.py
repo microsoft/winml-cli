@@ -17,9 +17,9 @@ from typing import TYPE_CHECKING, ClassVar, cast
 
 import numpy as np
 from filelock import FileLock
-from onnx import AttributeProto
+from onnx import AttributeProto, numpy_helper
 
-from ...onnx import load_onnx, save_onnx
+from ...onnx import SupportedONNXType, load_onnx, save_onnx
 from ...onnx.epcontext import select_main_epcontext_partition_name
 from ...session import (
     EPDeviceTarget,
@@ -281,23 +281,59 @@ class CompileStage(BaseStage):
         """Validate compiled model produces outputs."""
         context.log("Validating compiled model...")
 
-        # Generate dummy inputs
-        inputs = self._generate_dummy_inputs(session)
+        import onnxruntime as ort
 
-        # Run warmup
-        warmup_runs = context.config.get("warmup_runs", 1)
         try:
-            for _ in range(warmup_runs):
-                outputs = session.run(None, inputs)
+            inputs = self._generate_dummy_inputs(session)
+            packed_types = (SupportedONNXType.INT4, SupportedONNXType.UINT4)
+            packed_names = {kind.onnx_type for kind in packed_types}
+            # The default ORT run executes every node. Limit NumPy fetches to
+            # representable outputs and keep their original diagnostic indices.
+            fetches = {
+                i: output.name
+                for i, output in enumerate(session.get_outputs())
+                if not any(name in output.type for name in packed_names)
+            }
+            feeds: dict[str, np.ndarray | ort.OrtValue] = {}
+            for name, value in inputs.items():
+                kind = SupportedONNXType.from_np_type(value.dtype)
+                if kind in packed_types:
+                    # NumPy stores one byte per logical element. ORT uses the same
+                    # shape but consumes packed nibbles from the start of the buffer.
+                    raw = numpy_helper.from_array(value).raw_data
+                    storage = np.zeros(value.shape, dtype=np.uint8)
+                    storage.flat[: len(raw)] = np.frombuffer(raw, dtype=np.uint8)
+                    feeds[name] = ort.OrtValue.ortvalue_from_numpy_with_onnx_type(
+                        storage, kind.tensor_proto_type
+                    )
+                elif not fetches:
+                    feeds[name] = ort.OrtValue.ortvalue_from_numpy(value)
+                else:
+                    feeds[name] = value
+
+            for _ in range(max(1, context.config.get("warmup_runs", 1))):
+                if fetches:
+                    outputs = session.run(list(fetches.values()), feeds)
+                else:
+                    # An all-packed result has no NaN/Inf check and cannot be converted to NumPy.
+                    session.run_with_ort_values(None, feeds)
+                    outputs = []
         except Exception as e:
             context.add_error(f"Validation inference failed: {e}")
             return
 
-        # Check outputs
-        for i, output in enumerate(outputs):
-            if np.isnan(output).any():
+        # ORT returns arrays for tensors and lists for sequences. String tensors
+        # use object arrays, which cannot be checked with isnan or isinf.
+        for i, output in zip(fetches, outputs, strict=True):
+            values = output if isinstance(output, list) else [output]
+            numeric = [
+                value
+                for value in values
+                if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.inexact)
+            ]
+            if any(np.isnan(value).any() for value in numeric):
                 context.add_warning(f"Output {i} contains NaN values")
-            if np.isinf(output).any():
+            if any(np.isinf(value).any() for value in numeric):
                 context.add_warning(f"Output {i} contains Inf values")
 
         context.log("Validation passed")
@@ -308,26 +344,12 @@ class CompileStage(BaseStage):
         inputs: dict[str, np.ndarray] = {}
 
         for input_meta in session.get_inputs():
-            name = input_meta.name
-            shape = input_meta.shape
-            dtype = input_meta.type
-
-            # Handle dynamic dimensions
-            shape = [dim if isinstance(dim, int) and dim > 0 else 1 for dim in shape]
-
-            # Map ORT type to numpy
-            type_map = {
-                "tensor(float)": np.float32,
-                "tensor(float16)": np.float16,
-                "tensor(int64)": np.int64,
-                "tensor(int32)": np.int32,
-                "tensor(uint8)": np.uint8,
-                "tensor(int8)": np.int8,
-                "tensor(bool)": np.bool_,
-            }
-            np_dtype = type_map.get(dtype, np.float32)
-
-            inputs[name] = np.ones(shape, dtype=np_dtype)
+            shape = [dim if isinstance(dim, int) and dim >= 0 else 1 for dim in input_meta.shape]
+            input_type = input_meta.type
+            if input_type.startswith("optional(") and input_type.endswith(")"):
+                input_type = input_type[len("optional(") : -1]
+            dtype = SupportedONNXType.from_onnx_type(input_type).np_type
+            inputs[input_meta.name] = np.ones(shape, dtype=dtype)
 
         return inputs
 

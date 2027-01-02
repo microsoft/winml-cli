@@ -19,11 +19,16 @@ if TYPE_CHECKING:
     from winml.modelkit.utils.constants import EPAlias
 
 
-def create_simple_model(path: Path) -> None:
+def create_simple_model(
+    path: Path,
+    *,
+    dtype: int = TensorProto.FLOAT,
+    shape: tuple[int | str | None, ...] = (1, 3, 4, 4),
+) -> None:
     """Create a simple ONNX model for testing."""
     # Create a simple model: Y = Identity(X)
-    x_info = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 3, 4, 4])
-    y_info = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 3, 4, 4])
+    x_info = helper.make_tensor_value_info("X", dtype, shape)
+    y_info = helper.make_tensor_value_info("Y", dtype, shape)
 
     node = helper.make_node("Identity", ["X"], ["Y"])
 
@@ -358,6 +363,165 @@ def create_epcontext_onnx(
 
 
 class TestCompileStageProcess:
+    @pytest.mark.parametrize(
+        ("dtype", "shape"),
+        [
+            (TensorProto.DOUBLE, (2, 3)),
+            (TensorProto.UINT16, ("batch", 3)),
+            (TensorProto.FLOAT, (1, 0, 3)),
+        ],
+    )
+    def test_validation_respects_input_metadata(self, tmp_path, dtype, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        model_path = tmp_path / "model.onnx"
+        create_simple_model(model_path, dtype=dtype, shape=shape)
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        context = CompileContext(model_path=model_path, config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
+    @pytest.mark.parametrize("shape", [[], [2, 3]])
+    def test_validation_supplies_optional_tensor(self, tmp_path, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, shape)
+        source = helper.make_value_info("X", helper.make_optional_type_proto(tensor_type))
+        output = helper.make_value_info("Y", tensor_type)
+        node = helper.make_node("OptionalGetElement", [source.name], [output.name])
+        graph = helper.make_graph([node], "optional", [source], [output])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "optional.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
+    @pytest.mark.parametrize("sequence", [False, True])
+    def test_validation_checks_numeric_outputs_alongside_strings(self, tmp_path, sequence):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        dtype = TensorProto.DOUBLE
+        source = helper.make_tensor_value_info("x", dtype, [2])
+        nodes = [
+            helper.make_node("Cast", [source.name], ["text"], to=TensorProto.STRING),
+            helper.make_node("Sub", [source.name, source.name], ["zero"]),
+            helper.make_node("Div", ["zero", "zero"], ["nan"]),
+            helper.make_node("Div", [source.name, "zero"], ["inf"]),
+        ]
+        outputs = []
+        for name, elem_type in (("text", TensorProto.STRING), ("nan", dtype), ("inf", dtype)):
+            if sequence:
+                # Repeat each nonfinite value after a finite prefix, at two different lengths.
+                items = [name]
+                if elem_type == dtype:
+                    doubled = name + "_pair"
+                    nodes.append(helper.make_node("Concat", [name, name], [doubled], axis=0))
+                    items = [source.name, name, doubled]
+                nodes.append(helper.make_node("SequenceConstruct", items, [name + "s"]))
+                outputs.append(
+                    helper.make_tensor_sequence_value_info(name + "s", elem_type, [None])
+                )
+            else:
+                outputs.append(helper.make_tensor_value_info(name, elem_type, [2]))
+        graph = helper.make_graph(nodes, "mixed", [source], outputs)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "mixed.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+        assert context.warnings == ["Output 1 contains NaN values", "Output 2 contains Inf values"]
+
+    @pytest.mark.parametrize("dtype", [TensorProto.INT4, TensorProto.UINT4])
+    @pytest.mark.parametrize("shape", [(), (3,), (2, 3), (2, 0)])
+    def test_validation_handles_packed_input_and_output(self, tmp_path, dtype, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        packed = helper.make_tensor_value_info("packed", dtype, shape)
+        regular = helper.make_tensor_value_info("regular", TensorProto.FLOAT, shape)
+        diagnostic = helper.make_tensor_value_info("diagnostic", TensorProto.FLOAT, shape)
+        # All-ones inputs give a zero denominator, so the float output must still be checked.
+        nodes = [
+            helper.make_node("Cast", [packed.name], ["decoded"], to=TensorProto.FLOAT),
+            helper.make_node("Sub", [regular.name, "decoded"], ["difference"]),
+            helper.make_node("Abs", ["difference"], ["distance"]),
+            helper.make_node("ReduceSum", ["distance"], ["total"], keepdims=0),
+            helper.make_node("Div", [regular.name, "total"], [diagnostic.name]),
+        ]
+        graph = helper.make_graph(nodes, "mixed", [packed, regular], [packed, diagnostic])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)])
+        onnx.checker.check_model(model, full_check=True)
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        # Validation must still execute once with no warmup requested.
+        context = CompileContext(model_path=tmp_path / "packed.onnx", config={"warmup_runs": 0})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+        assert context.warnings == ([] if 0 in shape else ["Output 1 contains Inf values"])
+
+    @pytest.mark.parametrize("optional", [False, True])
+    def test_validation_only_packed_output(self, tmp_path, optional):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        kind = helper.make_tensor_type_proto(TensorProto.INT4, [3])
+        if optional:
+            kind = helper.make_optional_type_proto(kind)
+        entry = helper.make_value_info("entry", kind)
+        graph = helper.make_graph([], "passthrough", [entry], [entry])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)])
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "passthrough.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
+    def test_validation_reports_unsupported_input_type(self, tmp_path):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        model_path = tmp_path / "model.onnx"
+        create_simple_model(model_path, dtype=TensorProto.STRING)
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        context = CompileContext(model_path=model_path, config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert session.get_inputs()[0].type in context.errors[0]
+        assert "validation_passed" not in context.metrics
+
     def test_ort_session_uses_inference_session_path(self, tmp_path):
         """The public ort_session compiler selects the dedicated ORT session path."""
         from unittest.mock import MagicMock, patch
