@@ -359,22 +359,29 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
                 exit_code,
             )
 
-    try:
-        _, pending = await asyncio.wait({worker}, timeout=_EXEC_TIMEOUT_SEC)
-        if pending:
-            raise HTTPException(
-                status_code=504,
-                detail=f"Command '{command}' timed out after {_EXEC_TIMEOUT_SEC}s.",
-            )
-    except (HTTPException, asyncio.CancelledError):
+    def abandon_worker() -> None:
+        nonlocal abandoned
         # Only queued work can relinquish its slot while the executor is busy.
         with start_lock:
             if not started:
                 abandoned = True
                 worker.cancel()
         worker.add_done_callback(log_late_failure)
+
+    try:
+        _, pending = await asyncio.wait({worker}, timeout=_EXEC_TIMEOUT_SEC)
+        if pending:
+            abandon_worker()
+            raise TimeoutError
+        return worker.result()
+    except asyncio.CancelledError:
+        abandon_worker()
         raise
-    return worker.result()
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail=f"Command '{command}' timed out after {_EXEC_TIMEOUT_SEC}s.",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------

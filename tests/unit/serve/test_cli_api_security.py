@@ -572,6 +572,20 @@ class TestCliConcurrency:
 
         asyncio.run(exercise())
 
+    def test_worker_timeout_returns_504_without_late_failure(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        slot = asyncio.BoundedSemaphore(1)
+        monkeypatch.setattr(cli_api, "_heavy_semaphore", slot)
+        monkeypatch.setattr(cli_api, "_invoke", Mock(side_effect=TimeoutError))
+
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(cli_api._run_with_semaphore("build", {}))
+
+        assert error.value.status_code == 504
+        assert not slot.locked()
+        assert "failed after the request ended" not in caplog.text
+
     def test_submission_failure_returns_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def exercise() -> None:
             slot = asyncio.BoundedSemaphore(1)
