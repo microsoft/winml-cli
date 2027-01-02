@@ -6,16 +6,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
 from html.parser import HTMLParser
+from threading import Event
 from typing import Any
+from unittest.mock import Mock
 
 import click
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import winml.modelkit.serve.app as serve_app_module
@@ -486,6 +492,345 @@ class TestDemoSecurity:
         assert _evaluate_demo_server_url(response.text, str(response.url)) == (
             "http://testserver/proxy"
         )
+
+
+class TestCliConcurrency:
+    @pytest.mark.parametrize("command", ["build", "export"])
+    def test_click_invocations_share_a_single_slot(
+        self, command: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = Event()
+
+            @click.group()
+            def commands() -> None:
+                pass
+
+            @commands.command(command)
+            def first() -> None:
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(timeout=5)
+                click.echo(command)
+
+            @commands.command()
+            def config() -> None:
+                click.echo(json.dumps({"name": config.name}))
+
+            monkeypatch.setattr(cli_api, "winml_cli", commands)
+            monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 0.05)
+            request = asyncio.create_task(cli_api._run_with_semaphore(command, {}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                with pytest.raises(HTTPException) as busy:
+                    await cli_api._run_with_semaphore("config", {})
+                assert busy.value.status_code == 503
+            finally:
+                release.set()
+                response = await request
+            assert response.stdout.strip() == command
+            assert (await cli_api._run_with_semaphore("config", {})).result == {"name": config.name}
+
+        asyncio.run(exercise())
+
+    def test_cli_slot_survives_event_loop_restart(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = Event()
+
+            def invoke(command: str, _args: dict[str, Any]) -> cli_api.CliResponse:
+                if command == "build":
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(timeout=5)
+                return _successful_cli_response(command)
+
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            request = asyncio.create_task(cli_api._run_with_semaphore("build", {}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                # Contend before the worker finishes, so acquisition has to wait.
+                loop.call_soon(release.set)
+                assert (await cli_api._run_with_semaphore("config", {})).exit_code == 0
+            finally:
+                release.set()
+                await request
+
+        asyncio.run(exercise())
+        asyncio.run(exercise())
+
+    def test_foreign_loop_cancellation_cannot_release_owner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        slot = cli_api._cli_semaphore
+        monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 0.05)
+        invoke = Mock(return_value=_successful_cli_response("config"))
+        monkeypatch.setattr(cli_api, "_invoke", invoke)
+
+        async def contend() -> None:
+            waiter = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            with pytest.raises(HTTPException) as busy:
+                await cli_api._run_with_semaphore("config", {})
+            assert busy.value.status_code == 503
+
+        async def exercise() -> None:
+            await slot.acquire()
+            try:
+                await asyncio.to_thread(asyncio.run, contend())
+            finally:
+                slot.release()
+            invoke.assert_not_called()
+            assert (await cli_api._run_with_semaphore("config", {})).exit_code == 0
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize("handoff", [False, True])
+    def test_closed_waiter_loop_does_not_strand_slot(self, handoff: bool) -> None:
+        slot = cli_api._CliSlot()
+        asyncio.run(slot.acquire())
+
+        async def next_request() -> None:
+            request = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            if not handoff:
+                # The owner already claimed the slot. Closing its loop must not
+                # free it before the worker finishes.
+                assert not request.done()
+                slot.release()
+            await asyncio.wait_for(request, timeout=5)
+            slot.release()
+
+        with closing(slot.acquire()) as waiter:
+
+            async def enqueue() -> None:
+                # Park an acquisition without a Task so asyncio.run closes the
+                # loop without cancelling the pending request on shutdown.
+                waiter.send(None)
+                if handoff:
+                    slot.release()
+
+            asyncio.run(enqueue())
+            asyncio.run(next_request())
+
+    def test_cancellation_during_handoff_advances_queue(self) -> None:
+        async def exercise() -> None:
+            slot = cli_api._CliSlot()
+            await slot.acquire()
+            first = asyncio.create_task(slot.acquire())
+            second = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            slot.release()
+            # Cancel the new owner before the event loop resumes it.
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(second, timeout=5)
+            slot.release()
+            assert not slot.locked()
+
+        asyncio.run(exercise())
+
+    def test_worker_finishing_past_deadline_while_loop_busy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            executor = ThreadPoolExecutor(max_workers=1)
+            loop.set_default_executor(executor)
+            release = Event()
+            clock = loop.time
+            monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 10)
+
+            def invoke(command: str, _args: dict[str, Any]) -> cli_api.CliResponse:
+                assert release.wait(timeout=5)
+                return _successful_cli_response(command)
+
+            def stall_loop() -> None:
+                # Advance beyond the deadline before the worker finishes. Queue its
+                # completion on the busy loop before letting the timers run.
+                monkeypatch.setattr(loop, "time", lambda: clock() + 20)
+                release.set()
+                executor.submit(lambda: None).result(timeout=5)
+
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            loop.call_soon(stall_loop)
+            with pytest.raises(HTTPException) as error:
+                await cli_api._run_with_semaphore("build", {})
+            assert error.value.status_code == 504
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize("termination", ["timeout", "cancel"])
+    @pytest.mark.parametrize("outcome", ["exception", "nonzero_exit"])
+    def test_slot_held_until_worker_finishes(
+        self,
+        termination: str,
+        outcome: str,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            unblock = Event()
+            response = _successful_cli_response("build")
+            response.exit_code = 17
+            response.stdout = "private output"
+            response.stderr = "private diagnostics"
+            response.result = {"message": "private result"}
+
+            def invoke(command: str, _args: dict[str, Any]) -> cli_api.CliResponse:
+                if command == "build":
+                    loop.call_soon_threadsafe(started.set)
+                    assert unblock.wait(timeout=10)
+                    if outcome == "exception":
+                        raise RuntimeError("private exception details")
+                    return response
+                return _successful_cli_response(command)
+
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 0.05)
+            deadline = asyncio.timeout(None)
+            try:
+                with monkeypatch.context() as timer:
+                    timer.setattr(asyncio, "timeout", lambda _delay: deadline)
+                    request = asyncio.create_task(
+                        cli_api._run_with_semaphore("build", {"model": "private path"})
+                    )
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                if termination == "cancel":
+                    request.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                else:
+                    deadline.reschedule(loop.time())
+                    with pytest.raises(HTTPException) as error:
+                        await request
+                    assert error.value.status_code == 504
+
+                with pytest.raises(HTTPException) as busy:
+                    await cli_api._run_with_semaphore("compile", {})
+                assert busy.value.status_code == 503
+            finally:
+                unblock.set()
+
+            monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 5)
+            assert (await cli_api._run_with_semaphore("compile", {})).exit_code == 0
+            (record,) = [
+                r
+                for r in caplog.records
+                if r.name in {cli_api.__name__, "asyncio"} and r.levelname == "ERROR"
+            ]
+            assert record.name == cli_api.__name__
+            assert "build" in record.getMessage()
+            assert "private" not in caplog.text
+            assert record.exc_info is None
+            if outcome == "nonzero_exit":
+                assert str(response.exit_code) in record.getMessage()
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize("stage", ["submit", "worker"])
+    def test_timeout_returns_504_without_late_failure(
+        self, stage: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        slot = cli_api._cli_semaphore
+        if stage == "submit":
+            monkeypatch.setattr(ThreadPoolExecutor, "submit", Mock(side_effect=TimeoutError))
+        else:
+            monkeypatch.setattr(cli_api, "_invoke", Mock(side_effect=TimeoutError))
+
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(cli_api._run_with_semaphore("build", {}))
+
+        assert error.value.status_code == 504
+        assert not slot.locked()
+        assert "failed after the request ended" not in caplog.text
+
+    def test_submission_failure_returns_slot(self) -> None:
+        async def exercise() -> None:
+            slot = cli_api._cli_semaphore
+            await asyncio.get_running_loop().shutdown_default_executor()
+            with pytest.raises(RuntimeError):
+                await cli_api._run_with_semaphore("build", {})
+            assert not slot.locked()
+
+        asyncio.run(exercise())
+
+    def test_failed_submit_cannot_run_queued_work(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        queued: list[Callable[[], cli_api.CliResponse]] = []
+
+        def submit(fn: Callable[[], cli_api.CliResponse]) -> None:
+            queued.append(fn)
+            raise RuntimeError("thread startup failed")
+
+        async def exercise() -> None:
+            executor = ThreadPoolExecutor(max_workers=1)
+            asyncio.get_running_loop().set_default_executor(executor)
+            monkeypatch.setattr(executor, "submit", submit)
+            invoke = Mock(return_value=_successful_cli_response("build"))
+            slot = cli_api._cli_semaphore
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            with pytest.raises(RuntimeError, match="thread startup failed"):
+                await cli_api._run_with_semaphore("build", {})
+            assert not slot.locked()
+            # Another executor thread can still pick up the queued callable.
+            with suppress(asyncio.CancelledError):
+                queued.pop()()
+            invoke.assert_not_called()
+
+        asyncio.run(exercise())
+
+    @pytest.mark.parametrize("termination", ["timeout", "cancel"])
+    def test_abandoned_queued_command_returns_slot(
+        self, termination: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            release = Event()
+            busy = loop.run_in_executor(None, release.wait, 10)
+            queued = asyncio.Event()
+            submit = loop.run_in_executor
+
+            def notify_submission(*args):
+                future = submit(*args)
+                queued.set()
+                return future
+
+            monkeypatch.setattr(loop, "run_in_executor", notify_submission)
+            invoke = Mock(return_value=_successful_cli_response("build"))
+            slot = cli_api._cli_semaphore
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            try:
+                if termination == "timeout":
+                    monkeypatch.setattr(cli_api, "_EXEC_TIMEOUT_SEC", 0)
+                    with pytest.raises(HTTPException) as error:
+                        await cli_api._run_with_semaphore("build", {})
+                    assert error.value.status_code == 504
+                else:
+                    request = asyncio.create_task(cli_api._run_with_semaphore("build", {}))
+                    await asyncio.wait_for(queued.wait(), timeout=5)
+                    request.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                await asyncio.wait_for(slot.acquire(), timeout=2)
+            finally:
+                release.set()
+                await busy
+            try:
+                await loop.run_in_executor(None, release.wait)
+                assert slot.locked()
+                invoke.assert_not_called()
+            finally:
+                slot.release()
+
+        asyncio.run(exercise())
 
 
 class TestCliHttpPolicy:

@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Lock
 from typing import Any, cast
 
 from fastapi import FastAPI, HTTPException
@@ -40,17 +44,65 @@ from ..utils._security import _disable_remote_code_execution
 from ._security import SameOriginMiddleware
 
 
-# ---------------------------------------------------------------------------
-# Semaphore groups
-# Heavy commands load large models — serialize them to avoid OOM.
-# Light commands are cheap — allow moderate concurrency.
-# ---------------------------------------------------------------------------
-_HEAVY_COMMANDS = {"build", "perf", "compile", "quantize", "optimize"}
-_LIGHT_COMMANDS = {"analyze", "config", "export", "inspect", "sys"}
-_ALL_COMMANDS = _HEAVY_COMMANDS | _LIGHT_COMMANDS
+logger = logging.getLogger(__name__)
 
-_heavy_semaphore = asyncio.Semaphore(1)
-_light_semaphore = asyncio.Semaphore(2)  # inspect can trigger AutoProcessor — limit concurrency
+
+class _CliSlot:
+    """Serialize CliRunner's process-wide stream swaps across event loops."""
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        # None marks a claimed slot. Only unclaimed tickets depend on a live loop.
+        self._queue: deque[tuple[asyncio.AbstractEventLoop, Future[None]] | None] = deque()
+
+    def _next_waiter(self, *, released: bool) -> Future[None] | None:
+        """Skip closed waiters under the guard, including an unclaimed handoff."""
+        while self._queue and (head := self._queue[0]) is not None:
+            loop, signal = head
+            if not loop.is_closed():
+                return signal if released else None
+            self._queue.popleft()
+            released = True
+        return None
+
+    async def acquire(self) -> None:
+        with self._guard:
+            following = self._next_waiter(released=False)
+            if not self._queue:
+                self._queue.append(None)
+                return
+            ticket = (asyncio.get_running_loop(), Future[None]())
+            self._queue.append(ticket)
+        if following is not None:
+            following.set_result(None)
+        try:
+            # Only the wrapper belongs to this loop. Cancelling the waiter must
+            # not cancel a handoff that a worker thread is about to signal.
+            await asyncio.wait({asyncio.wrap_future(ticket[1])})
+        except asyncio.CancelledError:
+            with self._guard:
+                if self._queue[0] is not ticket:
+                    self._queue.remove(ticket)
+                    raise
+            # The slot was handed off before this task resumed.
+            self.release()
+            raise
+        with self._guard:
+            self._queue[0] = None
+
+    def release(self) -> None:
+        with self._guard:
+            self._queue.popleft()
+            following = self._next_waiter(released=True)
+        if following is not None:
+            following.set_result(None)
+
+    def locked(self) -> bool:
+        with self._guard:
+            return any(item is None or not item[0].is_closed() for item in self._queue)
+
+
+_cli_semaphore = _CliSlot()
 _SEMAPHORE_TIMEOUT_SEC = 120
 _EXEC_TIMEOUT_SEC = 600  # max time for a single CLI command execution
 
@@ -59,14 +111,14 @@ _start_time = time.time()
 # ---------------------------------------------------------------------------
 # JSON extraction strategies
 #
-# Each strategy describes how to obtain structured JSON from a command:
+# Only these commands are available over HTTP. Each value selects how to extract JSON.
 #
 #   "format_flag"  — inject --format json (if user didn't already set it)
 #   "stdout"       — stdout is always JSON; parse directly
 #   "output_file"  — inject --output <tempfile>; read file after invocation
 #   None           — no JSON output; result will be null
 # ---------------------------------------------------------------------------
-_JSON_STRATEGY: dict[str, str | None] = {
+_ALLOWED_COMMANDS: dict[str, str | None] = {
     "sys": "format_flag",  # --format [text|json|compact]
     "inspect": "format_flag",  # --format [table|json]
     "config": "stdout",  # always prints JSON to stdout
@@ -237,7 +289,7 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
     """
     from click.testing import CliRunner
 
-    strategy = _JSON_STRATEGY.get(command)
+    strategy = _ALLOWED_COMMANDS.get(command)
     effective_args = dict(args)
     tmp_output: Path | None = None
 
@@ -297,15 +349,15 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
 
 
 async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse:
-    """Acquire the appropriate semaphore and invoke the command."""
-    if command not in _ALL_COMMANDS:
+    """Reserve the CLI slot until the command finishes."""
+    if command not in _ALLOWED_COMMANDS:
         raise HTTPException(
             status_code=404,
-            detail=f"Unknown command '{command}'. Valid commands: {sorted(_ALL_COMMANDS)}",
+            detail=f"Unknown command '{command}'. Valid commands: {sorted(_ALLOWED_COMMANDS)}",
         )
     _args_to_flags(args)
 
-    sem = _heavy_semaphore if command in _HEAVY_COMMANDS else _light_semaphore
+    sem = _cli_semaphore
     try:
         await asyncio.wait_for(sem.acquire(), timeout=_SEMAPHORE_TIMEOUT_SEC)
     except TimeoutError as exc:
@@ -313,20 +365,69 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
             status_code=503,
             detail=f"Server busy. Command '{command}' is waiting for a slot. Try again later.",
         ) from exc
+
+    start_lock = Lock()
+    started = False
+    abandoned = False
+
+    def invoke_if_requested() -> CliResponse:
+        nonlocal started
+        with start_lock:
+            if abandoned:
+                raise asyncio.CancelledError
+            started = True
+        try:
+            return _invoke(command, args)
+        finally:
+            # The requesting loop may have closed while the command was running.
+            sem.release()
+
+    def log_late_failure(done: asyncio.Future[CliResponse]) -> None:
+        if done.cancelled():
+            return
+        error = done.exception()
+        if isinstance(error, asyncio.CancelledError):
+            return
+        if error is not None:
+            logger.error("CLI command '%s' failed after the request ended", command)
+        elif exit_code := done.result().exit_code:
+            logger.error(
+                "CLI command '%s' failed after the request ended with exit code %d",
+                command,
+                exit_code,
+            )
+
     try:
-        # CliRunner is synchronous — run in executor to avoid blocking event loop
-        loop = asyncio.get_running_loop()
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _invoke, command, args),
-            timeout=_EXEC_TIMEOUT_SEC,
-        )
+        # The executor can queue work before failing to start a thread.
+        with start_lock:
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
+            except BaseException:
+                abandoned = True
+                sem.release()
+                raise
+
+        # Bound the waiter so an overdue result cannot win on a busy event loop.
+        # wait() leaves the worker alive without shield() logging late tracebacks.
+        try:
+            async with asyncio.timeout(_EXEC_TIMEOUT_SEC):
+                await asyncio.wait({worker})
+        except (TimeoutError, asyncio.CancelledError):
+            worker.add_done_callback(log_late_failure)
+            raise
+        finally:
+            # A command that never started cannot release its own slot.
+            with start_lock:
+                if not started:
+                    abandoned = True
+                    worker.cancel()
+                    sem.release()
+        return worker.result()
     except TimeoutError as exc:
         raise HTTPException(
             status_code=504,
             detail=f"Command '{command}' timed out after {_EXEC_TIMEOUT_SEC}s.",
         ) from exc
-    finally:
-        sem.release()
 
 
 # ---------------------------------------------------------------------------
@@ -342,7 +443,7 @@ async def health() -> HealthResponse:
         version=__version__,
         mode="cli-wrapper",
         uptime_sec=round(time.time() - _start_time, 1),
-        commands=sorted(_ALL_COMMANDS),
+        commands=sorted(_ALLOWED_COMMANDS),
     )
 
 
@@ -354,7 +455,8 @@ async def health() -> HealthResponse:
     responses={
         200: {"description": "Command invoked (check exit_code for success/failure)"},
         404: {"description": "Unknown command name"},
-        503: {"description": "Server busy — heavy command slot is occupied"},
+        503: {"description": "Server busy — CLI slot is occupied"},
+        504: {"description": "CLI command timed out"},
     },
 )
 async def run_cli_command(command: str, body: CliRequest) -> CliResponse:
@@ -373,8 +475,8 @@ async def run_cli_command(command: str, body: CliRequest) -> CliResponse:
     config, analyze, perf) automatically return parsed data in ``result``.
     All other commands return ``result: null`` with raw text in ``stdout``.
 
-    **HTTP status**: always 200. Check ``exit_code`` (0 = success).
-    Failures are reported in ``stderr`` and ``exit_code != 0``.
+    **HTTP status**: 503 when the CLI slot stays busy, 504 on execution timeout.
+    For completed commands (200), check ``exit_code`` (0 = success) and ``stderr``.
     """
     return await _run_with_semaphore(command, body.args)
 
@@ -397,7 +499,7 @@ def print_startup_banner(host: str, port: int) -> None:  # noqa: D103
             f"[dim]Version:[/dim] {__version__}\n\n"
             f"[dim]API:[/dim]     [link]http://{host}:{port}[/link]\n"
             f"[dim]Docs:[/dim]    [link]http://{host}:{port}/docs[/link]\n\n"
-            f"[dim]Commands:[/dim] {', '.join(sorted(_ALL_COMMANDS))}\n\n"
+            f"[dim]Commands:[/dim] {', '.join(sorted(_ALLOWED_COMMANDS))}\n\n"
             f"[dim]Ready. Press Ctrl+C to stop.[/dim]",
             border_style="blue",
         )
