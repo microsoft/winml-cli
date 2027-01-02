@@ -12,7 +12,7 @@ single optimized operations.
 from __future__ import annotations
 
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -220,6 +220,14 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
         Raises:
             OptimizationError: If optimization fails
         """
+        if config.fuse_rmsnorm:
+            from ..fusions import FusionRMSNorm
+
+            # An ineligible custom pass alone must not trigger ORT graph cleanup.
+            # Keep any independently requested built-in optimizations enabled.
+            if not FusionRMSNorm._supports_model(model):
+                config = replace(config, fuse_rmsnorm=False)
+
         # Skip if no fusion options are enabled
         if not self.should_process(config):
             return model
@@ -285,9 +293,7 @@ class ORTFusionPipe(BasePipe[ORTFusionPipeConfig]):
 
             # Custom fusions — applied on the same OnnxModel instance
             # after ORT built-in fusions, using ORT Fusion base class
-            if getattr(config, "fuse_rmsnorm", False):
-                from ..fusions import FusionRMSNorm
-
+            if config.fuse_rmsnorm:
                 FusionRMSNorm(optimized).apply()
 
             return cast("onnx.ModelProto", optimized.model)
