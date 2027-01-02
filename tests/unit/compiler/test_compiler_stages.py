@@ -409,6 +409,41 @@ class TestCompileStageProcess:
         assert not context.errors, context.errors
         assert context.metrics["validation_passed"]
 
+    @pytest.mark.parametrize("sequence", [False, True])
+    def test_validation_checks_numeric_outputs_alongside_strings(self, tmp_path, sequence):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        dtype = TensorProto.DOUBLE
+        source = helper.make_tensor_value_info("x", dtype, [2])
+        nodes = [
+            helper.make_node("Cast", [source.name], ["text"], to=TensorProto.STRING),
+            helper.make_node("Sub", [source.name, source.name], ["zero"]),
+            helper.make_node("Div", ["zero", "zero"], ["nan"]),
+            helper.make_node("Div", [source.name, "zero"], ["inf"]),
+        ]
+        outputs = []
+        for name, elem_type in (("text", TensorProto.STRING), ("nan", dtype), ("inf", dtype)):
+            if sequence:
+                nodes.append(helper.make_node("SequenceConstruct", [name], [name + "s"]))
+                outputs.append(helper.make_tensor_sequence_value_info(name + "s", elem_type, [2]))
+            else:
+                outputs.append(helper.make_tensor_value_info(name, elem_type, [2]))
+        graph = helper.make_graph(nodes, "mixed", [source], outputs)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "mixed.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+        assert context.warnings == ["Output 1 contains NaN values", "Output 2 contains Inf values"]
+
     def test_validation_reports_unsupported_input_type(self, tmp_path):
         import onnxruntime as ort
 

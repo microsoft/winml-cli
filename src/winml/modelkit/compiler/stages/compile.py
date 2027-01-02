@@ -291,11 +291,18 @@ class CompileStage(BaseStage):
             context.add_error(f"Validation inference failed: {e}")
             return
 
-        # Check outputs
+        # ORT returns arrays for tensors and lists for sequences. String tensors
+        # use object arrays, which cannot be checked with isnan or isinf.
         for i, output in enumerate(outputs):
-            if np.isnan(output).any():
+            values = output if isinstance(output, list) else [output]
+            numeric = [
+                value
+                for value in values
+                if isinstance(value, np.ndarray) and np.issubdtype(value.dtype, np.inexact)
+            ]
+            if any(np.isnan(value).any() for value in numeric):
                 context.add_warning(f"Output {i} contains NaN values")
-            if np.isinf(output).any():
+            if any(np.isinf(value).any() for value in numeric):
                 context.add_warning(f"Output {i} contains Inf values")
 
         context.log("Validation passed")
