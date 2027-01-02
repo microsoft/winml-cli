@@ -52,19 +52,33 @@ class _CliSlot:
 
     def __init__(self) -> None:
         self._guard = Lock()
-        # The head owns the slot. Followers wait on their own thread-safe signal.
-        self._queue: deque[Future[None]] = deque()
+        # None marks a claimed slot. Only unclaimed tickets depend on a live loop.
+        self._queue: deque[tuple[asyncio.AbstractEventLoop, Future[None]] | None] = deque()
+
+    def _next_waiter(self, *, released: bool) -> Future[None] | None:
+        """Skip closed waiters under the guard, including an unclaimed handoff."""
+        while self._queue and (head := self._queue[0]) is not None:
+            loop, signal = head
+            if not loop.is_closed():
+                return signal if released else None
+            self._queue.popleft()
+            released = True
+        return None
 
     async def acquire(self) -> None:
-        ticket: Future[None] = Future()
         with self._guard:
-            self._queue.append(ticket)
-            if self._queue[0] is ticket:
+            following = self._next_waiter(released=False)
+            if not self._queue:
+                self._queue.append(None)
                 return
+            ticket = (asyncio.get_running_loop(), Future[None]())
+            self._queue.append(ticket)
+        if following is not None:
+            following.set_result(None)
         try:
             # Only the wrapper belongs to this loop. Cancelling the waiter must
             # not cancel a handoff that a worker thread is about to signal.
-            await asyncio.wait({asyncio.wrap_future(ticket)})
+            await asyncio.wait({asyncio.wrap_future(ticket[1])})
         except asyncio.CancelledError:
             with self._guard:
                 if self._queue[0] is not ticket:
@@ -73,17 +87,19 @@ class _CliSlot:
             # The slot was handed off before this task resumed.
             self.release()
             raise
+        with self._guard:
+            self._queue[0] = None
 
     def release(self) -> None:
         with self._guard:
             self._queue.popleft()
-            following = self._queue[0] if self._queue else None
+            following = self._next_waiter(released=True)
         if following is not None:
             following.set_result(None)
 
     def locked(self) -> bool:
         with self._guard:
-            return bool(self._queue)
+            return any(item is None or not item[0].is_closed() for item in self._queue)
 
 
 _cli_semaphore = _CliSlot()

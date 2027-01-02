@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import closing, suppress
 from html.parser import HTMLParser
 from threading import Event
 from typing import Any
@@ -588,6 +588,34 @@ class TestCliConcurrency:
             assert (await cli_api._run_with_semaphore("config", {})).exit_code == 0
 
         asyncio.run(exercise())
+
+    @pytest.mark.parametrize("handoff", [False, True])
+    def test_closed_waiter_loop_does_not_strand_slot(self, handoff: bool) -> None:
+        slot = cli_api._CliSlot()
+        asyncio.run(slot.acquire())
+
+        async def next_request() -> None:
+            request = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            if not handoff:
+                # The owner already claimed the slot. Closing its loop must not
+                # free it before the worker finishes.
+                assert not request.done()
+                slot.release()
+            await asyncio.wait_for(request, timeout=5)
+            slot.release()
+
+        with closing(slot.acquire()) as waiter:
+
+            async def enqueue() -> None:
+                # Park an acquisition without a Task so asyncio.run closes the
+                # loop without cancelling the pending request on shutdown.
+                waiter.send(None)
+                if handoff:
+                    slot.release()
+
+            asyncio.run(enqueue())
+            asyncio.run(next_request())
 
     def test_cancellation_during_handoff_advances_queue(self) -> None:
         async def exercise() -> None:
