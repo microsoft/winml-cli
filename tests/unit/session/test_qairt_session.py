@@ -11,11 +11,13 @@ QAIRT SDK or QNN EP. All external dependencies are mocked.
 from __future__ import annotations
 
 import json
+import platform
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CalledProcessError, CompletedProcess
 from unittest.mock import MagicMock, patch
 
 import pytest
+from filelock import FileLock, Timeout
 
 from .conftest import QNN_VENDOR_ID
 
@@ -82,6 +84,112 @@ class TestResolveSdkPath:
 
         with pytest.raises(FileNotFoundError, match="QAIRT SDK path not found"):
             WinMLQairtSession(onnx_path=simple_matmul_onnx)
+
+
+class TestQairtEnvironment:
+    @pytest.mark.parametrize(
+        ("required", "reported"),
+        [("3.11", "3.13.11"), ("3.11.1", "3.11.10"), ("3.11", "3.11.invalid")],
+    )
+    def test_refuses_install_on_version_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: str, reported: str
+    ) -> None:
+        from winml.modelkit.session.qairt import qairt_session
+        from winml.modelkit.utils import python_env
+
+        interpreter = tmp_path / "venv-winml" / "Scripts" / "python.exe"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        probe = [str(interpreter), "--version"]
+        run = MagicMock(return_value=CompletedProcess(probe, 0, stdout=f"Python {reported}\n"))
+        decline = MagicMock(return_value="n")
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        monkeypatch.setattr("builtins.input", decline)
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: pytest.fail("unexpected install"))
+
+        with pytest.raises(RuntimeError, match="wrong Python version"):
+            python_env.ensure_venv(
+                tmp_path, "venv-winml", required, qairt_session.QAIRT_DEPENDENCIES
+            )
+
+        decline.assert_called_once()
+        run.assert_called_once()
+        assert run.call_args.args[0] == probe
+
+    @pytest.mark.parametrize("initial_setup", ["interrupted", "older_requirements"])
+    def test_repairs_incomplete_environment_in_place(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_setup: str
+    ) -> None:
+        from winml.modelkit.session.qairt import qairt_session
+        from winml.modelkit.utils import python_env
+
+        requirements = qairt_session.QAIRT_DEPENDENCIES
+        version = ".".join(platform.python_version_tuple()[:2])
+        installed: set[str] = set()
+        interrupted = initial_setup == "interrupted"
+
+        def run(args: list[str], **kwargs) -> CompletedProcess:
+            nonlocal interrupted
+            # Another process must not inspect or change the shared environment
+            # while creation, version validation or package installation runs.
+            with pytest.raises(Timeout), FileLock(tmp_path / ".venv-winml.lock", timeout=0):
+                pytest.fail("Concurrent setup acquired the environment lock")
+            if args[1] == "venv":
+                scripts = Path(args[2]) / "Scripts"
+                scripts.mkdir(parents=True)
+                (scripts / "python.exe").touch()
+            elif args[1] == "--version":
+                return CompletedProcess(args, 0, stdout=f"Python {platform.python_version()}")
+            elif args[1:3] == ["pip", "install"]:
+                if interrupted:
+                    interrupted = False
+                    raise CalledProcessError(1, args, stderr=b"install interrupted")
+                assert installed != set(requirements), "reinstalled unchanged requirements"
+                installed.update(args[5:])
+            else:
+                pytest.fail(f"Unexpected command {args}")
+            return CompletedProcess(args, 0)
+
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: tmp_path / "uv.exe")
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        if interrupted:
+            with pytest.raises(RuntimeError, match="install interrupted"):
+                python_env.ensure_venv(tmp_path, "venv-winml", version, requirements)
+        else:
+            python_env.ensure_venv(tmp_path, "venv-winml", version, requirements[:-1])
+
+        interpreter = python_env.ensure_venv(tmp_path, "venv-winml", version, requirements)
+        assert interpreter.is_file()
+        assert installed == set(requirements)
+        assert python_env.ensure_venv(tmp_path, "venv-winml", version, requirements) == interpreter
+
+    def test_rechecks_environment_after_recreate_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from winml.modelkit.utils import python_env
+
+        interpreter = tmp_path / "venv-winml" / "Scripts" / "python.exe"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        version = platform.python_version()
+        repaired = False
+
+        def run(args: list[str], **kwargs) -> CompletedProcess:
+            assert args == [str(interpreter), "--version"]
+            return CompletedProcess(args, 0 if repaired else 1, stdout=version)
+
+        def confirm(_prompt: str) -> str:
+            nonlocal repaired
+            # A second process can repair the environment while the user decides.
+            with FileLock(tmp_path / ".venv-winml.lock", timeout=0):
+                repaired = True
+            return "y"
+
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        monkeypatch.setattr("builtins.input", confirm)
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: pytest.fail("unexpected recreation"))
+        assert python_env.ensure_venv(tmp_path, "venv-winml", version) == interpreter
+        assert repaired
 
 
 class TestCompileIdempotency:

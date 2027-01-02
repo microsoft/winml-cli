@@ -6,10 +6,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shutil
 import subprocess
 from pathlib import Path
+
+from filelock import FileLock
 
 
 logger = logging.getLogger(__name__)
@@ -43,7 +46,7 @@ def ensure_venv(
     python_version: str,
     requirements: list[str] | None = None,
 ) -> Path:
-    """Ensure a virtual environment exists, creating it if necessary.
+    """Ensure a virtual environment exists and its requested packages were installed.
 
     Args:
         root_path: Parent directory for the virtual environment
@@ -56,12 +59,36 @@ def ensure_venv(
 
     Raises:
         EnvironmentError: If uv is not installed
-        RuntimeError: If environment creation fails
+        RuntimeError: If environment creation or package installation fails
     """
     venv_path = Path(root_path) / venv_name
+    # Keep the lock outside the directory that uv venv --clear can remove.
+    lock = FileLock(venv_path.with_name(f".{venv_path.name}.lock"))
+    recreate = False
+    while True:
+        with lock:
+            interpreter = _ensure_venv_locked(venv_path, python_version, requirements, recreate)
+        if interpreter is not None:
+            return interpreter
+
+        # Don't hold up other compiles during the prompt. Recheck before clearing
+        # in case another process repaired the environment while we waited.
+        response = input(
+            f"Existing environment at {venv_path} has wrong Python version.\n"
+            f"Remove and recreate with Python {python_version}? [y/N]: "
+        )
+        if response.lower() != "y":
+            raise RuntimeError("Cannot use existing environment with wrong Python version")
+        recreate = True
+
+
+def _ensure_venv_locked(
+    venv_path: Path, python_version: str, requirements: list[str] | None, recreate: bool
+) -> Path | None:
+    """Check and update one environment, returning None if replacement needs consent."""
     venv_python = venv_path / "Scripts" / "python.exe"
 
-    # Check if valid environment exists
+    reuse = False
     if venv_python.exists():
         try:
             result = subprocess.run(  # noqa: S603
@@ -70,36 +97,44 @@ def ensure_venv(
                 text=True,
                 timeout=5,
             )
-            if result.returncode == 0 and python_version in result.stdout:
-                logger.info(f"Using existing virtual environment at {venv_path}")
-                return venv_python
+            # Compare whole version components. A substring can match 3.11 in 3.13.11.
+            version = result.stdout.strip().removeprefix("Python ")
+            parts = version.split(".")
+            reuse = (
+                result.returncode == 0
+                and len(parts) == 3
+                and all(part.isdecimal() for part in parts)
+                and python_version in (version, ".".join(parts[:2]))
+            )
         except (subprocess.TimeoutExpired, OSError):
             pass
 
-        # Invalid environment, ask user before removing
-        response = input(
-            f"Existing environment at {venv_path} has wrong Python version.\n"
-            f"Remove and recreate with Python {python_version}? [y/N]: "
-        )
-        if response.lower() != "y":
-            raise RuntimeError("Cannot use existing environment with wrong Python version")
-        # uv --clear will handle the deletion
+    if reuse:
+        logger.info(f"Using existing virtual environment at {venv_path}")
+    elif venv_python.exists() and not recreate:
+        return None
 
-    # Create virtual environment using uv
+    marker = venv_path / ".winml-requirements.sha256"
+    fingerprint = hashlib.sha256("\0".join(requirements or []).encode()).digest()
+    if reuse and (not requirements or (marker.is_file() and marker.read_bytes() == fingerprint)):
+        return venv_python
+
     uv = ensure_uv()
-    logger.info(f"Creating virtual environment at {venv_path}...")
-    try:
-        subprocess.run(  # noqa: S603
-            [str(uv), "venv", str(venv_path), "--python", python_version, "--clear"],
-            check=True,
-            capture_output=True,
-            timeout=60,
-        )
-    except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to create virtual environment: {e.stderr.decode()}") from e
+    if not reuse:
+        logger.info(f"Creating virtual environment at {venv_path}...")
+        try:
+            subprocess.run(  # noqa: S603
+                [str(uv), "venv", str(venv_path), "--python", python_version, "--clear"],
+                check=True,
+                capture_output=True,
+                timeout=60,
+            )
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(f"Failed to create virtual environment: {e.stderr.decode()}") from e
 
-    # Install requirements if provided
     if requirements:
+        # An interrupted update can also leave the previous set partially installed.
+        marker.unlink(missing_ok=True)
         logger.info(f"Installing {len(requirements)} packages...")
         try:
             subprocess.run(  # noqa: S603
@@ -110,5 +145,6 @@ def ensure_venv(
             )
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to install requirements: {e.stderr.decode()}") from e
+        marker.write_bytes(fingerprint)
 
     return venv_python
