@@ -27,6 +27,8 @@ import json
 import logging
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import Future
 from pathlib import Path
 from threading import Lock
 from typing import Any, cast
@@ -45,21 +47,46 @@ from ._security import SameOriginMiddleware
 logger = logging.getLogger(__name__)
 
 
-# CliRunner temporarily replaces process-wide streams. Serialize all commands
-# before dispatch so one request cannot capture another command's output.
-_ALL_COMMANDS = {
-    "analyze",
-    "build",
-    "compile",
-    "config",
-    "export",
-    "inspect",
-    "optimize",
-    "perf",
-    "quantize",
-    "sys",
-}
-_cli_semaphore = asyncio.BoundedSemaphore(1)
+class _CliSlot:
+    """Serialize CliRunner's process-wide stream swaps across event loops."""
+
+    def __init__(self) -> None:
+        self._guard = Lock()
+        # The head owns the slot. Followers wait on their own thread-safe signal.
+        self._queue: deque[Future[None]] = deque()
+
+    async def acquire(self) -> None:
+        ticket: Future[None] = Future()
+        with self._guard:
+            self._queue.append(ticket)
+            if self._queue[0] is ticket:
+                return
+        try:
+            # Only the wrapper belongs to this loop. Cancelling the waiter must
+            # not cancel a handoff that a worker thread is about to signal.
+            await asyncio.wait({asyncio.wrap_future(ticket)})
+        except asyncio.CancelledError:
+            with self._guard:
+                if self._queue[0] is not ticket:
+                    self._queue.remove(ticket)
+                    raise
+            # The slot was handed off before this task resumed.
+            self.release()
+            raise
+
+    def release(self) -> None:
+        with self._guard:
+            self._queue.popleft()
+            following = self._queue[0] if self._queue else None
+        if following is not None:
+            following.set_result(None)
+
+    def locked(self) -> bool:
+        with self._guard:
+            return bool(self._queue)
+
+
+_cli_semaphore = _CliSlot()
 _SEMAPHORE_TIMEOUT_SEC = 120
 _EXEC_TIMEOUT_SEC = 600  # max time for a single CLI command execution
 
@@ -68,14 +95,14 @@ _start_time = time.time()
 # ---------------------------------------------------------------------------
 # JSON extraction strategies
 #
-# Each strategy describes how to obtain structured JSON from a command:
+# Only these commands are available over HTTP. Each value selects how to extract JSON.
 #
 #   "format_flag"  — inject --format json (if user didn't already set it)
 #   "stdout"       — stdout is always JSON; parse directly
 #   "output_file"  — inject --output <tempfile>; read file after invocation
 #   None           — no JSON output; result will be null
 # ---------------------------------------------------------------------------
-_JSON_STRATEGY: dict[str, str | None] = {
+_ALLOWED_COMMANDS: dict[str, str | None] = {
     "sys": "format_flag",  # --format [text|json|compact]
     "inspect": "format_flag",  # --format [table|json]
     "config": "stdout",  # always prints JSON to stdout
@@ -246,7 +273,7 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
     """
     from click.testing import CliRunner
 
-    strategy = _JSON_STRATEGY.get(command)
+    strategy = _ALLOWED_COMMANDS.get(command)
     effective_args = dict(args)
     tmp_output: Path | None = None
 
@@ -307,10 +334,10 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
 
 async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse:
     """Reserve the CLI slot until the command finishes."""
-    if command not in _ALL_COMMANDS:
+    if command not in _ALLOWED_COMMANDS:
         raise HTTPException(
             status_code=404,
-            detail=f"Unknown command '{command}'. Valid commands: {sorted(_ALL_COMMANDS)}",
+            detail=f"Unknown command '{command}'. Valid commands: {sorted(_ALLOWED_COMMANDS)}",
         )
     _args_to_flags(args)
 
@@ -333,7 +360,11 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
             if abandoned:
                 raise asyncio.CancelledError
             started = True
-        return _invoke(command, args)
+        try:
+            return _invoke(command, args)
+        finally:
+            # The requesting loop may have closed while the command was running.
+            sem.release()
 
     def log_late_failure(done: asyncio.Future[CliResponse]) -> None:
         if done.cancelled():
@@ -362,18 +393,19 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
 
         # Bound the waiter so an overdue result cannot win on a busy event loop.
         # wait() leaves the worker alive without shield() logging late tracebacks.
-        worker.add_done_callback(lambda _: sem.release())
-        async with asyncio.timeout(_EXEC_TIMEOUT_SEC):
-            try:
+        try:
+            async with asyncio.timeout(_EXEC_TIMEOUT_SEC):
                 await asyncio.wait({worker})
-            except asyncio.CancelledError:
-                # Queued commands may relinquish the slot immediately.
-                with start_lock:
-                    if not started:
-                        abandoned = True
-                        worker.cancel()
-                worker.add_done_callback(log_late_failure)
-                raise
+        except (TimeoutError, asyncio.CancelledError):
+            worker.add_done_callback(log_late_failure)
+            raise
+        finally:
+            # A command that never started cannot release its own slot.
+            with start_lock:
+                if not started:
+                    abandoned = True
+                    worker.cancel()
+                    sem.release()
         return worker.result()
     except TimeoutError as exc:
         raise HTTPException(
@@ -395,7 +427,7 @@ async def health() -> HealthResponse:
         version=__version__,
         mode="cli-wrapper",
         uptime_sec=round(time.time() - _start_time, 1),
-        commands=sorted(_ALL_COMMANDS),
+        commands=sorted(_ALLOWED_COMMANDS),
     )
 
 
@@ -451,7 +483,7 @@ def print_startup_banner(host: str, port: int) -> None:  # noqa: D103
             f"[dim]Version:[/dim] {__version__}\n\n"
             f"[dim]API:[/dim]     [link]http://{host}:{port}[/link]\n"
             f"[dim]Docs:[/dim]    [link]http://{host}:{port}/docs[/link]\n\n"
-            f"[dim]Commands:[/dim] {', '.join(sorted(_ALL_COMMANDS))}\n\n"
+            f"[dim]Commands:[/dim] {', '.join(sorted(_ALLOWED_COMMANDS))}\n\n"
             f"[dim]Ready. Press Ctrl+C to stop.[/dim]",
             border_style="blue",
         )

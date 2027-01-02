@@ -495,12 +495,6 @@ class TestDemoSecurity:
 
 
 class TestCliConcurrency:
-    @pytest.fixture(autouse=True)
-    def cli_slot(self, monkeypatch: pytest.MonkeyPatch) -> asyncio.BoundedSemaphore:
-        slot = asyncio.BoundedSemaphore(1)
-        monkeypatch.setattr(cli_api, "_cli_semaphore", slot)
-        return slot
-
     @pytest.mark.parametrize("command", ["build", "export"])
     def test_click_invocations_share_a_single_slot(
         self, command: str, monkeypatch: pytest.MonkeyPatch
@@ -537,6 +531,79 @@ class TestCliConcurrency:
                 response = await request
             assert response.stdout.strip() == command
             assert (await cli_api._run_with_semaphore("config", {})).result == {"name": config.name}
+
+        asyncio.run(exercise())
+
+    def test_cli_slot_survives_event_loop_restart(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def exercise() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = Event()
+
+            def invoke(command: str, _args: dict[str, Any]) -> cli_api.CliResponse:
+                if command == "build":
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(timeout=5)
+                return _successful_cli_response(command)
+
+            monkeypatch.setattr(cli_api, "_invoke", invoke)
+            request = asyncio.create_task(cli_api._run_with_semaphore("build", {}))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                # Contend before the worker finishes, so acquisition has to wait.
+                loop.call_soon(release.set)
+                assert (await cli_api._run_with_semaphore("config", {})).exit_code == 0
+            finally:
+                release.set()
+                await request
+
+        asyncio.run(exercise())
+        asyncio.run(exercise())
+
+    def test_foreign_loop_cancellation_cannot_release_owner(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        slot = cli_api._cli_semaphore
+        monkeypatch.setattr(cli_api, "_SEMAPHORE_TIMEOUT_SEC", 0.05)
+        invoke = Mock(return_value=_successful_cli_response("config"))
+        monkeypatch.setattr(cli_api, "_invoke", invoke)
+
+        async def contend() -> None:
+            waiter = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+            with pytest.raises(HTTPException) as busy:
+                await cli_api._run_with_semaphore("config", {})
+            assert busy.value.status_code == 503
+
+        async def exercise() -> None:
+            await slot.acquire()
+            try:
+                await asyncio.to_thread(asyncio.run, contend())
+            finally:
+                slot.release()
+            invoke.assert_not_called()
+            assert (await cli_api._run_with_semaphore("config", {})).exit_code == 0
+
+        asyncio.run(exercise())
+
+    def test_cancellation_during_handoff_advances_queue(self) -> None:
+        async def exercise() -> None:
+            slot = cli_api._CliSlot()
+            await slot.acquire()
+            first = asyncio.create_task(slot.acquire())
+            second = asyncio.create_task(slot.acquire())
+            await asyncio.sleep(0)
+            slot.release()
+            # Cancel the new owner before the event loop resumes it.
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            await asyncio.wait_for(second, timeout=5)
+            slot.release()
+            assert not slot.locked()
 
         asyncio.run(exercise())
 
@@ -728,9 +795,12 @@ class TestCliConcurrency:
             finally:
                 release.set()
                 await busy
-            await loop.run_in_executor(None, release.wait)
-            assert slot.locked()
-            invoke.assert_not_called()
+            try:
+                await loop.run_in_executor(None, release.wait)
+                assert slot.locked()
+                invoke.assert_not_called()
+            finally:
+                slot.release()
 
         asyncio.run(exercise())
 
