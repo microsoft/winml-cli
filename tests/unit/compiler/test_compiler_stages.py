@@ -426,8 +426,16 @@ class TestCompileStageProcess:
         outputs = []
         for name, elem_type in (("text", TensorProto.STRING), ("nan", dtype), ("inf", dtype)):
             if sequence:
-                nodes.append(helper.make_node("SequenceConstruct", [name], [name + "s"]))
-                outputs.append(helper.make_tensor_sequence_value_info(name + "s", elem_type, [2]))
+                # Repeat each nonfinite value after a finite prefix, at two different lengths.
+                items = [name]
+                if elem_type == dtype:
+                    doubled = name + "_pair"
+                    nodes.append(helper.make_node("Concat", [name, name], [doubled], axis=0))
+                    items = [source.name, name, doubled]
+                nodes.append(helper.make_node("SequenceConstruct", items, [name + "s"]))
+                outputs.append(
+                    helper.make_tensor_sequence_value_info(name + "s", elem_type, [None])
+                )
             else:
                 outputs.append(helper.make_tensor_value_info(name, elem_type, [2]))
         graph = helper.make_graph(nodes, "mixed", [source], outputs)
