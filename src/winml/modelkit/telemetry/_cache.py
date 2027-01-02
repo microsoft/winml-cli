@@ -108,7 +108,11 @@ class _PersistentCache:
             with _ExclusiveFileLock(self._lock_path):
                 if not self._path.exists():
                     return []
-                lines = self._path.read_text(encoding="utf-8").splitlines()
+                # Base64 is ASCII. A replacement character makes only the damaged
+                # entry fail strict decoding, without dropping or repairing bytes.
+                # Preserve lone CR and other control bytes so only LF and CRLF separate entries.
+                data = self._path.read_text(encoding="ascii", errors="replace", newline="")
+                lines = data.replace("\r\n", "\n").split("\n")
                 self._path.unlink()
         except Exception:
             return []
