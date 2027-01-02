@@ -12,6 +12,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from filelock import FileLock
+
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,30 @@ def ensure_venv(
         RuntimeError: If environment creation or package installation fails
     """
     venv_path = Path(root_path) / venv_name
+    # Keep the lock outside the directory that uv venv --clear can remove.
+    lock = FileLock(venv_path.with_name(f".{venv_path.name}.lock"))
+    recreate = False
+    while True:
+        with lock:
+            interpreter = _ensure_venv_locked(venv_path, python_version, requirements, recreate)
+        if interpreter is not None:
+            return interpreter
+
+        # Don't hold up other compiles during the prompt. Recheck before clearing
+        # in case another process repaired the environment while we waited.
+        response = input(
+            f"Existing environment at {venv_path} has wrong Python version.\n"
+            f"Remove and recreate with Python {python_version}? [y/N]: "
+        )
+        if response.lower() != "y":
+            raise RuntimeError("Cannot use existing environment with wrong Python version")
+        recreate = True
+
+
+def _ensure_venv_locked(
+    venv_path: Path, python_version: str, requirements: list[str] | None, recreate: bool
+) -> Path | None:
+    """Check and update one environment, returning None if replacement needs consent."""
     venv_python = venv_path / "Scripts" / "python.exe"
 
     reuse = False
@@ -77,15 +103,8 @@ def ensure_venv(
 
     if reuse:
         logger.info(f"Using existing virtual environment at {venv_path}")
-    elif venv_python.exists():
-        # Invalid environment, ask user before removing
-        response = input(
-            f"Existing environment at {venv_path} has wrong Python version.\n"
-            f"Remove and recreate with Python {python_version}? [y/N]: "
-        )
-        if response.lower() != "y":
-            raise RuntimeError("Cannot use existing environment with wrong Python version")
-        # uv --clear will handle the deletion
+    elif venv_python.exists() and not recreate:
+        return None
 
     marker = venv_path / ".winml-requirements.sha256"
     fingerprint = hashlib.sha256("\0".join(requirements or []).encode()).digest()

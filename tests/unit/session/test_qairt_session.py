@@ -17,6 +17,7 @@ from subprocess import CalledProcessError, CompletedProcess
 from unittest.mock import MagicMock, patch
 
 import pytest
+from filelock import FileLock, Timeout
 
 from .conftest import QNN_VENDOR_ID
 
@@ -100,6 +101,10 @@ class TestQairtEnvironment:
 
         def run(args: list[str], **kwargs) -> CompletedProcess:
             nonlocal interrupted
+            # Another process must not inspect or change the shared environment
+            # while creation, version validation or package installation runs.
+            with pytest.raises(Timeout), FileLock(tmp_path / ".venv-winml.lock", timeout=0):
+                pytest.fail("Concurrent setup acquired the environment lock")
             if args[1] == "venv":
                 scripts = Path(args[2]) / "Scripts"
                 scripts.mkdir(parents=True)
@@ -128,6 +133,34 @@ class TestQairtEnvironment:
         assert interpreter.is_file()
         assert installed == set(requirements)
         assert python_env.ensure_venv(tmp_path, "venv-winml", version, requirements) == interpreter
+
+    def test_rechecks_environment_after_recreate_prompt(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from winml.modelkit.utils import python_env
+
+        interpreter = tmp_path / "venv-winml" / "Scripts" / "python.exe"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        version = platform.python_version()
+        repaired = False
+
+        def run(args: list[str], **kwargs) -> CompletedProcess:
+            assert args == [str(interpreter), "--version"]
+            return CompletedProcess(args, 0 if repaired else 1, stdout=version)
+
+        def confirm(_prompt: str) -> str:
+            nonlocal repaired
+            # A second process can repair the environment while the user decides.
+            with FileLock(tmp_path / ".venv-winml.lock", timeout=0):
+                repaired = True
+            return "y"
+
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        monkeypatch.setattr("builtins.input", confirm)
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: pytest.fail("unexpected recreation"))
+        assert python_env.ensure_venv(tmp_path, "venv-winml", version) == interpreter
+        assert repaired
 
 
 class TestCompileIdempotency:
