@@ -386,6 +386,29 @@ class TestCompileStageProcess:
         assert not context.errors, context.errors
         assert context.metrics["validation_passed"]
 
+    @pytest.mark.parametrize("shape", [[], [2, 3]])
+    def test_validation_supplies_optional_tensor(self, tmp_path, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        tensor_type = helper.make_tensor_type_proto(TensorProto.FLOAT, shape)
+        source = helper.make_value_info("X", helper.make_optional_type_proto(tensor_type))
+        output = helper.make_value_info("Y", tensor_type)
+        node = helper.make_node("OptionalGetElement", [source.name], [output.name])
+        graph = helper.make_graph([node], "optional", [source], [output])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 9
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "optional.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
     def test_validation_reports_unsupported_input_type(self, tmp_path):
         import onnxruntime as ort
 

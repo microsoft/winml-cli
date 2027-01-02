@@ -307,7 +307,10 @@ class CompileStage(BaseStage):
 
         for input_meta in session.get_inputs():
             shape = [dim if isinstance(dim, int) and dim >= 0 else 1 for dim in input_meta.shape]
-            dtype = SupportedONNXType.from_onnx_type(input_meta.type).np_type
+            input_type = input_meta.type
+            if input_type.startswith("optional(") and input_type.endswith(")"):
+                input_type = input_type[len("optional(") : -1]
+            dtype = SupportedONNXType.from_onnx_type(input_type).np_type
             inputs[input_meta.name] = np.ones(shape, dtype=dtype)
 
         return inputs
