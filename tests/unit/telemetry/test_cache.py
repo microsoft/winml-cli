@@ -97,7 +97,7 @@ def test_drain_skips_malformed_lines(cache):
     assert drained == [good, good]
 
 
-@pytest.mark.parametrize(("offset", "byte"), [(1, 255), (0, 11)])
+@pytest.mark.parametrize(("offset", "byte"), [(1, 255), (0, 11), (0, 13)])
 def test_drain_isolates_invalid_bytes_between_valid_entries(cache, offset, byte):
     first, last = ({"name": f"event-{index}"} for index in range(2))
     cache.append([first])

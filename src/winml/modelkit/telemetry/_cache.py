@@ -110,8 +110,9 @@ class _PersistentCache:
                     return []
                 # Base64 is ASCII. A replacement character makes only the damaged
                 # entry fail strict decoding, without dropping or repairing bytes.
-                # Text mode normalizes CRLF. Other control bytes must stay in the entry.
-                lines = self._path.read_text(encoding="ascii", errors="replace").split("\n")
+                # Preserve lone CR and other control bytes so only LF and CRLF separate entries.
+                data = self._path.read_text(encoding="ascii", errors="replace", newline="")
+                lines = data.replace("\r\n", "\n").split("\n")
                 self._path.unlink()
         except Exception:
             return []
