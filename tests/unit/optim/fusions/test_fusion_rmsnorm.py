@@ -8,7 +8,7 @@ Validates that the fusion correctly detects the backward pattern:
     Mul(weight) <- Div(root, sqrt) <- Sqrt <- Add(eps) <- ReduceMean <- Pow(2) <- root
 
 And replaces it with:
-    root -> LpNormalization(p=2, axis=-1) -> Mul(weight * sqrt(N))
+    root -> Pad -> LpNormalization(p=2, axis=-1) -> Slice -> Mul(weight * sqrt(N))
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from onnx import TensorProto, helper, numpy_helper
 from onnxruntime.transformers.onnx_model import OnnxModel
 
 from winml.modelkit.optim.fusions import FusionRMSNorm
+from winml.modelkit.optim.pipes import ORTFusionPipe, ORTFusionPipeConfig
 
 
 # =============================================================================
@@ -188,6 +189,52 @@ def _assert_no_fusion(
 class TestFusionRMSNormBasic:
     """Basic fusion matching and replacement tests."""
 
+    @pytest.mark.parametrize("upstream_sqrt", [False, True])
+    def test_small_inputs_retain_epsilon(self, upstream_sqrt):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        x, y = graph.input[0], graph.output[0]
+        epsilon = numpy_helper.to_array(graph.initializer[1])
+        if upstream_sqrt:
+            root = f"{x.name}_root"
+            graph.node[0].input[0] = graph.node[-2].input[0] = root
+            graph.node.insert(0, helper.make_node("Sqrt", [x.name], [root]))
+            graph.value_info.append(x)
+            graph.value_info[-1].name = root
+        shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+        feeds = {x.name: np.full(shape, epsilon if upstream_sqrt else np.sqrt(epsilon), np.float32)}
+        expected = _run_inference(model, feeds)[y.name]
+        result = ORTFusionPipe().process(model, ORTFusionPipeConfig(fuse_rmsnorm=True))
+        onnx.checker.check_model(result, full_check=True)
+        assert _count_op(result, "LpNormalization") == 1
+        np.testing.assert_allclose(
+            _run_inference(result, feeds)[y.name], expected, rtol=1e-4, atol=1e-5
+        )
+
+    def test_pad_requires_opset_eleven(self):
+        model = _make_rmsnorm_model()
+        model.opset_import[0].version = 10
+        _assert_no_fusion(model)
+
+    def test_model_with_only_a_custom_opset(self):
+        domain = "test.functions"
+        function = helper.make_function(
+            domain,
+            "PassThrough",
+            ["X"],
+            ["Y"],
+            [helper.make_node("Identity", ["X"], ["Y"])],
+            [helper.make_opsetid("", 17)],
+        )
+        x, y = (helper.make_tensor_value_info(name, TensorProto.FLOAT, [1]) for name in ("x", "y"))
+        op = helper.make_node(function.name, [x.name], [y.name], domain=domain)
+        model = helper.make_model(
+            helper.make_graph([op], function.name, [x], [y]),
+            opset_imports=[helper.make_opsetid(domain, 1)],
+            functions=[function],
+        )
+        _assert_no_fusion(model)
+
     def test_unrelated_sparse_initializer(self):
         model = _make_rmsnorm_model()
         graph = model.graph
@@ -253,10 +300,14 @@ class TestFusionRMSNormBasic:
 class TestWeightAdjustment:
     """Tests for weight scaling by sqrt(hidden_size)."""
 
-    @pytest.mark.parametrize("index", [0, 1], ids=["normalized", "adjusted_weight"])
-    def test_generated_value_name_already_in_use(self, index):
-        reference = _apply_fusion(_make_rmsnorm_model())
-        occupied = reference.graph.node[-1].input[index]
+    @pytest.mark.parametrize(
+        ("consumer", "index"), [("LpNormalization", 0), ("Slice", 0), ("Mul", 0), ("Mul", 1)]
+    )
+    def test_generated_value_name_already_in_use(self, consumer, index):
+        def input_name(model):
+            return next(n.input[index] for n in model.graph.node if n.op_type == consumer)
+
+        occupied = input_name(_apply_fusion(_make_rmsnorm_model()))
         model = _make_rmsnorm_model()
         model.graph.node[-1].output[0] = occupied
         model.graph.output[0].name = occupied
@@ -264,7 +315,7 @@ class TestWeightAdjustment:
         result = _apply_and_compare(model)
 
         assert _count_op(result, "LpNormalization") == 1
-        assert result.graph.node[-1].input[index] == f"{occupied}_1"
+        assert input_name(result) == f"{occupied}_1"
 
     @pytest.mark.parametrize("other_consumer", [False, True])
     def test_fusion_preserves_exported_constant(self, other_consumer):
@@ -326,6 +377,71 @@ class TestWeightAdjustment:
 
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
+
+    @pytest.mark.parametrize("elem_type", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+    def test_unsafe_scale_or_unsupported_type(self, elem_type):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        x = graph.input[0]
+        dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+        for value in (x, graph.output[0]):
+            value.type.tensor_type.elem_type = elem_type
+        for tensor in graph.initializer:
+            data = numpy_helper.to_array(tensor).astype(dtype)
+            if data.ndim and elem_type == TensorProto.FLOAT16:
+                data.fill(np.finfo(dtype).max / 2)
+            tensor.CopyFrom(numpy_helper.from_array(data, tensor.name))
+        if elem_type == TensorProto.BFLOAT16:
+            # The CPU provider cannot execute this type. Check the ONNX schema instead.
+            onnx.checker.check_model(model, full_check=True)
+            onnx.checker.check_model(_apply_fusion(model), full_check=True)
+        else:
+            shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+            _assert_no_fusion(model, {x.name: np.ones(shape, dtype)})
+
+    @pytest.mark.parametrize("name", ["epsilon", "axes"])
+    def test_unloaded_external_constant(self, name, tmp_path):
+        model = _make_rmsnorm_model()
+        if name == "axes":
+            model.opset_import[0].version = 18
+            reduction = model.graph.node[1]
+            del reduction.attribute[:]
+            reduction.input.append(name)
+            model.graph.initializer.append(
+                numpy_helper.from_array(np.asarray([-1], np.int64), name)
+            )
+        tensor = next(t for t in model.graph.initializer if t.name == name)
+        onnx.external_data_helper.set_external_data(tensor, location=f"{name}.data")
+        path = tmp_path / "model.onnx"
+        onnx.save_model(model, path)
+        onnx.checker.check_model(onnx.load(path), full_check=True)
+        unloaded = onnx.load(path, load_external_data=False)
+        original = unloaded.SerializeToString()
+        assert _apply_fusion(unloaded).SerializeToString() == original
+
+    def test_custom_constant_retains_its_initializer(self):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        domain = "test.functions"
+        model.opset_import.append(helper.make_opsetid(domain, 1))
+        model.functions.append(
+            helper.make_function(
+                domain,
+                "Constant",
+                ["X"],
+                ["Y"],
+                [helper.make_node("Identity", ["X"], ["Y"])],
+                [model.opset_import[0]],
+                attributes=["value"],
+            )
+        )
+        seed = numpy_helper.from_array(np.arange(8, dtype=np.float32), "seed")
+        graph.initializer.append(seed)
+        graph.node.append(
+            helper.make_node("Constant", [seed.name], ["copy"], domain=domain, value=seed)
+        )
+        graph.output.append(helper.make_tensor_value_info("copy", seed.data_type, seed.dims))
+        _apply_and_compare(model)
 
     @pytest.mark.parametrize("as_default", [False, True])
     def test_constant_or_initializer_root(self, as_default):
@@ -693,7 +809,7 @@ class TestNodeCountReduction:
     """Tests for expected node count changes after fusion."""
 
     def test_node_count_reduction_single(self):
-        """Each RMSNorm removes 6 nodes, adds 2 = net -4."""
+        """Replace six nodes with padded normalization, slicing and scaling."""
         model = _make_rmsnorm_model(hidden_size=64)
         original_count = len(model.graph.node)
         assert original_count == 6
@@ -701,13 +817,16 @@ class TestNodeCountReduction:
         result = _apply_fusion(model)
         result_count = len(result.graph.node)
 
-        # 6 removed (Pow, ReduceMean, Add, Sqrt, Div, old Mul)
-        # 2 added (LpNormalization, new Mul)
-        assert result_count == original_count - 4
-        assert result_count == 2
+        assert result_count == original_count - 2
+        assert [node.op_type for node in result.graph.node] == [
+            "Pad",
+            "LpNormalization",
+            "Slice",
+            "Mul",
+        ]
 
     def test_node_count_reduction_multiple(self):
-        """Multiple RMSNorm: net -4 per instance."""
+        """Each fusion saves two nodes."""
         num_layers = 4
         model = _make_multi_rmsnorm_model(num_layers=num_layers, hidden_size=64)
         original_count = len(model.graph.node)
@@ -715,7 +834,7 @@ class TestNodeCountReduction:
         result = _apply_fusion(model)
         result_count = len(result.graph.node)
 
-        expected = original_count - (4 * num_layers)
+        expected = original_count - (2 * num_layers)
         assert result_count == expected
 
 
@@ -725,13 +844,7 @@ class TestNumericEquivalence:
     def test_numeric_equivalence(self):
         """Verify outputs match within tolerance before and after fusion.
 
-        RMSNorm(x) = x / sqrt(mean(x^2) + eps) * weight
-        LpNorm(x, p=2) = x / L2norm(x)
-        L2norm(x) = sqrt(sum(x^2))
-        RMS(x) = sqrt(mean(x^2)) = sqrt(sum(x^2)/N) = L2norm(x) / sqrt(N)
-
-        So: x / RMS(x) = x * sqrt(N) / L2norm(x) = LpNorm(x) * sqrt(N)
-        And: RMSNorm(x) = LpNorm(x) * sqrt(N) * weight = LpNorm(x) * (weight * sqrt(N))
+        Padding by sqrt(N * epsilon) includes the offset in the L2 norm.
         """
         hidden_size = 32
         rng = np.random.RandomState(123)
