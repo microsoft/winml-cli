@@ -19,8 +19,8 @@ import os
 from pathlib import Path
 from typing import Any
 
-import onnx
 from google.protobuf.message import Message
+from onnx import ModelProto, TensorProto
 
 from ..onnx import load_onnx
 
@@ -39,8 +39,8 @@ def _check_sidecar_target(model: Path, sidecar: Path) -> None:
     pending: list[Message] = [load_onnx(model, load_weights=False, validate=False)]
     while pending:
         value = pending.pop()
-        if isinstance(value, onnx.TensorProto):
-            if value.data_location == onnx.TensorProto.EXTERNAL:
+        if isinstance(value, TensorProto):
+            if value.data_location == TensorProto.EXTERNAL:
                 locations.update(e.value for e in value.external_data if e.key == "location")
             continue
         for field, child in value.ListFields():
@@ -61,7 +61,7 @@ class ONNXUtils:
     """Utilities for ONNX model manipulation and analysis."""
 
     @staticmethod
-    def load_and_validate(onnx_path: str) -> onnx.ModelProto:
+    def load_and_validate(onnx_path: str) -> ModelProto:
         """Load and validate ONNX model from file.
 
         Args:
@@ -78,7 +78,7 @@ class ONNXUtils:
 
     @staticmethod
     def inject_hierarchy_metadata(
-        onnx_model: onnx.ModelProto,
+        onnx_model: ModelProto,
         node_tags: dict[str, dict[str, Any]],
         method: str = "unknown",
     ) -> int:
@@ -122,7 +122,7 @@ class ONNXUtils:
 
     @staticmethod
     def extract_hierarchy_metadata(
-        onnx_model: onnx.ModelProto,
+        onnx_model: ModelProto,
     ) -> dict[str, dict[str, Any]]:
         """Extract hierarchy metadata from ONNX node doc_strings.
 
@@ -161,7 +161,7 @@ class ONNXUtils:
         return node_hierarchy
 
     @staticmethod
-    def analyze_model_structure(onnx_model: onnx.ModelProto) -> dict[str, Any]:
+    def analyze_model_structure(onnx_model: ModelProto) -> dict[str, Any]:
         """Analyze ONNX model structure and provide statistics.
 
         Args:
@@ -200,7 +200,7 @@ class ONNXUtils:
         }
 
     @staticmethod
-    def _analyze_hierarchy_coverage(onnx_model: onnx.ModelProto) -> dict[str, Any]:
+    def _analyze_hierarchy_coverage(onnx_model: ModelProto) -> dict[str, Any]:
         """Analyze hierarchy coverage in the model."""
         total_nodes = len(onnx_model.graph.node)
         tagged_nodes = 0
@@ -397,7 +397,7 @@ def infer_output_names(outputs: Any) -> list[str] | None:
     return None
 
 
-def get_io_config(model_proto: onnx.ModelProto) -> dict:
+def get_io_config(model_proto: ModelProto) -> dict:
     """Extract I/O configuration from ONNX model.
 
     Args:
@@ -466,7 +466,7 @@ def get_io_config(model_proto: onnx.ModelProto) -> dict:
     return io_config
 
 
-def get_epcontext_info(model_or_path: onnx.ModelProto | str | Path) -> dict[str, Any] | None:
+def get_epcontext_info(model_or_path: ModelProto | str | Path) -> dict[str, Any] | None:
     """Extract EPContext information from a compiled ONNX model.
 
     Returns detailed information about the EPContext nodes including
