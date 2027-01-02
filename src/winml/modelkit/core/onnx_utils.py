@@ -15,22 +15,46 @@ This module provides utilities for working with ONNX models, including:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-
-if TYPE_CHECKING:
-    import onnx
+import onnx
+from google.protobuf.message import Message
 
 from ..onnx import load_onnx
 
 
-def _hierarchy_sidecar_path(onnx_path: str) -> Path:
+def _hierarchy_sidecar_path(onnx_path: str | Path) -> Path:
     model = Path(onnx_path)
     sidecar = model.with_name(f"{model.stem}_hierarchy.json")
     if sidecar.exists() and sidecar.samefile(model):
         raise ValueError(f"Hierarchy sidecar points to the ONNX model: {sidecar}")
     return sidecar
+
+
+def _check_sidecar_target(model: Path, sidecar: Path) -> None:
+    """Avoid overwriting weights, including sparse tensors and nested attributes."""
+    locations: set[str] = set()
+    pending: list[Message] = [load_onnx(model, load_weights=False, validate=False)]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, onnx.TensorProto):
+            if value.data_location == onnx.TensorProto.EXTERNAL:
+                locations.update(e.value for e in value.external_data if e.key == "location")
+            continue
+        for field, child in value.ListFields():
+            if field.message_type is not None:
+                pending.extend((child,) if isinstance(child, Message) else child)
+
+    # ONNX can normalize '..' before following symlinks in the supplied path.
+    lexical_parent = Path(os.path.abspath(model)).parent  # noqa: PTH100
+    candidates = locations | {os.path.normpath(loc) for loc in locations}
+    for parent in {model.parent, model.resolve().parent, lexical_parent}:
+        for name in candidates:
+            weight = parent / name
+            if weight.exists() and sidecar.samefile(weight):
+                raise ValueError(f"Hierarchy sidecar points to ONNX weights: {sidecar}")
 
 
 class ONNXUtils:
@@ -206,7 +230,7 @@ class ONNXUtils:
 
     @staticmethod
     def create_sidecar_file(
-        onnx_path: str, node_tags: dict[str, dict[str, Any]], metadata: dict[str, Any]
+        onnx_path: str | Path, node_tags: dict[str, dict[str, Any]], metadata: dict[str, Any]
     ) -> str:
         """Create a sidecar JSON file with complete hierarchy information.
 
@@ -222,7 +246,7 @@ class ONNXUtils:
 
         sidecar_data = {
             "version": "1.0",
-            "model_path": onnx_path,
+            "model_path": str(onnx_path),
             "export_method": metadata.get("strategy", "unknown"),
             "node_tags": node_tags,
             "statistics": {
@@ -235,8 +259,10 @@ class ONNXUtils:
             "metadata": metadata,
         }
 
-        with sidecar_path.open("w", encoding="utf-8") as f:
-            json.dump(sidecar_data, f, indent=2)
+        content = json.dumps(sidecar_data, indent=2)
+        if sidecar_path.exists():
+            _check_sidecar_target(Path(onnx_path), sidecar_path)
+        sidecar_path.write_text(content, encoding="utf-8")
 
         return str(sidecar_path)
 
