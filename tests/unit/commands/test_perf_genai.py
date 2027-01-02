@@ -416,6 +416,33 @@ class TestMetricMath:
         with pytest.raises(GenaiSessionError, match="no tokens"):
             bench.run()
 
+    @pytest.mark.parametrize("count", [1, 4, 10, 11, 20, 100])
+    def test_generation_and_session_use_nearest_rank(self, count: int) -> None:
+        import numpy as np
+
+        from winml.modelkit.session import PerfStats
+
+        samples = np.arange(count + 1, 0, -1, dtype=float).tolist()
+        session = PerfStats(_samples=samples, warmup=1)
+        generation = generation_metrics._stats(samples[1:])
+        for p in (0, 50, 90, 95, 99, 100):
+            expected = np.percentile(samples[1:], p, method="inverted_cdf")
+            assert session.percentile(p) == expected
+            if f"p{p}" in generation:
+                assert generation[f"p{p}"] == expected
+
+    def test_fractional_percentile_at_exact_rank(self) -> None:
+        import math
+
+        from winml.modelkit.session import PerfStats
+
+        samples = list(map(float, range(1, 251)))
+        session = PerfStats(_samples=samples)
+        rank = 161
+        percentile = 100 * rank / len(samples)
+        assert session.percentile(percentile) == samples[rank - 1]
+        assert session.percentile(math.nextafter(percentile, math.inf)) == samples[rank]
+
     def test_percentiles_over_multiple_runs(self) -> None:
         cfg = GenaiPerfConfig(bundle_dir=Path("x"), warmup=0, iterations=4, max_new_tokens=2)
         # 4 runs with TTFTs of 1000, 2000, 3000, 4000 ms.

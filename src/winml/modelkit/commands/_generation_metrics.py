@@ -13,6 +13,8 @@ from __future__ import annotations
 import gc
 from dataclasses import dataclass
 
+from ..session.stats import _percentile
+
 
 # Keep the existing default prompt and percentile/JSON semantics for both routes.
 DEFAULT_PROMPT = "Explain the theory of relativity in simple terms."
@@ -21,19 +23,6 @@ DEFAULT_PROMPT = "Explain the theory of relativity in simple terms."
 def _mean(xs: list[float]) -> float:
     """Arithmetic mean, or ``0.0`` for an empty sequence."""
     return sum(xs) / len(xs) if xs else 0.0
-
-
-def _percentile(sorted_xs: list[float], p: float) -> float:
-    """Nearest-rank ``p``-th percentile (0-100) of an already-sorted list.
-
-    Matches :meth:`winml.modelkit.session.stats.PerfStats.percentile` so the
-    two perf paths report percentiles the same way.
-    """
-    if not sorted_xs:
-        return 0.0
-    idx = int(len(sorted_xs) * p / 100)
-    idx = min(idx, len(sorted_xs) - 1)
-    return sorted_xs[idx]
 
 
 def _stats(values: list[float]) -> dict[str, float]:
