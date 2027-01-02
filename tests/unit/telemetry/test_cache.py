@@ -97,13 +97,14 @@ def test_drain_skips_malformed_lines(cache):
     assert drained == [good, good]
 
 
-def test_drain_isolates_invalid_bytes_between_valid_entries(cache):
+@pytest.mark.parametrize(("offset", "byte"), [(1, 255), (0, 11)])
+def test_drain_isolates_invalid_bytes_between_valid_entries(cache, offset, byte):
     first, last = ({"name": f"event-{index}"} for index in range(2))
     cache.append([first])
     # Corrupt a valid encoded line. Dropping the invalid byte would replay it twice.
     encoded = cache._path.read_bytes()
     with cache._path.open("ab") as stream:
-        stream.write(encoded[:1] + bytes([255]) + encoded[1:])
+        stream.write(encoded[:offset] + bytes([byte]) + encoded[offset:])
     cache.append([last])
 
     assert cache.drain() == [first, last]
