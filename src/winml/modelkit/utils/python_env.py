@@ -97,7 +97,15 @@ def _ensure_venv_locked(
                 text=True,
                 timeout=5,
             )
-            reuse = result.returncode == 0 and python_version in result.stdout
+            # Compare whole version components. A substring can match 3.11 in 3.13.11.
+            version = result.stdout.strip().removeprefix("Python ")
+            parts = version.split(".")
+            reuse = (
+                result.returncode == 0
+                and len(parts) == 3
+                and all(part.isdecimal() for part in parts)
+                and python_version in (version, ".".join(parts[:2]))
+            )
         except (subprocess.TimeoutExpired, OSError):
             pass
 

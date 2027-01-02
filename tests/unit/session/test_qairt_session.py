@@ -87,6 +87,35 @@ class TestResolveSdkPath:
 
 
 class TestQairtEnvironment:
+    @pytest.mark.parametrize(
+        ("required", "reported"),
+        [("3.11", "3.13.11"), ("3.11.1", "3.11.10"), ("3.11", "3.11.invalid")],
+    )
+    def test_refuses_install_on_version_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, required: str, reported: str
+    ) -> None:
+        from winml.modelkit.session.qairt import qairt_session
+        from winml.modelkit.utils import python_env
+
+        interpreter = tmp_path / "venv-winml" / "Scripts" / "python.exe"
+        interpreter.parent.mkdir(parents=True)
+        interpreter.touch()
+        probe = [str(interpreter), "--version"]
+        run = MagicMock(return_value=CompletedProcess(probe, 0, stdout=f"Python {reported}\n"))
+        decline = MagicMock(return_value="n")
+        monkeypatch.setattr(python_env.subprocess, "run", run)
+        monkeypatch.setattr("builtins.input", decline)
+        monkeypatch.setattr(python_env, "ensure_uv", lambda: pytest.fail("unexpected install"))
+
+        with pytest.raises(RuntimeError, match="wrong Python version"):
+            python_env.ensure_venv(
+                tmp_path, "venv-winml", required, qairt_session.QAIRT_DEPENDENCIES
+            )
+
+        decline.assert_called_once()
+        run.assert_called_once()
+        assert run.call_args.args[0] == probe
+
     @pytest.mark.parametrize("initial_setup", ["interrupted", "older_requirements"])
     def test_repairs_incomplete_environment_in_place(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_setup: str
