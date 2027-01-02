@@ -25,18 +25,17 @@ from onnx import ModelProto, TensorProto
 from ..onnx import load_onnx
 
 
-def _hierarchy_sidecar_path(onnx_path: str | Path) -> Path:
+def _hierarchy_sidecar_path(onnx_path: str | Path, proto: ModelProto) -> Path:
+    """Keep hierarchy reads and writes separate from the graph and its weights."""
     model = Path(onnx_path)
     sidecar = model.with_name(f"{model.stem}_hierarchy.json")
-    if sidecar.exists() and sidecar.samefile(model):
+    exists = sidecar.exists()
+    if exists and sidecar.samefile(model):
         raise ValueError(f"Hierarchy sidecar points to the ONNX model: {sidecar}")
-    return sidecar
 
-
-def _check_sidecar_target(model: Path, sidecar: Path) -> None:
-    """Avoid overwriting weights, including sparse tensors and nested attributes."""
+    # Include sparse tensors and nested graph attributes without loading payloads.
     locations: set[str] = set()
-    pending: list[Message] = [load_onnx(model, load_weights=False, validate=False)]
+    pending: list[Message] = [proto]
     while pending:
         value = pending.pop()
         if isinstance(value, TensorProto):
@@ -50,11 +49,17 @@ def _check_sidecar_target(model: Path, sidecar: Path) -> None:
     # ONNX can normalize '..' before following symlinks in the supplied path.
     lexical_parent = Path(os.path.abspath(model)).parent  # noqa: PTH100
     candidates = locations | {os.path.normpath(loc) for loc in locations}
+    # A missing weight file must not be created as JSON. Existing hard links
+    # also need an identity check because their resolved names differ.
+    target = sidecar.resolve()
     for parent in {model.parent, model.resolve().parent, lexical_parent}:
         for name in candidates:
             weight = parent / name
-            if weight.exists() and sidecar.samefile(weight):
+            if weight.resolve() == target or (
+                exists and weight.exists() and sidecar.samefile(weight)
+            ):
                 raise ValueError(f"Hierarchy sidecar points to ONNX weights: {sidecar}")
+    return sidecar
 
 
 class ONNXUtils:
@@ -234,6 +239,9 @@ class ONNXUtils:
     ) -> str:
         """Create a sidecar JSON file with complete hierarchy information.
 
+        Even on first write, the graph must be readable to check its external
+        tensor locations. The external weight data is not loaded.
+
         Args:
             onnx_path: Path to ONNX model
             node_tags: Node tag mapping
@@ -242,7 +250,8 @@ class ONNXUtils:
         Returns:
             Path to created sidecar file
         """
-        sidecar_path = _hierarchy_sidecar_path(onnx_path)
+        proto = load_onnx(onnx_path, load_weights=False, validate=False)
+        sidecar_path = _hierarchy_sidecar_path(onnx_path, proto)
 
         sidecar_data = {
             "version": "1.0",
@@ -260,8 +269,6 @@ class ONNXUtils:
         }
 
         content = json.dumps(sidecar_data, indent=2)
-        if sidecar_path.exists():
-            _check_sidecar_target(Path(onnx_path), sidecar_path)
         sidecar_path.write_text(content, encoding="utf-8")
 
         return str(sidecar_path)
@@ -278,11 +285,11 @@ class ONNXUtils:
         """
         try:
             # Load ONNX model hierarchy
-            onnx_model = ONNXUtils.load_and_validate(onnx_path)
+            onnx_model = load_onnx(onnx_path, load_weights=False)
             onnx_hierarchy = ONNXUtils.extract_hierarchy_metadata(onnx_model)
 
             # Load sidecar hierarchy
-            sidecar_path = _hierarchy_sidecar_path(onnx_path)
+            sidecar_path = _hierarchy_sidecar_path(onnx_path, onnx_model)
             if not sidecar_path.exists():
                 return {"consistent": False, "error": "Sidecar file not found"}
 

@@ -33,12 +33,16 @@ class TestHierarchySidecar:
         assert Path(created) == model_path.with_name(f"{model_path.stem}_hierarchy.json")
         assert ONNXUtils.validate_hierarchy_consistency(str(model_path))["consistent"]
 
-    @pytest.mark.parametrize("collision", ["direct", "linked", "sparse"])
-    def test_rejects_sidecar_overlapping_weights(self, tmp_path: Path, collision: str) -> None:
+    @pytest.mark.parametrize(
+        "layout", ["direct", "linked", "sparse", "nested", "missing", "separate"]
+    )
+    def test_sidecar_respects_external_weights(self, tmp_path: Path, layout: str) -> None:
         model = tmp_path / "v.onnx.2.onnx"
         sidecar = model.with_name(f"{model.stem}_hierarchy.json")
-        weights = model.with_suffix(".bin") if collision == "linked" else sidecar
-        tensor = numpy_helper.from_array(np.arange(16, dtype=np.float32), name=model.stem)
+        weights = model.with_suffix(".bin") if layout in {"linked", "separate"} else sidecar
+        # Even weights that happen to be valid JSON must not pass as hierarchy metadata.
+        data = np.frombuffer(json.dumps({"source": model.name}).encode(), dtype=np.uint8)
+        tensor = numpy_helper.from_array(data, name=model.stem)
         output = helper.make_tensor_value_info(tensor.name, tensor.data_type, tensor.dims)
         graph = helper.make_graph([], model.stem, [], [output], initializer=[tensor])
         save_model(
@@ -48,23 +52,52 @@ class TestHierarchySidecar:
             location=weights.name,
             size_threshold=0,
         )
-        if collision == "sparse":
+        if layout in {"sparse", "nested"}:
             proto = load(model, load_external_data=False)
             values = proto.graph.initializer.pop()
-            indices = numpy_helper.from_array(np.arange(values.dims[0], dtype=np.int64))
-            proto.graph.sparse_initializer.append(
-                helper.make_sparse_tensor(values, indices, values.dims)
-            )
+            if layout == "sparse":
+                indices = numpy_helper.from_array(np.arange(values.dims[0], dtype=np.int64))
+                proto.graph.sparse_initializer.append(
+                    helper.make_sparse_tensor(values, indices, values.dims)
+                )
+            else:
+                condition = helper.make_tensor_value_info("condition", TensorProto.BOOL, [])
+                value = helper.make_tensor_value_info("value", values.data_type, values.dims)
+                constant = helper.make_node("Constant", [], [value.name], value=values)
+                branch = helper.make_graph([constant], "branch", [], [value])
+                proto.graph.input.append(condition)
+                proto.graph.node.append(
+                    helper.make_node(
+                        "If",
+                        [condition.name],
+                        [output.name],
+                        then_branch=branch,
+                        else_branch=branch,
+                    )
+                )
             save_model(proto, model)
         checker.check_model(str(model))
         original = weights.read_bytes()
-        if collision == "linked":
+        if layout == "separate":
+            ONNXUtils.create_sidecar_file(model, {}, {})
+            assert ONNXUtils.validate_hierarchy_consistency(str(model))["consistent"]
+            assert weights.read_bytes() == original
+            return
+        if layout == "linked":
             sidecar.hardlink_to(weights)
+        elif layout == "missing":
+            weights.unlink()
 
         with pytest.raises(ValueError, match="sidecar"):
             ONNXUtils.create_sidecar_file(str(model), {}, {})
 
-        assert weights.read_bytes() == original
+        if layout == "missing":
+            assert not weights.exists()
+        else:
+            assert weights.read_bytes() == original
+            report = ONNXUtils.validate_hierarchy_consistency(str(model))
+            assert not report["consistent"]
+            assert "ONNX weights" in report["error"]
 
     def test_refresh_preserves_sidecar_on_serialization_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
