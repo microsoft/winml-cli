@@ -253,12 +253,37 @@ class TestFusionRMSNormBasic:
 class TestWeightAdjustment:
     """Tests for weight scaling by sqrt(hidden_size)."""
 
-    def test_adjusted_weight_name_already_in_use(self):
+    @pytest.mark.parametrize("index", [0, 1], ids=["normalized", "adjusted_weight"])
+    def test_generated_value_name_already_in_use(self, index):
+        reference = _apply_fusion(_make_rmsnorm_model())
+        occupied = reference.graph.node[-1].input[index]
         model = _make_rmsnorm_model()
-        mul = model.graph.node[-1]
-        mul.output[0] = f"{mul.input[1]}_l2norm_adjusted"
-        model.graph.output[0].name = mul.output[0]
-        _apply_and_compare(model)
+        model.graph.node[-1].output[0] = occupied
+        model.graph.output[0].name = occupied
+
+        result = _apply_and_compare(model)
+
+        assert _count_op(result, "LpNormalization") == 1
+        assert result.graph.node[-1].input[index] == f"{occupied}_1"
+
+    @pytest.mark.parametrize("other_consumer", [False, True])
+    def test_fusion_preserves_exported_constant(self, other_consumer):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        epsilon = graph.initializer.pop(1)
+        graph.node.insert(0, helper.make_node("Constant", [], [epsilon.name], value=epsilon))
+        graph.output.append(
+            helper.make_tensor_value_info(epsilon.name, epsilon.data_type, epsilon.dims)
+        )
+        if other_consumer:
+            copy = helper.make_tensor_value_info("copy", epsilon.data_type, epsilon.dims)
+            graph.node.append(helper.make_node("Identity", [epsilon.name], [copy.name]))
+            graph.output.append(copy)
+
+        result = _apply_and_compare(model)
+
+        assert _count_op(result, "LpNormalization") == 1
+        assert _count_op(result, "Constant") == 1
 
     @pytest.mark.parametrize("near_one", [False, True])
     def test_weight_adjustment(self, near_one):

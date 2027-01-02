@@ -66,9 +66,20 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         self._fused_shapes: dict[str, list[int | str]] = {}
 
     def apply(self) -> None:
-        """Keep replacement nodes ahead of any consumers that did not fuse."""
+        """Preserve exported constants and the order of unfused consumers."""
+        # ORT removes Constant nodes with no remaining node consumers, even
+        # when their values are still requested as graph outputs.
+        graph = self.model.graph()
+        exported = [
+            node
+            for node in graph.node
+            if node.op_type == "Constant" and self._graph_outputs.intersection(node.output)
+        ]
         super().apply()
         if self.nodes_to_add:
+            if exported:
+                producers = self.model.output_name_to_node()
+                graph.node.extend(node for node in exported if node.output[0] not in producers)
             self.model.topological_sort()
 
     def fuse(
