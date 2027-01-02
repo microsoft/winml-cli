@@ -378,7 +378,51 @@ class TestWeightAdjustment:
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
 
-    @pytest.mark.parametrize("elem_type", [TensorProto.FLOAT16, TensorProto.BFLOAT16])
+    @pytest.mark.parametrize(
+        "epsilon", [np.finfo(np.float32).smallest_subnormal, np.finfo(np.float32).tiny]
+    )
+    def test_fp32_offset_boundary(self, epsilon):
+        width = 2
+        model = _make_rmsnorm_model(
+            hidden_size=width, seq_len=1, weight_value=np.ones(width, dtype=np.float32)
+        )
+        offset = model.graph.initializer[1]
+        offset.CopyFrom(numpy_helper.from_array(np.asarray(epsilon), offset.name))
+        x = model.graph.input[0]
+        data = np.zeros(tuple(d.dim_value for d in x.type.tensor_type.shape.dim), np.float32)
+        data[..., 0] = np.sqrt(epsilon)
+        result = _apply_and_compare(model, {x.name: data})
+        assert _count_op(result, "LpNormalization") == int(epsilon >= np.finfo(np.float32).tiny)
+
+    def test_fp16_rounding_with_finite_adjusted_scale(self):
+        from onnx.reference import ReferenceEvaluator
+
+        width = 4096
+        weights = np.full(width, np.sqrt(width), np.float32)
+        model = _make_rmsnorm_model(hidden_size=width, seq_len=1, weight_value=weights)
+        graph = model.graph
+        x = graph.input[0]
+        for value in (x, graph.output[0]):
+            value.type.tensor_type.elem_type = TensorProto.FLOAT16
+        exponent, epsilon, scale = graph.initializer
+        for tensor in (exponent, scale):
+            tensor.CopyFrom(
+                numpy_helper.from_array(
+                    numpy_helper.to_array(tensor).astype(np.float16), tensor.name
+                )
+            )
+        epsilon.CopyFrom(numpy_helper.from_array(np.asarray(8e-5, np.float16), epsilon.name))
+        shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+        feeds = {x.name: np.full(shape, np.finfo(np.float16).smallest_subnormal, np.float16)}
+        # The CPU provider can promote intermediates. Compare per-operator FP16 rounding.
+        expected = ReferenceEvaluator(model).run(None, feeds)[0]
+        result = _apply_fusion(model)
+        np.testing.assert_array_equal(ReferenceEvaluator(result).run(None, feeds)[0], expected)
+        assert _count_op(result, "LpNormalization") == 0
+
+    @pytest.mark.parametrize(
+        "elem_type", [TensorProto.FLOAT, TensorProto.FLOAT16, TensorProto.BFLOAT16]
+    )
     def test_unsafe_scale_or_unsupported_type(self, elem_type):
         model = _make_rmsnorm_model()
         graph = model.graph
@@ -388,7 +432,7 @@ class TestNoMatch:
             value.type.tensor_type.elem_type = elem_type
         for tensor in graph.initializer:
             data = numpy_helper.to_array(tensor).astype(dtype)
-            if data.ndim and elem_type == TensorProto.FLOAT16:
+            if data.ndim and elem_type != TensorProto.BFLOAT16:
                 data.fill(np.finfo(dtype).max / 2)
             tensor.CopyFrom(numpy_helper.from_array(data, tensor.name))
         if elem_type == TensorProto.BFLOAT16:

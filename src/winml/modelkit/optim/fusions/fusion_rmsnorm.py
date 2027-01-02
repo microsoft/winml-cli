@@ -163,9 +163,13 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         if exponent is None or exponent.size != 1 or exponent.item() != 2:
             return
 
-        # Require a scalar offset that cannot expand the rank through broadcasting.
+        # Folding a subnormal offset into the L2 sum changes rounding near zero.
         _, epsilon = self.model.get_constant_input(add_node)
-        if epsilon is None or epsilon.size != 1 or not 0 < epsilon.item() <= 1e-4:
+        if (
+            epsilon is None
+            or epsilon.size != 1
+            or not np.finfo(np.float32).tiny <= epsilon.item() <= 1e-4
+        ):
             return
         if max(exponent.ndim, epsilon.ndim) > len(shape):
             return
@@ -179,10 +183,11 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         if np.shape(axes) != (1,) or axes[0] not in (-1, len(shape) - 1):
             return
 
+        # Native FP16 rounds the normalized value before applying the folded scale.
         weight_init = self.model.get_initializer(weight_name)
         if (
             weight_init is None
-            or weight_init.data_type not in (TensorProto.FLOAT, TensorProto.FLOAT16)
+            or weight_init.data_type != TensorProto.FLOAT
             or tuple(weight_init.dims) != (hidden_size,)
         ):
             return
