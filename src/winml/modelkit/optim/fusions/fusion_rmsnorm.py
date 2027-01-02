@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_STANDARD_DOMAINS = ("", "ai.onnx")
 
 
 class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no stubs (Any)
@@ -54,9 +55,21 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
     def __init__(self, model: OnnxModel) -> None:
         super().__init__(model, "LpNormalization", "Mul", "FuseRMSNorm")
-        self._graph_inputs = {value.name for value in model.graph().input}
-        self._has_subgraphs = len(model.graphs()) > 1
+        graph = model.graph()
+        self._graph_inputs = {value.name for value in graph.input}
+        self._graph_outputs = {value.name for value in graph.output}
+        self._initializers = {tensor.name for tensor in graph.initializer}
+        self._value_names = self._graph_inputs | self._graph_outputs | self._initializers
+        self._value_names.update(name for node in graph.node for name in node.output)
+        self._adjusted_weights: dict[str, str] = {}
+        self._unsupported_graph = len(model.graphs()) > 1 or bool(graph.sparse_initializer)
         self._fused_shapes: dict[str, list[int | str]] = {}
+
+    def apply(self) -> None:
+        """Keep replacement nodes ahead of any consumers that did not fuse."""
+        super().apply()
+        if self.nodes_to_add:
+            self.model.topological_sort()
 
     def fuse(
         self,
@@ -65,9 +78,13 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         output_name_to_node: dict[str, NodeProto],
     ) -> None:
         """Match RMSNorm pattern and replace with LpNormalization."""
-        # ORT looks up shapes on the main graph but searches all graphs for constants.
-        # With subgraphs, even an outer match can pick up a shadowed name.
-        if self._has_subgraphs:
+        # ORT's constant lookup can pick up shadowed names from subgraphs, and
+        # its topological sort does not account for sparse initializers.
+        if self._unsupported_graph:
+            return
+
+        # ORT matches op_type alone. Custom functions can have different signatures.
+        if node.domain not in _STANDARD_DOMAINS or len(node.input) != 2:
             return
 
         # The weight Mul: Mul(weight_initializer, normalized_output)
@@ -82,21 +99,36 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
             [1 - weight_index, 1, 0, None, 0],
             output_name_to_node,
         )
-        if path is None:
+        if path is None or any(parent.domain not in _STANDARD_DOMAINS for parent in path):
             return
 
         div_node, sqrt_node, add_node, reduce_mean, pow_node = path
-
-        # Initializers listed as graph inputs are defaults that callers can override.
-        weight_name = node.input[weight_index]
-        if self._graph_inputs.intersection(
-            (weight_name, pow_node.input[1], *add_node.input, *reduce_mean.input[1:])
-        ):
+        if len(pow_node.input) != 2:
             return
+
+        # ORT's consumer check does not cover intermediate values exported by the graph.
+        if any(name in self._graph_outputs for parent in path for name in parent.output):
+            return
+
+        # ORT's constant lookup also accepts overridable defaults and custom-domain
+        # functions named Constant. Neither guarantees the value at runtime.
+        weight_name = node.input[weight_index]
+        for name in (weight_name, pow_node.input[1], *add_node.input, *reduce_mean.input[1:]):
+            source = output_name_to_node.get(name)
+            if name in self._graph_inputs or (
+                source is not None and source.domain not in _STANDARD_DOMAINS
+            ):
+                return
 
         # The numerator must be the base of the square.
         root_input = pow_node.input[0]
         if div_node.input[0] != root_input:
+            return
+        # Keep constant bases, including overridable defaults, out of this approximation.
+        producer = output_name_to_node.get(root_input)
+        if root_input in self._initializers or (
+            producer is not None and producer.op_type == "Constant"
+        ):
             return
 
         # A prior fusion preserves shape even if value_info leaves a dimension symbolic.
@@ -140,7 +172,6 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         weight_init = self.model.get_initializer(weight_name)
         if weight_init is None or tuple(weight_init.dims) != (hidden_size,):
             return
-        weight_array = numpy_helper.to_array(weight_init)
 
         # Collect all nodes to remove
         all_nodes = [node, div_node, sqrt_node, add_node, reduce_mean, pow_node]
@@ -158,13 +189,10 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
 
         # 1. LpNormalization node
         l2norm_name = self.model.create_node_name("LpNormalization", "RMSNorm_")
-        l2norm_output = f"{l2norm_name}_output_0"
+        l2norm_output = self._unique_value_name(f"{l2norm_name}_output_0")
 
-        # Note: LpNormalization has no epsilon parameter. The original
-        # Add(eps) for numerical stability is dropped. This is acceptable:
-        # 1. LpNormalization implementations have internal epsilon guards
-        # 2. Transformer hidden states are empirically never all-zero
-        # 3. Matches Olive RMSNormToL2Norm approach
+        # LpNormalization omits epsilon. This opt-in approximation can produce
+        # large relative errors when the mean square is close to or below epsilon.
         l2norm_node = helper.make_node(
             "LpNormalization",
             inputs=[root_input],
@@ -174,23 +202,23 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
             p=2,
         )
 
-        # 2. Adjust weight: weight * sqrt(N)
-        sqrt_n = np.sqrt(hidden_size).astype(weight_array.dtype)
-        adjusted_weight = weight_array * sqrt_n
+        # 2. A shared weight always has the same validated width, so scale it once.
+        if weight_name not in self._adjusted_weights:
+            weight_array = numpy_helper.to_array(weight_init)
+            sqrt_n = np.sqrt(hidden_size).astype(weight_array.dtype)
+            adjusted_weight = weight_array * sqrt_n
+            if np.all(weight_array == 1):
+                adjusted_weight = np.array([sqrt_n], dtype=weight_array.dtype)
 
-        # If all weights are 1.0 (rotated models), collapse to scalar
-        if np.allclose(weight_array, 1.0):
-            adjusted_weight = np.array([sqrt_n], dtype=weight_array.dtype)
-
-        adjusted_weight_name = f"{weight_name}_l2norm_adjusted"
-        adjusted_tensor = numpy_helper.from_array(adjusted_weight, name=adjusted_weight_name)
-        self.model.add_initializer(adjusted_tensor)
+            name = self._unique_value_name(f"{weight_name}_l2norm_adjusted")
+            self.model.add_initializer(numpy_helper.from_array(adjusted_weight, name=name))
+            self._adjusted_weights[weight_name] = name
 
         # 3. New Mul with adjusted weight
         new_mul_name = self.model.create_node_name("Mul", "RMSNorm_Scale_")
         new_mul = helper.make_node(
             "Mul",
-            inputs=[l2norm_output, adjusted_weight_name],
+            inputs=[l2norm_output, self._adjusted_weights[weight_name]],
             outputs=[node.output[0]],
             name=new_mul_name,
         )
@@ -203,6 +231,16 @@ class FusionRMSNorm(Fusion):  # type: ignore[misc]  # ORT Fusion base ships no s
         self._fused_shapes[node.output[0]] = shape
 
         self.increase_counter("RMSNorm")
+
+    def _unique_value_name(self, base: str) -> str:
+        """Reserve a tensor name, including values from pending fusions."""
+        name = base
+        suffix = 0
+        while name in self._value_names:
+            suffix += 1
+            name = f"{base}_{suffix}"
+        self._value_names.add(name)
+        return name
 
     def _find_weight_input(self, mul_node: NodeProto) -> int | None:
         """Find which Mul input is an initializer weight. Returns index or None."""

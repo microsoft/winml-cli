@@ -157,13 +157,16 @@ def _apply_and_compare(
 ) -> onnx.ModelProto:
     """Compare the optimized graph with the original on the same nonzero input."""
     onnx.checker.check_model(model, full_check=True)
-    x = model.graph.input[0]
-    shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
-    feeds = {x.name: np.random.default_rng(42).uniform(0.25, 2, shape).astype(np.float32)}
+    feeds = {}
+    if model.graph.input:
+        x = model.graph.input[0]
+        shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+        feeds[x.name] = np.random.default_rng(42).uniform(0.25, 2, shape).astype(np.float32)
     feeds.update(overrides or {})
     expected = _run_inference(model, feeds)
 
     result = _apply_fusion(model)
+    onnx.checker.check_model(result, full_check=True)
     actual = _run_inference(result, feeds)
     for name, reference in expected.items():
         np.testing.assert_allclose(actual[name], reference, rtol=1e-4, atol=1e-5)
@@ -184,6 +187,18 @@ def _assert_no_fusion(
 
 class TestFusionRMSNormBasic:
     """Basic fusion matching and replacement tests."""
+
+    def test_unrelated_sparse_initializer(self):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        values = numpy_helper.from_array(np.arange(1, 3, dtype=np.float32), name="sparse")
+        indices = numpy_helper.from_array(np.arange(0, 4, 2, dtype=np.int64))
+        graph.sparse_initializer.append(helper.make_sparse_tensor(values, indices, [4]))
+        graph.node.append(helper.make_node("Identity", [values.name], ["copy"]))
+        graph.output.append(helper.make_tensor_value_info("copy", TensorProto.FLOAT, [4]))
+        onnx.checker.check_model(model)
+        original = model.SerializeToString()
+        assert _apply_fusion(model).SerializeToString() == original
 
     @pytest.mark.parametrize("opset", [17, 18])
     def test_positive_last_axis_and_default_keepdims(self, opset):
@@ -238,10 +253,20 @@ class TestFusionRMSNormBasic:
 class TestWeightAdjustment:
     """Tests for weight scaling by sqrt(hidden_size)."""
 
-    def test_weight_adjustment(self):
+    def test_adjusted_weight_name_already_in_use(self):
+        model = _make_rmsnorm_model()
+        mul = model.graph.node[-1]
+        mul.output[0] = f"{mul.input[1]}_l2norm_adjusted"
+        model.graph.output[0].name = mul.output[0]
+        _apply_and_compare(model)
+
+    @pytest.mark.parametrize("near_one", [False, True])
+    def test_weight_adjustment(self, near_one):
         """Verify weight is multiplied by sqrt(hidden_size)."""
         hidden_size = 16
         original_weight = np.arange(1, hidden_size + 1, dtype=np.float32)
+        if near_one:
+            original_weight = 1 + original_weight * np.finfo(original_weight.dtype).eps
         model = _make_rmsnorm_model(hidden_size=hidden_size, weight_value=original_weight)
         result = _apply_fusion(model)
 
@@ -253,7 +278,7 @@ class TestWeightAdjustment:
 
         adjusted_weight = numpy_helper.to_array(adjusted_inits[0])
         expected = original_weight * np.sqrt(hidden_size).astype(np.float32)
-        np.testing.assert_allclose(adjusted_weight, expected, rtol=1e-6)
+        np.testing.assert_array_equal(adjusted_weight, expected)
 
     def test_all_ones_weight_collapses(self):
         """When weight is all 1.0, verify collapse to scalar [sqrt(N)]."""
@@ -276,6 +301,73 @@ class TestWeightAdjustment:
 
 class TestNoMatch:
     """Tests for patterns that should NOT trigger fusion."""
+
+    @pytest.mark.parametrize("as_default", [False, True])
+    def test_constant_or_initializer_root(self, as_default):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        x = graph.input[0]
+        shape = tuple(d.dim_value for d in x.type.tensor_type.shape.dim)
+        epsilon = numpy_helper.to_array(graph.initializer[1])
+        values = np.random.default_rng(73).normal(0, np.sqrt(epsilon), shape).astype(np.float32)
+        tensor = numpy_helper.from_array(values, x.name)
+        if as_default:
+            graph.initializer.append(tensor)
+            _assert_no_fusion(model, {x.name: values})
+        else:
+            graph.node.insert(0, helper.make_node("Constant", [], [x.name], value=tensor))
+            graph.value_info.append(x)
+            del graph.input[:]
+            _assert_no_fusion(model)
+
+    def test_custom_domain_pow_has_its_own_signature(self):
+        model = _make_rmsnorm_model()
+        power = model.graph.node[0]
+        power.domain = "test.functions"
+        del power.input[1]
+        model.opset_import.append(helper.make_opsetid(power.domain, 1))
+        model.functions.append(
+            helper.make_function(
+                power.domain,
+                power.op_type,
+                ["X"],
+                ["Y"],
+                [helper.make_node("Mul", ["X", "X"], ["Y"])],
+                [model.opset_import[0]],
+            )
+        )
+        _assert_no_fusion(model)
+
+    def test_custom_domain_constant_is_not_a_known_epsilon(self):
+        model = _make_rmsnorm_model()
+        graph = model.graph
+        epsilon = graph.initializer[1]
+        domain = "test.functions"
+        graph.node.insert(
+            0, helper.make_node("Constant", [], [epsilon.name], domain=domain, value=epsilon)
+        )
+        model.opset_import.append(helper.make_opsetid(domain, 1))
+        model.functions.append(
+            helper.make_function(
+                domain,
+                "Constant",
+                [],
+                ["Y"],
+                [helper.make_node("Constant", [], ["Y"], value=graph.initializer[0])],
+                [model.opset_import[0]],
+                attributes=["value"],
+            )
+        )
+        del graph.initializer[1]
+        _assert_no_fusion(model)
+
+    @pytest.mark.parametrize("layers", [1, 2])
+    def test_intermediate_graph_output(self, layers):
+        model = _make_multi_rmsnorm_model(num_layers=layers)
+        graph = model.graph
+        graph.output.append(graph.input[0])
+        graph.output[-1].name = graph.node[-2].output[0]
+        assert _count_op(_apply_and_compare(model), "LpNormalization") == layers - 1
 
     @pytest.mark.parametrize("shadow", [False, True])
     def test_outer_pattern_with_nested_constant(self, shadow):
@@ -527,6 +619,14 @@ class TestNoMatch:
 
 class TestMultipleInstances:
     """Tests for models with multiple RMSNorm patterns."""
+
+    def test_shared_weight(self):
+        model = _make_multi_rmsnorm_model(num_layers=2)
+        first, second = (n for n in model.graph.node if n.op_type == "Mul")
+        second.input[1] = first.input[1]
+        result = _apply_and_compare(model)
+        assert _count_op(result, "LpNormalization") == 2
+        assert len({n.input[1] for n in result.graph.node if n.op_type == "Mul"}) == 1
 
     def test_symbolic_intermediate_uses_preserved_shape(self):
         model = _make_multi_rmsnorm_model()
