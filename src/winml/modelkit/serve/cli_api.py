@@ -45,17 +45,21 @@ from ._security import SameOriginMiddleware
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Semaphore groups
-# Heavy commands load large models — serialize them to avoid OOM.
-# Light commands are cheap — allow moderate concurrency.
-# ---------------------------------------------------------------------------
-_HEAVY_COMMANDS = {"build", "perf", "compile", "quantize", "optimize"}
-_LIGHT_COMMANDS = {"analyze", "config", "export", "inspect", "sys"}
-_ALL_COMMANDS = _HEAVY_COMMANDS | _LIGHT_COMMANDS
-
-_heavy_semaphore = asyncio.Semaphore(1)
-_light_semaphore = asyncio.Semaphore(2)  # inspect can trigger AutoProcessor — limit concurrency
+# CliRunner temporarily replaces process-wide streams. Serialize all commands
+# before dispatch so one request cannot capture another command's output.
+_ALL_COMMANDS = {
+    "analyze",
+    "build",
+    "compile",
+    "config",
+    "export",
+    "inspect",
+    "optimize",
+    "perf",
+    "quantize",
+    "sys",
+}
+_cli_semaphore = asyncio.BoundedSemaphore(1)
 _SEMAPHORE_TIMEOUT_SEC = 120
 _EXEC_TIMEOUT_SEC = 600  # max time for a single CLI command execution
 
@@ -302,7 +306,7 @@ def _invoke(command: str, args: dict[str, Any]) -> CliResponse:
 
 
 async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse:
-    """Acquire the appropriate semaphore and invoke the command."""
+    """Reserve the CLI slot until the command finishes."""
     if command not in _ALL_COMMANDS:
         raise HTTPException(
             status_code=404,
@@ -310,7 +314,7 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
         )
     _args_to_flags(args)
 
-    sem = _heavy_semaphore if command in _HEAVY_COMMANDS else _light_semaphore
+    sem = _cli_semaphore
     try:
         await asyncio.wait_for(sem.acquire(), timeout=_SEMAPHORE_TIMEOUT_SEC)
     except TimeoutError as exc:
@@ -331,19 +335,6 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
             started = True
         return _invoke(command, args)
 
-    # The executor can queue work before failing to start a thread.
-    with start_lock:
-        try:
-            worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
-        except BaseException:
-            abandoned = True
-            sem.release()
-            raise
-
-    # Cancelling the request cannot stop a running CliRunner thread. Keep its slot
-    # until the executor finishes, even if the client has already gone away.
-    worker.add_done_callback(lambda _: sem.release())
-
     def log_late_failure(done: asyncio.Future[CliResponse]) -> None:
         if done.cancelled():
             return
@@ -359,24 +350,31 @@ async def _run_with_semaphore(command: str, args: dict[str, Any]) -> CliResponse
                 exit_code,
             )
 
-    def abandon_worker() -> None:
-        nonlocal abandoned
-        # Only queued work can relinquish its slot while the executor is busy.
-        with start_lock:
-            if not started:
-                abandoned = True
-                worker.cancel()
-        worker.add_done_callback(log_late_failure)
-
     try:
-        _, pending = await asyncio.wait({worker}, timeout=_EXEC_TIMEOUT_SEC)
-        if pending:
-            abandon_worker()
-            raise TimeoutError
+        # The executor can queue work before failing to start a thread.
+        with start_lock:
+            try:
+                worker = asyncio.get_running_loop().run_in_executor(None, invoke_if_requested)
+            except BaseException:
+                abandoned = True
+                sem.release()
+                raise
+
+        # Bound the waiter so an overdue result cannot win on a busy event loop.
+        # wait() leaves the worker alive without shield() logging late tracebacks.
+        worker.add_done_callback(lambda _: sem.release())
+        async with asyncio.timeout(_EXEC_TIMEOUT_SEC):
+            try:
+                await asyncio.wait({worker})
+            except asyncio.CancelledError:
+                # Queued commands may relinquish the slot immediately.
+                with start_lock:
+                    if not started:
+                        abandoned = True
+                        worker.cancel()
+                worker.add_done_callback(log_late_failure)
+                raise
         return worker.result()
-    except asyncio.CancelledError:
-        abandon_worker()
-        raise
     except TimeoutError as exc:
         raise HTTPException(
             status_code=504,
@@ -409,7 +407,8 @@ async def health() -> HealthResponse:
     responses={
         200: {"description": "Command invoked (check exit_code for success/failure)"},
         404: {"description": "Unknown command name"},
-        503: {"description": "Server busy — heavy command slot is occupied"},
+        503: {"description": "Server busy — CLI slot is occupied"},
+        504: {"description": "CLI command timed out"},
     },
 )
 async def run_cli_command(command: str, body: CliRequest) -> CliResponse:
@@ -428,8 +427,8 @@ async def run_cli_command(command: str, body: CliRequest) -> CliResponse:
     config, analyze, perf) automatically return parsed data in ``result``.
     All other commands return ``result: null`` with raw text in ``stdout``.
 
-    **HTTP status**: always 200. Check ``exit_code`` (0 = success).
-    Failures are reported in ``stderr`` and ``exit_code != 0``.
+    **HTTP status**: 503 when the CLI slot stays busy, 504 on execution timeout.
+    For completed commands (200), check ``exit_code`` (0 = success) and ``stderr``.
     """
     return await _run_with_semaphore(command, body.args)
 
