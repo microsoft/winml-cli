@@ -71,14 +71,11 @@ BIAS_SKIP_LAYER_NORM_FUSION = BoolCapability(
     depends_on=("skip-layer-norm-fusion",),
 )
 
-# RMSNorm → LpNormalization(p=2) fusion
-# Custom fusion (not ORT built-in). Replaces decomposed RMSNorm subgraphs
-# with LpNormalization(p=2, axis=-1) + weight*√N. Produces standard ONNX ops
-# compatible with QNN EP. Applied after ORT's built-in fusions.
+# Applied after ORT's built-in fusions. Earlier opsets retain the decomposition.
 FUSE_RMSNORM = BoolCapability(
     name="fuse-rmsnorm",
     ort_name=None,  # Custom implementation, not ORT optimizer
-    description="Fuse RMSNorm (Pow->ReduceMean->Add->Sqrt->Div->Mul) into LpNormalization(p=2)",
+    description="Fuse bounded FP32 RMSNorm patterns into ONNX RMSNormalization (opset 23+)",
     category=CapabilityCategory.LAYER_NORM,
     default=False,
 )
