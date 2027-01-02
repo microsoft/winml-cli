@@ -15,21 +15,58 @@ This module provides utilities for working with ONNX models, including:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-
-if TYPE_CHECKING:
-    import onnx
+from google.protobuf.message import Message
+from onnx import ModelProto, TensorProto
 
 from ..onnx import load_onnx
+
+
+def _hierarchy_sidecar_path(onnx_path: str | Path, proto: ModelProto) -> Path:
+    """Keep hierarchy reads and writes separate from the graph and its weights."""
+    model = Path(onnx_path)
+    sidecar = model.with_name(f"{model.stem}_hierarchy.json")
+    exists = sidecar.exists()
+    if exists and sidecar.samefile(model):
+        raise ValueError(f"Hierarchy sidecar points to the ONNX model: {sidecar}")
+
+    # Include sparse tensors and nested graph attributes without loading payloads.
+    locations: set[str] = set()
+    pending: list[Message] = [proto]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, TensorProto):
+            if value.data_location == TensorProto.EXTERNAL:
+                locations.update(e.value for e in value.external_data if e.key == "location")
+            continue
+        for field, child in value.ListFields():
+            if field.message_type is not None:
+                pending.extend((child,) if isinstance(child, Message) else child)
+
+    # ONNX can normalize '..' before following symlinks in the supplied path.
+    lexical_parent = Path(os.path.abspath(model)).parent  # noqa: PTH100
+    candidates = locations | {os.path.normpath(loc) for loc in locations}
+    # A missing weight file must not be created as JSON. Existing hard links
+    # also need an identity check because their resolved names differ.
+    target = sidecar.resolve()
+    for parent in {model.parent, model.resolve().parent, lexical_parent}:
+        for name in candidates:
+            weight = parent / name
+            if weight.resolve() == target or (
+                exists and weight.exists() and sidecar.samefile(weight)
+            ):
+                raise ValueError(f"Hierarchy sidecar points to ONNX weights: {sidecar}")
+    return sidecar
 
 
 class ONNXUtils:
     """Utilities for ONNX model manipulation and analysis."""
 
     @staticmethod
-    def load_and_validate(onnx_path: str) -> onnx.ModelProto:
+    def load_and_validate(onnx_path: str) -> ModelProto:
         """Load and validate ONNX model from file.
 
         Args:
@@ -46,7 +83,7 @@ class ONNXUtils:
 
     @staticmethod
     def inject_hierarchy_metadata(
-        onnx_model: onnx.ModelProto,
+        onnx_model: ModelProto,
         node_tags: dict[str, dict[str, Any]],
         method: str = "unknown",
     ) -> int:
@@ -90,7 +127,7 @@ class ONNXUtils:
 
     @staticmethod
     def extract_hierarchy_metadata(
-        onnx_model: onnx.ModelProto,
+        onnx_model: ModelProto,
     ) -> dict[str, dict[str, Any]]:
         """Extract hierarchy metadata from ONNX node doc_strings.
 
@@ -129,7 +166,7 @@ class ONNXUtils:
         return node_hierarchy
 
     @staticmethod
-    def analyze_model_structure(onnx_model: onnx.ModelProto) -> dict[str, Any]:
+    def analyze_model_structure(onnx_model: ModelProto) -> dict[str, Any]:
         """Analyze ONNX model structure and provide statistics.
 
         Args:
@@ -168,7 +205,7 @@ class ONNXUtils:
         }
 
     @staticmethod
-    def _analyze_hierarchy_coverage(onnx_model: onnx.ModelProto) -> dict[str, Any]:
+    def _analyze_hierarchy_coverage(onnx_model: ModelProto) -> dict[str, Any]:
         """Analyze hierarchy coverage in the model."""
         total_nodes = len(onnx_model.graph.node)
         tagged_nodes = 0
@@ -198,9 +235,12 @@ class ONNXUtils:
 
     @staticmethod
     def create_sidecar_file(
-        onnx_path: str, node_tags: dict[str, dict[str, Any]], metadata: dict[str, Any]
+        onnx_path: str | Path, node_tags: dict[str, dict[str, Any]], metadata: dict[str, Any]
     ) -> str:
         """Create a sidecar JSON file with complete hierarchy information.
+
+        Even on first write, the graph must be readable to check its external
+        tensor locations. The external weight data is not loaded.
 
         Args:
             onnx_path: Path to ONNX model
@@ -210,11 +250,12 @@ class ONNXUtils:
         Returns:
             Path to created sidecar file
         """
-        sidecar_path = onnx_path.replace(".onnx", "_hierarchy.json")
+        proto = load_onnx(onnx_path, load_weights=False, validate=False)
+        sidecar_path = _hierarchy_sidecar_path(onnx_path, proto)
 
         sidecar_data = {
             "version": "1.0",
-            "model_path": onnx_path,
+            "model_path": str(onnx_path),
             "export_method": metadata.get("strategy", "unknown"),
             "node_tags": node_tags,
             "statistics": {
@@ -227,12 +268,10 @@ class ONNXUtils:
             "metadata": metadata,
         }
 
-        from pathlib import Path
+        content = json.dumps(sidecar_data, indent=2)
+        sidecar_path.write_text(content, encoding="utf-8")
 
-        with Path(sidecar_path).open("w") as f:
-            json.dump(sidecar_data, f, indent=2)
-
-        return sidecar_path
+        return str(sidecar_path)
 
     @staticmethod
     def validate_hierarchy_consistency(onnx_path: str) -> dict[str, Any]:
@@ -246,15 +285,15 @@ class ONNXUtils:
         """
         try:
             # Load ONNX model hierarchy
-            onnx_model = ONNXUtils.load_and_validate(onnx_path)
+            onnx_model = load_onnx(onnx_path, load_weights=False)
             onnx_hierarchy = ONNXUtils.extract_hierarchy_metadata(onnx_model)
 
             # Load sidecar hierarchy
-            sidecar_path = onnx_path.replace(".onnx", "_hierarchy.json")
-            if not Path(sidecar_path).exists():
+            sidecar_path = _hierarchy_sidecar_path(onnx_path, onnx_model)
+            if not sidecar_path.exists():
                 return {"consistent": False, "error": "Sidecar file not found"}
 
-            with Path(sidecar_path).open() as f:
+            with sidecar_path.open(encoding="utf-8") as f:
                 sidecar_data = json.load(f)
 
             sidecar_hierarchy = sidecar_data.get("node_tags", {})
@@ -365,7 +404,7 @@ def infer_output_names(outputs: Any) -> list[str] | None:
     return None
 
 
-def get_io_config(model_proto: onnx.ModelProto) -> dict:
+def get_io_config(model_proto: ModelProto) -> dict:
     """Extract I/O configuration from ONNX model.
 
     Args:
@@ -434,7 +473,7 @@ def get_io_config(model_proto: onnx.ModelProto) -> dict:
     return io_config
 
 
-def get_epcontext_info(model_or_path: onnx.ModelProto | str | Path) -> dict[str, Any] | None:
+def get_epcontext_info(model_or_path: ModelProto | str | Path) -> dict[str, Any] | None:
     """Extract EPContext information from a compiled ONNX model.
 
     Returns detailed information about the EPContext nodes including
