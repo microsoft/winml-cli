@@ -452,6 +452,61 @@ class TestCompileStageProcess:
         assert context.metrics["validation_passed"]
         assert context.warnings == ["Output 1 contains NaN values", "Output 2 contains Inf values"]
 
+    @pytest.mark.parametrize("dtype", [TensorProto.INT4, TensorProto.UINT4])
+    @pytest.mark.parametrize("shape", [(), (3,), (2, 3), (2, 0)])
+    def test_validation_handles_packed_input_and_output(self, tmp_path, dtype, shape):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        packed = helper.make_tensor_value_info("packed", dtype, shape)
+        regular = helper.make_tensor_value_info("regular", TensorProto.FLOAT, shape)
+        diagnostic = helper.make_tensor_value_info("diagnostic", TensorProto.FLOAT, shape)
+        # All-ones inputs give a zero denominator, so the float output must still be checked.
+        nodes = [
+            helper.make_node("Cast", [packed.name], ["decoded"], to=TensorProto.FLOAT),
+            helper.make_node("Sub", [regular.name, "decoded"], ["difference"]),
+            helper.make_node("Abs", ["difference"], ["distance"]),
+            helper.make_node("ReduceSum", ["distance"], ["total"], keepdims=0),
+            helper.make_node("Div", [regular.name, "total"], [diagnostic.name]),
+        ]
+        graph = helper.make_graph(nodes, "mixed", [packed, regular], [packed, diagnostic])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)])
+        onnx.checker.check_model(model, full_check=True)
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        # Validation must still execute once with no warmup requested.
+        context = CompileContext(model_path=tmp_path / "packed.onnx", config={"warmup_runs": 0})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+        assert context.warnings == ([] if 0 in shape else ["Output 1 contains Inf values"])
+
+    @pytest.mark.parametrize("optional", [False, True])
+    def test_validation_only_packed_output(self, tmp_path, optional):
+        import onnxruntime as ort
+
+        from winml.modelkit.compiler import CompileContext, CompileStage
+
+        kind = helper.make_tensor_type_proto(TensorProto.INT4, [3])
+        if optional:
+            kind = helper.make_optional_type_proto(kind)
+        entry = helper.make_value_info("entry", kind)
+        graph = helper.make_graph([], "passthrough", [entry], [entry])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)])
+        session = ort.InferenceSession(
+            model.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        context = CompileContext(model_path=tmp_path / "passthrough.onnx", config={})
+
+        CompileStage()._validate_model(session, context)
+
+        assert not context.errors, context.errors
+        assert context.metrics["validation_passed"]
+
     def test_validation_reports_unsupported_input_type(self, tmp_path):
         import onnxruntime as ort
 
