@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import TYPE_CHECKING, TypeVar
 
 
@@ -22,7 +23,8 @@ def _percentile(sorted_xs: list[float], p: float) -> float:
     """Return the nearest-rank percentile of sorted samples, or zero for no samples."""
     if not sorted_xs:
         return 0.0
-    rank = math.ceil(len(sorted_xs) * p / 100)
+    # Keep decimal percentiles such as 64.4 at their exact rank for 250 samples.
+    rank = math.ceil(len(sorted_xs) * Fraction(str(p)) / 100)
     return sorted_xs[max(1, min(rank, len(sorted_xs))) - 1]
 
 

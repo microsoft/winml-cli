@@ -431,6 +431,18 @@ class TestMetricMath:
             if f"p{p}" in generation:
                 assert generation[f"p{p}"] == expected
 
+    def test_fractional_percentile_at_exact_rank(self) -> None:
+        import math
+
+        from winml.modelkit.session import PerfStats
+
+        samples = list(map(float, range(1, 251)))
+        session = PerfStats(_samples=samples)
+        rank = 161
+        percentile = 100 * rank / len(samples)
+        assert session.percentile(percentile) == samples[rank - 1]
+        assert session.percentile(math.nextafter(percentile, math.inf)) == samples[rank]
+
     def test_percentiles_over_multiple_runs(self) -> None:
         cfg = GenaiPerfConfig(bundle_dir=Path("x"), warmup=0, iterations=4, max_new_tokens=2)
         # 4 runs with TTFTs of 1000, 2000, 3000, 4000 ms.
